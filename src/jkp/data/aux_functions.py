@@ -11825,7 +11825,7 @@ def hxz_load_compustat_row(paths: DataPaths) -> pl.DataFrame:
     comp_g_funda (Global), the universe of the FF loaders (_ff_load_funda_na,
     _ff_load_funda_global), one per (gvkey, year) with NA preferred, valued from jkp's
     standardized panel: be_a = be_x, inv = at_gr1, and roe_a = ni_x over the be_x reported
-    12 months earlier (unitless, no FX), Hou, Xue and Zhang's (2020) 1-year-lagged book
+    12 months earlier, Hou, Xue and Zhang's (2020) 1-year-lagged book
     equity. The lag is the accounting stage's (_jkp_annual_acc), the same one inv uses, so
     roe_a is null when the gvkey has no report exactly 12 months earlier (a gap year, a
     fiscal year-end change, or the first year after a stub period). Values sit at the
@@ -11835,10 +11835,11 @@ def hxz_load_compustat_row(paths: DataPaths) -> pl.DataFrame:
     quarterly coverage is too thin to carry ex-US Roe, and a quarterly Roe is about a
     quarter of an annual one, so the two can't share one sort.
 
-    Output: Eager [gvkey, datadate, year, be_a, inv, roe_a]. be_a (= be_x) is USD
-    (acc_std_ann built convert_to_usd=1); it is only used for the eligibility gate
-    be_a > 0 (sign, FX-invariant) and as the roe_a denominator (a same-currency ratio),
-    so no FX conversion is needed.
+    Output: Eager [gvkey, datadate, year, be_a, inv, roe_a]. acc_std_ann is in USD
+    (convert_to_usd=1), each record at the FX rate of its own datadate, so roe_a and inv
+    divide values converted at two dates 12 months apart, as the accounting stage's other
+    lagged ratios do. be_a (= be_x) is used for the eligibility gate be_a > 0, whose sign
+    the conversion doesn't change.
     """
     na = _ff_load_funda_na(paths).select("gvkey", "datadate", "year", _src=pl.lit(0))
     gl = _ff_load_funda_global(paths).select("gvkey", "datadate", "year", _src=pl.lit(1))
@@ -12365,8 +12366,10 @@ def gen_hxz_data(
         published file and the sorts read those tables, and the sample screens
         decide only which stocks enter a sort.
         - US: CRSP CIZ securities, sized by their own ME (permno level, no
-          share-class aggregation); NYSE breakpoints. CIZ returns include
-          delisting returns. As in HXZ, a month's ME is missing when its CIZ
+          share-class aggregation); NYSE breakpoints. CIZ monthly returns include
+          delisting returns; daily ones don't, because CIZ puts the daily delisting
+          return on its own row, which the exchange filter drops. As in HXZ, a
+          month's ME is missing when its CIZ
           price is not from the month's last trading day: a missing June ME
           leaves the stock out of the size and I/A sorts from July to June, and
           a missing ME at the end of month t-1 leaves it out of month t's
