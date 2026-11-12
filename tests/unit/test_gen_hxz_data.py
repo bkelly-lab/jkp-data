@@ -4,7 +4,7 @@ Unit tests for HXZ q-factor builder helpers in aux_functions.py.
 Covers Stage 1 (_hxz_add_me_lag1_ym, hxz_attach_siccd), Stage 2
 (hxz_impute_be_clean_surplus, hxz_supplement_q4_shares, hxz_merge_be_chain,
 hxz_link_compustat), the characteristic tables (hxz_annual_characteristics,
-hxz_roe_by_month), Stage 4 (_hxz_nyse_breaks, _hxz_country_breaks,
+hxz_roe_by_month, _hxz_us_class_fill), Stage 4 (_hxz_nyse_breaks, _hxz_country_breaks,
 _hxz_classify_size_ia, _hxz_classify_roe, hxz_classify_portfolios), Stage 5
 (hxz_compute_factors), and the two-calendar quarter dedup (one_row_per_date).
 
@@ -25,6 +25,7 @@ from jkp.data.aux_functions import (
     _hxz_add_me_lag1_ym,
     _hxz_classify_roe,
     _hxz_classify_size_ia,
+    _hxz_us_class_fill,
     country_breakpoints,
     hxz_annual_characteristics,
     hxz_attach_siccd,
@@ -42,6 +43,12 @@ from jkp.data.aux_functions import (
 from jkp.data.config import (
     FACTOR_MIN_STOCKS_BP,
 )
+
+
+def _firm_map(rows: list[tuple[int, int, bool, bool]]) -> pl.DataFrame:
+    """[permno, id, split, tracking] rows, the _ff_us_firm_map output."""
+    schema = {"permno": pl.Int64, "id": pl.Int64, "split": pl.Boolean, "tracking": pl.Boolean}
+    return pl.DataFrame(rows, schema=schema, orient="row")
 
 
 def _hxz_nyse_breaks(df, specs):
@@ -2123,8 +2130,11 @@ class TestHxzClassifyPortfolios:
 class TestHxzCharacteristicTables:
     """The I/A and Roe tables cover every security: a GBR Compustat security
     (id 10), a US Compustat security without a CCM link (id 200001), a US CRSP
-    permno whose world_msf gvkey differs from its CCM link (id 30), and a CRSP
-    permno with 1960s quarters (id 40)."""
+    permno whose world_msf gvkey differs from its CCM link (id 30), a second
+    share class of the same company without a link of its own (id 31), and a
+    CRSP permno with 1960s quarters (id 40)."""
+
+    FIRMS = _firm_map([(30, 30, False, False), (31, 30, False, False), (40, 40, False, False)])
 
     def _inputs(self, test_paths) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
         eoms = pl.date_range(date(2019, 6, 1), date(2020, 6, 1), "1mo", eager=True).dt.month_end()
@@ -2191,20 +2201,22 @@ class TestHxzCharacteristicTables:
         return funda_us, fundq_us, funda_row
 
     def test_annual_table(self, test_paths):
-        """Fiscal year y-1 applies to port_year y; CRSP permnos use their CCM link."""
+        """Fiscal year y-1 applies to port_year y; CRSP permnos use their CCM link,
+        and the unlinked class 31 takes its company's record."""
         funda_us, _, funda_row = self._inputs(test_paths)
-        out = hxz_annual_characteristics(test_paths, funda_us, funda_row)
+        out = hxz_annual_characteristics(test_paths, funda_us, funda_row, self.FIRMS)
         assert out.columns == ["id", "port_year", "inv", "be_a"]
         assert out.rows() == [
             (10, 2019, 0.1, 1.0),
             (10, 2020, 0.4, 1.0),
             (30, 2019, 0.07, 1.0),
+            (31, 2019, 0.07, 1.0),
             (200001, 2019, 0.05, 1.0),
         ]
 
     def test_roe_table(self, test_paths):
         funda_us, fundq_us, funda_row = self._inputs(test_paths)
-        roe = hxz_roe_by_month(test_paths, fundq_us, funda_row)
+        roe = hxz_roe_by_month(test_paths, fundq_us, funda_row, self.FIRMS)
         assert roe.columns == ["id", "ym", "roe"]
 
         def at(i: int, y: int, m: int) -> list[float]:
@@ -2215,10 +2227,93 @@ class TestHxzCharacteristicTables:
         # US Compustat: month after rdq to six months after the quarter end
         assert [at(200001, 2019, m) for m in (10, 11)] == [[], [0.1]]
         assert [at(200001, 2020, m) for m in (3, 4)] == [[0.1], []]
-        # US CRSP: the CCM-linked gvkey (g30), not the world_msf gvkey
+        # US CRSP: the CCM-linked gvkey (g30), not the world_msf gvkey; the
+        # unlinked class 31 takes its company's Roe
         assert at(30, 2019, 11) == [0.2]
+        assert (
+            roe.filter(pl.col("id") == 31)
+            .drop("id")
+            .equals(roe.filter(pl.col("id") == 30).drop("id"))
+        )
         # No sample start: a 1966 Roe exists; a quarter without rdq is never used
         assert [at(40, 1966, m) for m in (2, 3, 6, 7)] == [[], [0.1], [0.1], []]
+
+
+class TestHxzUsClassFill:
+    """_hxz_us_class_fill: a US share class without its own CCM-linked record
+    takes its company's record (the FF firm's smallest non-tracking permno with
+    one); tracking stocks are neither filled nor a source."""
+
+    @staticmethod
+    def _fill(
+        firms: list[tuple[int, int, bool, bool]],
+        records: list[tuple[int, int, float, float]],
+    ) -> list[tuple]:
+        annual = pl.DataFrame(
+            records,
+            schema={"id": pl.Int64, "port_year": pl.Int64, "inv": pl.Float64, "be_a": pl.Float64},
+            orient="row",
+        )
+        out = _hxz_us_class_fill(annual, _firm_map(firms), "port_year")
+        assert out.columns == annual.columns
+        return out.sort("id", "port_year").rows()
+
+    def test_secondary_class_gets_company_record(self):
+        # Class 1 is linked, class 2 is not (GOOGL/GOOG)
+        firms = [(1, 1, False, False), (2, 1, False, False)]
+        out = self._fill(firms, [(1, 2020, 0.1, 5.0), (1, 2021, 0.2, 6.0)])
+        assert out == [
+            (1, 2020, 0.1, 5.0),
+            (1, 2021, 0.2, 6.0),
+            (2, 2020, 0.1, 5.0),
+            (2, 2021, 0.2, 6.0),
+        ]
+
+    def test_tracking_stock_not_filled_nor_source(self):
+        # 5 is a linked tracking stock (smallest permno), 6 the linked company
+        # class, 7 an unlinked class, 8 an unlinked tracking stock
+        firms = [
+            (5, 5, False, True),
+            (6, 5, False, False),
+            (7, 5, False, False),
+            (8, 5, False, True),
+        ]
+        out = self._fill(firms, [(5, 2020, 0.9, 1.0), (6, 2020, 0.1, 5.0)])
+        assert out == [(5, 2020, 0.9, 1.0), (6, 2020, 0.1, 5.0), (7, 2020, 0.1, 5.0)]
+
+    def test_split_permco_fills_within_each_gvkey_piece(self):
+        # One permco whose classes link to gvkeys A (10, 11) and B (12, 13):
+        # _ff_us_firm_map makes two firms. In 2021 B has no record, and A's
+        # record doesn't cross over.
+        firms = [
+            (10, 10, True, False),
+            (11, 10, True, False),
+            (12, 12, True, False),
+            (13, 12, True, False),
+        ]
+        out = self._fill(firms, [(10, 2020, 0.1, 5.0), (12, 2020, 0.3, 7.0), (10, 2021, 0.2, 6.0)])
+        assert out == [
+            (10, 2020, 0.1, 5.0),
+            (10, 2021, 0.2, 6.0),
+            (11, 2020, 0.1, 5.0),
+            (11, 2021, 0.2, 6.0),
+            (12, 2020, 0.3, 7.0),
+            (13, 2020, 0.3, 7.0),
+        ]
+
+    def test_class_with_own_record_keeps_it(self):
+        # 20 and 21 both linked in 2020 and keep their own records; the unlinked
+        # 22 takes the smallest permno's; in 2021 only 20 has a record
+        firms = [(20, 20, False, False), (21, 20, False, False), (22, 20, False, False)]
+        out = self._fill(firms, [(20, 2020, 0.1, 5.0), (21, 2020, 0.4, 5.0), (20, 2021, 0.2, 6.0)])
+        assert out == [
+            (20, 2020, 0.1, 5.0),
+            (20, 2021, 0.2, 6.0),
+            (21, 2020, 0.4, 5.0),
+            (21, 2021, 0.2, 6.0),
+            (22, 2020, 0.1, 5.0),
+            (22, 2021, 0.2, 6.0),
+        ]
 
 
 # ---------------------------------------------------------------------------

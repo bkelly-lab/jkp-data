@@ -12316,8 +12316,40 @@ def _hxz_ym(date_col: str) -> pl.Expr:
     return (pl.col(date_col).dt.year() * 12 + pl.col(date_col).dt.month()).cast(pl.Int64)
 
 
+def _hxz_us_class_fill(crsp: pl.DataFrame, firm_map: pl.DataFrame, period: str) -> pl.DataFrame:
+    """
+    Description:
+        Gives a US share class without its own CCM-linked record its company's
+        record, so every class of a company carries the company's I/A or Roe.
+        The company is the FF firm (_ff_us_firm_map): the permco, split by gvkey
+        where its classes are separate companies, with a later listing as a new
+        firm. Tracking stocks keep their own records only: they are neither
+        filled nor a source.
+    Steps:
+        1) Source: per (firm, period), the record of the firm's smallest
+           non-tracking permno that has one.
+        2) Every other non-tracking class of the firm without its own record
+           that period takes the source record.
+    Output:
+        crsp plus the filled rows, same columns, keyed by (id = permno, period).
+    """
+    classes = firm_map.filter(~pl.col("tracking")).select(id="permno", firm="id")
+    source = (
+        crsp.join(classes, on="id")
+        .sort("firm", period, "id")
+        .unique(["firm", period], keep="first", maintain_order=True)
+        .drop("id")
+    )
+    filled = (
+        classes.join(source, on="firm")
+        .join(crsp, on=["id", period], how="anti")
+        .select(crsp.columns)
+    )
+    return pl.concat([crsp, filled], how="vertical_relaxed")
+
+
 def hxz_annual_characteristics(
-    paths: DataPaths, funda_us: pl.DataFrame, funda_row: pl.DataFrame
+    paths: DataPaths, funda_us: pl.DataFrame, funda_row: pl.DataFrame, firm_map: pl.DataFrame
 ) -> pl.DataFrame:
     """
     Description:
@@ -12327,7 +12359,8 @@ def hxz_annual_characteristics(
         table.
     Steps:
         1) CRSP securities: funda_us linked to permno by CCM at the fiscal
-           year-end (_hxz_us_inv_by_permno).
+           year-end (_hxz_us_inv_by_permno); a class without its own link takes
+           its company's record (_hxz_us_class_fill).
         2) Compustat securities: their world_msf gvkey (_compustat_id_gvkey),
            matched to funda_us in the US and funda_row elsewhere.
     Output:
@@ -12342,8 +12375,10 @@ def hxz_annual_characteristics(
         ],
         how="vertical_relaxed",
     ).with_columns(pl.col("gvkey").cast(pl.Utf8))
-    crsp = _hxz_us_inv_by_permno(paths, funda_us).select(
-        pl.col("permno").cast(pl.Int64).alias("id"), "port_year", "inv", "be_a"
+    crsp = (
+        _hxz_us_inv_by_permno(paths, funda_us)
+        .select(pl.col("permno").cast(pl.Int64).alias("id"), "port_year", "inv", "be_a")
+        .pipe(_hxz_us_class_fill, firm_map, "port_year")
     )
     compustat = (
         _compustat_id_gvkey(paths)
@@ -12358,7 +12393,7 @@ def hxz_annual_characteristics(
 
 
 def hxz_roe_by_month(
-    paths: DataPaths, fundq_us: pl.DataFrame, funda_row: pl.DataFrame
+    paths: DataPaths, fundq_us: pl.DataFrame, funda_row: pl.DataFrame, firm_map: pl.DataFrame
 ) -> pl.DataFrame:
     """
     Description:
@@ -12370,7 +12405,9 @@ def hxz_roe_by_month(
            month after the announcement (rdq) to HXZ_US_ROE_MAX_LAG_MONTHS after
            the quarter end; the latest quarter wins (_hxz_us_roe_windows,
            _hxz_us_roe_by_month). CRSP securities link by CCM at the quarter end,
-           Compustat securities by their world_msf gvkey.
+           and a class without its own link takes its company's Roe
+           (_hxz_us_class_fill); Compustat securities link by their world_msf
+           gvkey.
         2) Elsewhere: annual roe_a, usable from HXZ_ROW_ROE_MIN_LAG_MONTHS to
            HXZ_ROW_ROE_MAX_LAG_MONTHS after the fiscal year-end; the latest fiscal
            year wins.
@@ -12401,9 +12438,11 @@ def hxz_roe_by_month(
         [_hxz_us_roe_by_month(_hxz_us_roe_windows(fq), "gvkey").with_columns(us=pl.lit(True)), row],
         how="vertical_relaxed",
     ).select(pl.col("gvkey").cast(pl.Utf8), pl.col("ym").cast(pl.Int64), "roe", "us")
-    crsp = _hxz_us_roe_by_month(
-        hxz_link_compustat(paths, fq).pipe(_hxz_us_roe_windows), "permno"
-    ).select(pl.col("permno").cast(pl.Int64).alias("id"), "ym", "roe")
+    crsp = (
+        _hxz_us_roe_by_month(hxz_link_compustat(paths, fq).pipe(_hxz_us_roe_windows), "permno")
+        .select(pl.col("permno").cast(pl.Int64).alias("id"), "ym", "roe")
+        .pipe(_hxz_us_class_fill, firm_map, "ym")
+    )
     compustat = (
         _compustat_id_gvkey(paths)
         .join(by_gvkey.lazy(), on=["gvkey", "us"])
@@ -12602,12 +12641,16 @@ def gen_hxz_data(
         hxz_annual_characteristics (I/A) and hxz_roe_by_month (Roe); the
         published file and the sorts read those tables, and the sample screens
         decide only which stocks enter a sort.
-        - US: CRSP CIZ securities, sized by their own ME (permno level, no
-          share-class aggregation); NYSE breakpoints. Returns come from JKP's
-          world_msf/world_dsf, so they include CRSP's delisting return (-30% where
-          a bad delisting has none). As in HXZ, a
-          month's ME is missing when its CIZ
-          price is not from the month's last trading day: a missing June ME
+        - US: CRSP CIZ securities; each share class is its own stock, sized and
+          weighted by its own ME (permno level, no share-class aggregation), as
+          Hou, Xue and Zhang define ME per stock; NYSE breakpoints. A class
+          without its own CCM link takes its company's I/A and Roe
+          (_hxz_us_class_fill), so it enters the sorts and the published file
+          like the company's linked class. Hou, Xue and Zhang don't say how they
+          link classes to Compustat; this fill is our choice. Returns come from
+          JKP's world_msf/world_dsf, so they include CRSP's delisting return (-30%
+          where a bad delisting has none). As in HXZ, a month's ME is missing when
+          its CIZ price is not from the month's last trading day: a missing June ME
           leaves the stock out of the size and I/A sorts from July to June, and
           a missing ME at the end of month t-1 leaves it out of month t's
           returns.
@@ -12639,8 +12682,9 @@ def gen_hxz_data(
         1) US quarterly BEQ chain (fundq, Q4 shares, annual BE, clean-surplus
            imputation), then one row per quarter end; US annual and ex-US
            Compustat.
-        2) The I/A and Roe tables; write the characteristics: every world_msf
-           security-month joined on its July-June year and year-month.
+        2) The FF firm map (_ff_us_firm_map), the I/A and Roe tables; write the
+           characteristics: every world_msf security-month joined on its
+           July-June year and year-month.
         3) Monthly panel; size, I/A and Roe portfolios from the same tables.
         4) Monthly factors.
         5) Daily factors from the monthly portfolio assignments.
@@ -12666,9 +12710,10 @@ def gen_hxz_data(
         .collect()
     )
     funda_row = hxz_load_compustat_row(paths)
-    annual = hxz_annual_characteristics(paths, funda_us, funda_row)
-    roe = hxz_roe_by_month(paths, fundq_us, funda_row)
-    del funda_us, fundq_us, funda_row
+    firm_map = _ff_us_firm_map(paths)
+    annual = hxz_annual_characteristics(paths, funda_us, funda_row, firm_map)
+    roe = hxz_roe_by_month(paths, fundq_us, funda_row, firm_map)
+    del funda_us, fundq_us, funda_row, firm_map
     (
         pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
         .select("excntry", pl.col("id").cast(pl.Int64), date=pl.col("eom"))
