@@ -358,7 +358,7 @@ class TestHxzAttachSiccd:
 
 
 class TestHxzLoadCrsp:
-    """Tests for hxz_load_crsp: the HXZ month-end price rule."""
+    """Tests for hxz_load_crsp: the HXZ month-end price rule, and returns from the world files."""
 
     def test_me_missing_when_price_not_from_last_trading_day(self, test_paths):
         eom = date(2020, 6, 30)
@@ -390,12 +390,95 @@ class TestHxzLoadCrsp:
             },
             schema_overrides={"secinfoenddt": pl.Date},
         ).write_parquet(test_paths.raw_tables_dir / "crsp_stksecurityinfohist.parquet")
+        pl.DataFrame(
+            {"id": [1, 2], "eom": [eom, eom], "source_crsp": [1, 1], "ret": [0.01, 0.02]}
+        ).write_parquet(test_paths.interim_dir / "world_msf.parquet")
 
         out = hxz_load_crsp(test_paths, "monthly").sort("permno")
 
         # Price from June 26 (not the last trading day): ME missing, return kept.
         assert out["me"].to_list() == [10.0, None]
         assert out["ret"].to_list() == [0.01, 0.02]
+
+    def test_monthly_ret_from_world_msf_at_month_end(self, test_paths):
+        n = 2
+        last_trading_day = date(2020, 6, 29)
+        pl.DataFrame(
+            {
+                "permno": [1, 2],
+                "permco": [1, 2],
+                "mthcaldt": [last_trading_day] * n,
+                "mthprcdt": [last_trading_day] * n,
+                "mthret": [0.01] * n,
+                "mthretx": [0.01] * n,
+                "mthprc": [10.0, 20.0],
+                "shrout": [1000.0] * n,
+                "primaryexch": ["N"] * n,
+                "sharetype": ["NS"] * n,
+                "securitytype": ["EQTY"] * n,
+                "securitysubtype": ["COM"] * n,
+                "usincflg": ["Y"] * n,
+                "issuertype": ["CORP"] * n,
+            }
+        ).write_parquet(test_paths.raw_tables_dir / "crsp_msf_v2.parquet")
+        pl.DataFrame(
+            {
+                "permno": [1, 2],
+                "secinfostartdt": [date(2000, 1, 1)] * n,
+                "secinfoenddt": [None] * n,
+                "siccd": [3000] * n,
+            },
+            schema_overrides={"secinfoenddt": pl.Date},
+        ).write_parquet(test_paths.raw_tables_dir / "crsp_stksecurityinfohist.parquet")
+        pl.DataFrame(
+            {
+                "id": [1, 2],
+                "eom": [date(2020, 6, 30)] * n,
+                "source_crsp": [1, 0],
+                "ret": [-0.29, 0.5],
+            }
+        ).write_parquet(test_paths.interim_dir / "world_msf.parquet")
+
+        out = hxz_load_crsp(test_paths, "monthly").sort("permno")
+
+        # mthcaldt (June 29) matches world_msf's month-end row. id 2 is a Compustat
+        # row there, so permno 2 gets no return. The join adds no rows.
+        assert out["permno"].to_list() == [1, 2]
+        assert out["date"].to_list() == [last_trading_day] * n
+        assert out["ret"].to_list() == [-0.29, None]
+
+    def test_daily_ret_from_world_dsf(self, test_paths):
+        n = 2
+        pl.DataFrame(
+            {
+                "permno": [1, 2],
+                "permco": [1, 2],
+                "dlycaldt": [date(2020, 6, 30)] * n,
+                "dlyret": [0.01] * n,
+                "dlyretx": [0.01] * n,
+                "dlyprc": [10.0, 8.0],
+                "shrout": [1000.0] * n,
+                "primaryexch": ["N"] * n,
+                "sharetype": ["NS"] * n,
+                "securitytype": ["EQTY"] * n,
+                "securitysubtype": ["COM"] * n,
+                "usincflg": ["Y"] * n,
+                "issuertype": ["CORP"] * n,
+            }
+        ).write_parquet(test_paths.raw_tables_dir / "crsp_dsf_v2.parquet")
+        pl.DataFrame(
+            {
+                "id": [1, 2],
+                "date": [date(2020, 6, 30)] * n,
+                "source_crsp": [1, 0],
+                "ret": [-0.29, 0.5],
+            }
+        ).write_parquet(test_paths.interim_dir / "world_dsf.parquet")
+
+        out = hxz_load_crsp(test_paths, "daily").sort("permno")
+
+        assert out["permno"].to_list() == [1, 2]
+        assert out["ret"].to_list() == [-0.29, None]
 
 
 class TestHxzLoadCrspPrices:
@@ -438,6 +521,9 @@ class TestHxzLoadCrspPrices:
             },
             schema_overrides={"secinfoenddt": pl.Date},
         ).write_parquet(test_paths.raw_tables_dir / "crsp_stksecurityinfohist.parquet")
+        pl.DataFrame(
+            {"id": [1, 2, 3, 4], "eom": [eom] * n, "source_crsp": [1] * n, "ret": [0.01] * n}
+        ).write_parquet(test_paths.interim_dir / "world_msf.parquet")
 
         out = hxz_load_crsp(test_paths, "monthly").sort("permno")
 
@@ -459,6 +545,14 @@ class TestHxzLoadCrspPrices:
                 **{k: [v] * n for k, v in self._UNIVERSE.items()},
             }
         ).write_parquet(test_paths.raw_tables_dir / "crsp_dsf_v2.parquet")
+        pl.DataFrame(
+            {
+                "id": [1, 1],
+                "date": [date(2020, 6, 29), date(2020, 6, 30)],
+                "source_crsp": [1, 1],
+                "ret": [0.01, 0.02],
+            }
+        ).write_parquet(test_paths.interim_dir / "world_dsf.parquet")
 
         out = hxz_load_crsp(test_paths, "daily").sort("date")
 

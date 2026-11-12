@@ -11523,19 +11523,35 @@ def hxz_load_crsp(
     Industry (siccd, is_fin) is attached to the monthly file only: it decides sort
     eligibility, and the daily factors take their portfolios from the monthly sorts.
 
+    The return (ret) is JKP's CRSP return from world_msf/world_dsf: CIZ's return plus
+    CRSP's delisting return, and -30% where a bad delisting has none (prepare_crsp_sf).
+    Raw CIZ returns would lose the delisting return on every daily delisting and on
+    monthly delistings that MthRet leaves out (MthDelFlg G).
+
     Output: Eager [permno, permco, date, ret, retx, prc, shrout, me, exchcd], plus
     [siccd, is_fin] for monthly.
     """
     pq, p = ("crsp_msf_v2.parquet", "mth") if freq == "monthly" else ("crsp_dsf_v2.parquet", "dly")
-    date_c, ret_c, retx_c, prc_c = f"{p}caldt", f"{p}ret", f"{p}retx", f"{p}prc"
+    world_f, world_d = (
+        ("world_msf.parquet", "eom") if freq == "monthly" else ("world_dsf.parquet", "date")
+    )
+    date_c, retx_c, prc_c = f"{p}caldt", f"{p}retx", f"{p}prc"
     date_floor = pl.lit(True) if date_start is None else pl.col(date_c) >= date_start
     # /1000: CIZ shrout is in thousands; me in USD millions matches the
     # jkp world_msf convention so US and ex-US ME share one unit.
     me = pl.col(prc_c).abs() * pl.col("shrout") / 1000.0
+    # mthcaldt is the month's last trading day; world_msf is keyed by month-end.
+    key = pl.col(date_c).dt.month_end() if freq == "monthly" else pl.col(date_c)
+    world_ret = (
+        pl.scan_parquet(paths.interim_dir / world_f)
+        .filter(pl.col("source_crsp") == 1)
+        .select("id", world_d, "ret")
+    )
     lf = (
         pl.scan_parquet(paths.raw_tables_dir / pq)
         .filter(date_floor & _ciz_universe())
-        .with_columns(pl.col(ret_c, retx_c, prc_c).cast(pl.Float64))
+        .with_columns(pl.col(retx_c, prc_c).cast(pl.Float64))
+        .join(world_ret, left_on=["permno", key], right_on=["id", world_d], how="left")
     )
     industry: list[str] = []
     if freq == "monthly":
@@ -11546,7 +11562,7 @@ def hxz_load_crsp(
         "permno",
         "permco",
         pl.col(date_c).alias("date"),
-        pl.col(ret_c).alias("ret"),
+        "ret",
         pl.col(retx_c).alias("retx"),
         pl.col(prc_c).alias("prc"),
         "shrout",
@@ -12379,9 +12395,9 @@ def gen_hxz_data(
         published file and the sorts read those tables, and the sample screens
         decide only which stocks enter a sort.
         - US: CRSP CIZ securities, sized by their own ME (permno level, no
-          share-class aggregation); NYSE breakpoints. CIZ monthly returns include
-          delisting returns; daily ones don't, because CIZ puts the daily delisting
-          return on its own row, which the exchange filter drops. As in HXZ, a
+          share-class aggregation); NYSE breakpoints. Returns come from JKP's
+          world_msf/world_dsf, so they include CRSP's delisting return (-30% where
+          a bad delisting has none). As in HXZ, a
           month's ME is missing when its CIZ
           price is not from the month's last trading day: a missing June ME
           leaves the stock out of the size and I/A sorts from July to June, and
