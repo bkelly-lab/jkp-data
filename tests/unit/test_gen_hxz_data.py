@@ -26,6 +26,7 @@ from jkp.data.aux_functions import (
     _hxz_classify_roe,
     _hxz_classify_size_ia,
     _hxz_us_class_fill,
+    _hxz_us_inv_by_permno,
     country_breakpoints,
     hxz_annual_characteristics,
     hxz_attach_siccd,
@@ -2161,10 +2162,11 @@ class TestHxzCharacteristicTables:
         ).write_parquet(test_paths.raw_tables_dir / "crsp_ccmxpf_lnkhist.parquet")
         funda_us = pl.DataFrame(
             {
-                "gvkey": ["g20", "g30"],
-                "datadate": [date(2018, 12, 31), date(2018, 12, 31)],
-                "inv": [0.05, 0.07],
-                "be_a": [1.0, 1.0],
+                "gvkey": ["g20", "g30", "g30"],
+                "datadate": [date(2018, 12, 31), date(2017, 12, 31), date(2018, 12, 31)],
+                "inv": [0.05, None, 0.07],
+                "at": [1.0, 100.0, 107.0],
+                "be_a": [1.0, 1.0, 1.0],
             }
         )
         fundq_us = pl.DataFrame(
@@ -2209,9 +2211,29 @@ class TestHxzCharacteristicTables:
         assert out.rows() == [
             (10, 2019, 0.1, 1.0),
             (10, 2020, 0.4, 1.0),
-            (30, 2019, 0.07, 1.0),
-            (31, 2019, 0.07, 1.0),
+            (30, 2018, None, 1.0),
+            (30, 2019, pytest.approx(0.07), 1.0),
+            (31, 2018, None, 1.0),
+            (31, 2019, pytest.approx(0.07), 1.0),
             (200001, 2019, 0.05, 1.0),
+        ]
+
+    def test_us_ia_lag_after_link(self, test_paths):
+        """US I/A lags the permno's linked records: a fiscal year before the CCM
+        link (g30 links from 2000) is no lag, so 2000 has no I/A."""
+        self._inputs(test_paths)
+        funda_us = pl.DataFrame(
+            {
+                "gvkey": ["g30"] * 3,
+                "datadate": [date(1999, 12, 31), date(2000, 12, 31), date(2001, 12, 31)],
+                "at": [100.0, 150.0, 300.0],
+                "be_a": [1.0, 1.0, 1.0],
+            }
+        )
+        out = _hxz_us_inv_by_permno(test_paths, funda_us).sort("port_year")
+        assert out.select("permno", "port_year", "inv").rows() == [
+            (30, 2001, None),
+            (30, 2002, 1.0),
         ]
 
     def test_roe_table(self, test_paths):

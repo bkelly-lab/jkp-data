@@ -11820,8 +11820,10 @@ def hxz_load_funda(paths: DataPaths) -> pl.DataFrame:
 
     BE: SEQ → CEQ+PSTK → AT-LT, plus TXDITC unconditionally,
     minus preferred (PSTKRV → PSTKL → PSTK).
+    inv is the gvkey's I/A; CRSP securities recompute it from `at` after the CCM
+    link (_hxz_us_inv_by_permno).
 
-    Output: Eager [gvkey, datadate, be_a, inv, csho, ajex].
+    Output: Eager [gvkey, datadate, be_a, inv, at, csho, ajex].
     """
     at_lag = pl.col("at").shift(1).over("gvkey")
     fy_gap = pl.col("datadate").dt.year() - pl.col("datadate").shift(1).over("gvkey").dt.year()
@@ -11842,7 +11844,7 @@ def hxz_load_funda(paths: DataPaths) -> pl.DataFrame:
         .with_columns(
             inv=pl.when(fy_gap == 1).then(safe_div(pl.col("at") - at_lag, at_lag, "inv", mode=3))
         )
-        .select("gvkey", "datadate", "be_a", "inv", "csho", "ajex")
+        .select("gvkey", "datadate", "be_a", "inv", "at", "csho", "ajex")
         .collect()
     )
 
@@ -12298,13 +12300,24 @@ def _hxz_us_roe_windows(fq: pl.DataFrame) -> pl.DataFrame:
 def _hxz_us_inv_by_permno(paths: DataPaths, funda_us: pl.DataFrame) -> pl.DataFrame:
     """US I/A linked to permno via CCM at fiscal year end; latest fiscal record
     per (permno, year), keyed to the July-June year it applies to.
+    I/A is computed after the link: the change in total assets from the permno's
+    previous linked record, which must be the same gvkey's prior calendar year. A
+    record from before the firm's CRSP link, such as a pre-IPO year, is no lag.
     Output: [permno, port_year, inv, be_a]."""
+    at_lag = pl.col("at").shift(1).over("permno")
+    consecutive = (pl.col("year") - pl.col("year").shift(1).over("permno") == 1) & (
+        pl.col("gvkey") == pl.col("gvkey").shift(1).over("permno")
+    )
     return (
         hxz_link_compustat(
             paths,
             funda_us.with_columns(year=pl.col("datadate").dt.year()).select(
-                "gvkey", "datadate", "year", "inv", "be_a"
+                "gvkey", "datadate", "year", "at", "be_a"
             ),
+        )
+        .sort(["permno", "datadate"])
+        .with_columns(
+            inv=pl.when(consecutive).then(safe_div(pl.col("at") - at_lag, at_lag, "inv", mode=3))
         )
         .sort(["permno", "year", "datadate"])
         # `unique(keep="last")` after sort: deterministic latest-datadate-per-
@@ -12392,8 +12405,8 @@ def hxz_annual_characteristics(
         table.
     Steps:
         1) CRSP securities: funda_us linked to permno by CCM at the fiscal
-           year-end (_hxz_us_inv_by_permno); a class without its own link takes
-           its company's record (_hxz_us_class_fill).
+           year-end, I/A computed after the link (_hxz_us_inv_by_permno); a class
+           without its own link takes its company's record (_hxz_us_class_fill).
         2) Compustat securities: their world_msf gvkey (_compustat_id_gvkey),
            matched to funda_us in the US and funda_row elsewhere.
     Output:
