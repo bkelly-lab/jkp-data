@@ -12251,9 +12251,7 @@ def hxz_annual_characteristics(
     Steps:
         1) CRSP securities: funda_us linked to permno by CCM at the fiscal
            year-end, I/A computed after the link (_hxz_us_inv_by_permno); a class
-           without its own link takes its company's record (_hxz_us_class_fill). A
-           null BE takes the DFF Moody's BE of year port_year (BE >= 0), as the FF
-           US loader does.
+           without its own link takes its company's record (_hxz_us_class_fill).
         2) Compustat securities: their world_msf gvkey (_compustat_id_gvkey),
            matched to funda_us in the US and funda_row elsewhere.
     Output:
@@ -12268,18 +12266,10 @@ def hxz_annual_characteristics(
         ],
         how="vertical_relaxed",
     ).with_columns(pl.col("gvkey").cast(pl.Utf8))
-    dff = (
-        load_dff_be()
-        .filter(pl.col("be") >= 0)
-        .select(id=pl.col("permno"), port_year=pl.col("year"), be_dff=pl.col("be"))
-    )
     crsp = (
         _hxz_us_inv_by_permno(paths, funda_us)
         .select(pl.col("permno").cast(pl.Int64).alias("id"), "port_year", "inv", "be_a")
         .pipe(_hxz_us_class_fill, firm_map, "port_year")
-        .join(dff, on=["id", "port_year"], how="left")
-        .with_columns(be_a=pl.coalesce("be_a", "be_dff"))
-        .drop("be_dff")
     )
     compustat = (
         _compustat_id_gvkey(paths)
