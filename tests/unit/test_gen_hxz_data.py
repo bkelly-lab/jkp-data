@@ -2,7 +2,7 @@
 Unit tests for HXZ q-factor builder helpers in aux_functions.py.
 
 Covers Stage 1 (_hxz_add_me_lag1_ym, hxz_attach_siccd), Stage 2
-(_jkp_quarterly_roe, hxz_link_compustat), the characteristic tables (hxz_annual_characteristics,
+(_jkp_quarterly_roe), the characteristic tables (hxz_annual_characteristics,
 hxz_roe_by_month, _hxz_us_class_fill), Stage 4 (_hxz_nyse_breaks, _hxz_country_breaks,
 _hxz_classify_size_ia, _hxz_classify_roe, hxz_classify_portfolios), Stage 5
 (hxz_compute_factors), and the two-calendar quarter dedup (one_row_per_date).
@@ -25,7 +25,6 @@ from jkp.data.aux_functions import (
     _hxz_classify_roe,
     _hxz_classify_size_ia,
     _hxz_us_class_fill,
-    _hxz_us_inv_by_permno,
     _jkp_quarterly_roe,
     country_breakpoints,
     hxz_annual_characteristics,
@@ -44,9 +43,9 @@ from jkp.data.config import (
 )
 
 
-def _firm_map(rows: list[tuple[int, int, bool, bool]]) -> pl.DataFrame:
-    """[permno, id, split, tracking] rows, the _ff_us_firm_map output."""
-    schema = {"permno": pl.Int64, "id": pl.Int64, "split": pl.Boolean, "tracking": pl.Boolean}
+def _firms(rows: list[tuple[int, int, int]]) -> pl.DataFrame:
+    """[id, port_year, firm] rows: each class's permco in each period."""
+    schema = {"id": pl.Int64, "port_year": pl.Int64, "firm": pl.Int64}
     return pl.DataFrame(rows, schema=schema, orient="row")
 
 
@@ -401,6 +400,7 @@ class TestHxzLoadCrsp:
                 "id": [1, 2],
                 "eom": [eom, eom],
                 "source_crsp": [1, 1],
+                "common": [1, 1],
                 "ret": [0.01, 0.02],
                 "me": [11.0, 25.0],
                 "sic": [3000, 3000],
@@ -412,6 +412,49 @@ class TestHxzLoadCrsp:
         # ME is JKP's me, also for permno 2 whose price is from June 26.
         assert out["me"].to_list() == [11.0, 25.0]
         assert out["ret"].to_list() == [0.01, 0.02]
+
+    def test_universe_is_jkp_common_us_incorporated_on_naq(self, test_paths):
+        """A row enters when world_msf has it as a CRSP common share (common == 1)
+        and CIZ has the company US-incorporated on N, A or Q; NYSE is exchcd 1."""
+        eom = date(2020, 6, 30)
+        n = 5
+        pl.DataFrame(
+            {
+                "permno": [1, 2, 3, 4, 5],
+                "permco": [1, 2, 3, 4, 5],
+                "mthcaldt": [eom] * n,
+                "mthretx": [0.01] * n,
+                "mthprc": [10.0] * n,
+                "shrout": [1000.0] * n,
+                "primaryexch": ["N", "Q", "N", "N", "X"],
+                "usincflg": ["Y", "Y", "Y", "N", "Y"],
+            }
+        ).write_parquet(test_paths.raw_tables_dir / "crsp_msf_v2.parquet")
+        pl.DataFrame(
+            {
+                "permno": [1],
+                "secinfostartdt": [date(2000, 1, 1)],
+                "secinfoenddt": [None],
+                "siccd": [3000],
+            },
+            schema_overrides={"secinfoenddt": pl.Date},
+        ).write_parquet(test_paths.raw_tables_dir / "crsp_stksecurityinfohist.parquet")
+        pl.DataFrame(
+            {
+                "id": [1, 2, 3, 4, 5],
+                "eom": [eom] * n,
+                "source_crsp": [1] * n,
+                "common": [1, 1, 0, 1, 1],
+                "ret": [0.01] * n,
+                "me": [1.0] * n,
+                "sic": [3000] * n,
+            }
+        ).write_parquet(test_paths.interim_dir / "world_msf.parquet")
+
+        out = hxz_load_crsp(test_paths, "monthly").sort("permno")
+
+        # 3 is not common, 4 not US-incorporated, 5 not on N/A/Q
+        assert out.select("permno", "exchcd").rows() == [(1, 1), (2, 3)]
 
     def test_monthly_ret_from_world_msf_at_month_end(self, test_paths):
         n = 2
@@ -448,6 +491,7 @@ class TestHxzLoadCrsp:
                 "id": [1, 2],
                 "eom": [date(2020, 6, 30)] * n,
                 "source_crsp": [1, 0],
+                "common": [1, 1],
                 "ret": [-0.29, 0.5],
                 "me": [10.0, 20.0],
                 "sic": [3000] * n,
@@ -486,6 +530,7 @@ class TestHxzLoadCrsp:
                 "id": [1, 2],
                 "date": [date(2020, 6, 30)] * n,
                 "source_crsp": [1, 0],
+                "common": [1, 1],
                 "ret": [-0.29, 0.5],
                 "me": [10.0, 8.0],
             }
@@ -540,6 +585,7 @@ class TestHxzLoadCrspPrices:
                 "id": [1, 2, 3],
                 "eom": [eom] * n,
                 "source_crsp": [1] * n,
+                "common": [1] * n,
                 "ret": [0.01] * n,
                 "me": [10.0] * n,
                 "sic": [6020, 3000, None],
@@ -570,6 +616,7 @@ class TestHxzLoadCrspPrices:
                 "id": [1, 1],
                 "date": [date(2020, 6, 29), date(2020, 6, 30)],
                 "source_crsp": [1, 1],
+                "common": [1, 1],
                 "ret": [0.01, 0.02],
                 "me": [10.0, 12.0],
             }
@@ -902,147 +949,6 @@ class TestHxzLoadReturns:
         assert out.filter(pl.col("id") == 1)["me_lag1"].to_list() == [None, 10.0, 11.0]
         assert out.filter(pl.col("id") == 2)["me_lag1"].to_list() == [None]  # not 1's last ME
         assert out.filter(pl.col("id") == 10)["me_lag1"].to_list() == [None, 5.0]
-
-
-class TestHxzLinkCompustat:
-    """Tests for hxz_link_compustat: gvkey→permno with time-validity + dedup."""
-
-    def _write_lnkhist(self, test_paths, rows: list[dict]) -> None:
-        df = pl.DataFrame(rows).with_columns(
-            pl.col("linkdt", "linkenddt").cast(pl.Date),
-            pl.col("lpermno").cast(pl.Int64),
-        )
-        p = test_paths.raw_tables_dir / "crsp_ccmxpf_lnkhist.parquet"
-        df.write_parquet(p)
-
-    def test_basic_link(self, test_paths):
-        """Single matching link returns permno."""
-        self._write_lnkhist(
-            test_paths,
-            [
-                {
-                    "gvkey": "001",
-                    "lpermno": 10001,
-                    "linkprim": "P",
-                    "linktype": "LC",
-                    "linkdt": date(2000, 1, 1),
-                    "linkenddt": date(2025, 12, 31),
-                }
-            ],
-        )
-        comp = pl.DataFrame({"gvkey": ["001"], "datadate": [date(2020, 6, 30)]}).with_columns(
-            pl.col("datadate").cast(pl.Date)
-        )
-        from jkp.data.aux_functions import hxz_link_compustat
-
-        result = hxz_link_compustat(test_paths, comp)
-        assert result["permno"][0] == 10001
-
-    def test_date_outside_link_window_excluded(self, test_paths):
-        """datadate before linkdt → row excluded (no match)."""
-        self._write_lnkhist(
-            test_paths,
-            [
-                {
-                    "gvkey": "001",
-                    "lpermno": 10001,
-                    "linkprim": "P",
-                    "linktype": "LC",
-                    "linkdt": date(2010, 1, 1),
-                    "linkenddt": date(2025, 12, 31),
-                }
-            ],
-        )
-        comp = pl.DataFrame({"gvkey": ["001"], "datadate": [date(2005, 6, 30)]}).with_columns(
-            pl.col("datadate").cast(pl.Date)
-        )
-        from jkp.data.aux_functions import hxz_link_compustat
-
-        result = hxz_link_compustat(test_paths, comp)
-        assert len(result) == 0
-
-    def test_null_linkenddt_treated_as_open_ended(self, test_paths):
-        """linkenddt=null means the link is still active."""
-        self._write_lnkhist(
-            test_paths,
-            [
-                {
-                    "gvkey": "001",
-                    "lpermno": 10001,
-                    "linkprim": "P",
-                    "linktype": "LC",
-                    "linkdt": date(2000, 1, 1),
-                    "linkenddt": None,
-                }
-            ],
-        )
-        comp = pl.DataFrame({"gvkey": ["001"], "datadate": [date(2030, 6, 30)]}).with_columns(
-            pl.col("datadate").cast(pl.Date)
-        )
-        from jkp.data.aux_functions import hxz_link_compustat
-
-        result = hxz_link_compustat(test_paths, comp)
-        assert len(result) == 1
-        assert result["permno"][0] == 10001
-
-    def test_multi_link_primary_wins(self, test_paths):
-        """When P and C links compete for same (datadate, permno), P wins."""
-        self._write_lnkhist(
-            test_paths,
-            [
-                {
-                    "gvkey": "001",
-                    "lpermno": 10001,
-                    "linkprim": "C",
-                    "linktype": "LC",
-                    "linkdt": date(2000, 1, 1),
-                    "linkenddt": date(2025, 12, 31),
-                },
-                {
-                    "gvkey": "002",
-                    "lpermno": 10001,
-                    "linkprim": "P",
-                    "linktype": "LC",
-                    "linkdt": date(2000, 1, 1),
-                    "linkenddt": date(2025, 12, 31),
-                },
-            ],
-        )
-        # Both gvkeys link to permno 10001 at same date
-        comp = pl.DataFrame(
-            {"gvkey": ["001", "002"], "datadate": [date(2020, 6, 30), date(2020, 6, 30)]}
-        ).with_columns(pl.col("datadate").cast(pl.Date))
-        from jkp.data.aux_functions import hxz_link_compustat
-
-        result = hxz_link_compustat(test_paths, comp)
-        # unique(subset=["datadate","permno"]) → only 1 row per (datadate,permno)
-        assert len(result) == 1
-        # linkprim DESC: P > C → gvkey 002 wins
-        assert result["linkprim"][0] == "P"
-
-    def test_drops_linktype_and_link_days(self, test_paths):
-        """Output should not contain linktype or _link_days columns."""
-        self._write_lnkhist(
-            test_paths,
-            [
-                {
-                    "gvkey": "001",
-                    "lpermno": 10001,
-                    "linkprim": "P",
-                    "linktype": "LC",
-                    "linkdt": date(2000, 1, 1),
-                    "linkenddt": date(2025, 12, 31),
-                }
-            ],
-        )
-        comp = pl.DataFrame({"gvkey": ["001"], "datadate": [date(2020, 6, 30)]}).with_columns(
-            pl.col("datadate").cast(pl.Date)
-        )
-        from jkp.data.aux_functions import hxz_link_compustat
-
-        result = hxz_link_compustat(test_paths, comp)
-        assert "linktype" not in result.columns
-        assert "_link_days" not in result.columns
 
 
 # ---------------------------------------------------------------------------
@@ -1896,36 +1802,41 @@ class TestHxzClassifyPortfolios:
 
 class TestHxzCharacteristicTables:
     """The I/A and Roe tables cover every security: a GBR Compustat security
-    (id 10), a US Compustat security without a CCM link (id 200001), a US CRSP
-    permno whose world_msf gvkey differs from its CCM link (id 30), a second
-    share class of the same company without a link of its own (id 31), and a
-    CRSP permno with 1960s quarters (id 40)."""
+    (id 10), a US Compustat security (id 200001), a US CRSP permno that JKP links
+    to g30 in world_msf (id 30), a second share class of the same permco without a
+    gvkey (id 31), and a CRSP permno with 1960s quarters (id 40)."""
 
-    FIRMS = _firm_map([(30, 30, False, False), (31, 30, False, False), (40, 40, False, False)])
+    @staticmethod
+    def _write_msf(
+        test_paths, rows: list[tuple[str, int, str | None, int, int | None, date, date]]
+    ):
+        """world_msf rows (excntry, id, gvkey, source_crsp, permco, first eom, last eom)."""
+        frames = []
+        for excntry, i, gvkey, src, permco, lo, hi in rows:
+            eoms = pl.date_range(lo, hi, "1mo", eager=True).dt.month_end()
+            frames.append(
+                pl.DataFrame({"eom": eoms}).with_columns(
+                    excntry=pl.lit(excntry),
+                    id=pl.lit(i, dtype=pl.Int64),
+                    gvkey=pl.lit(gvkey, dtype=pl.Utf8),
+                    source_crsp=pl.lit(src, dtype=pl.Int64),
+                    permco=pl.lit(permco, dtype=pl.Int64),
+                )
+            )
+        pl.concat(frames).write_parquet(test_paths.interim_dir / "world_msf.parquet")
 
     def _inputs(self, test_paths) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
-        eoms = pl.date_range(date(2019, 6, 1), date(2020, 6, 1), "1mo", eager=True).dt.month_end()
-        n = len(eoms)
-        pl.DataFrame(
-            {
-                "excntry": ["GBR"] * n + ["USA"] * 2 * n,
-                "id": [10] * n + [200001] * n + [30] * n,
-                "gvkey": ["g10"] * n + ["g20"] * 2 * n,
-                "source_crsp": [0] * 2 * n + [1] * n,
-                "eom": pl.concat([eoms, eoms, eoms]),
-            }
-        ).write_parquet(test_paths.interim_dir / "world_msf.parquet")
-        pl.DataFrame(
-            {
-                "gvkey": ["g30", "g40"],
-                "lpermno": [30, 40],
-                "linkprim": ["P", "P"],
-                "linktype": ["LC", "LC"],
-                "linkdt": [date(2000, 1, 1), date(1960, 1, 1)],
-                "linkenddt": [None, None],
-            },
-            schema_overrides={"linkenddt": pl.Date},
-        ).write_parquet(test_paths.raw_tables_dir / "crsp_ccmxpf_lnkhist.parquet")
+        lo, hi = date(2017, 12, 1), date(2020, 6, 1)
+        self._write_msf(
+            test_paths,
+            [
+                ("GBR", 10, "g10", 0, None, lo, hi),
+                ("USA", 200001, "g20", 0, None, lo, hi),
+                ("USA", 30, "g30", 1, 30, lo, hi),
+                ("USA", 31, None, 1, 30, lo, hi),
+                ("USA", 40, "g40", 1, 40, date(1965, 12, 1), date(1966, 12, 1)),
+            ],
+        )
         funda_us = pl.DataFrame(
             {
                 "gvkey": ["g20", "g30", "g30"],
@@ -1968,10 +1879,10 @@ class TestHxzCharacteristicTables:
         return funda_us, fundq_us, funda_row
 
     def test_annual_table(self, test_paths):
-        """Fiscal year y-1 applies to port_year y; CRSP permnos use their CCM link,
-        and the unlinked class 31 takes its company's record."""
+        """Fiscal year y-1 applies to port_year y through the June-y gvkey; the
+        class 31 without one takes its permco's record."""
         funda_us, _, funda_row = self._inputs(test_paths)
-        out = hxz_annual_characteristics(test_paths, funda_us, funda_row, self.FIRMS)
+        out = hxz_annual_characteristics(test_paths, funda_us, funda_row)
         assert out.columns == ["id", "port_year", "inv", "be_a"]
         assert out.rows() == [
             (10, 2019, 0.1, 1.0),
@@ -1984,9 +1895,11 @@ class TestHxzCharacteristicTables:
         ]
 
     def test_us_ia_lag_after_link(self, test_paths):
-        """US I/A (at_gr1) needs the permno's previous linked record: a fiscal year
-        before the CCM link (g30 links from 2000) is no lag, so 2000 has no I/A."""
-        self._inputs(test_paths)
+        """US I/A (at_gr1) needs the link at the previous fiscal year-end: g30 links
+        to permno 30 from June 2000, so the 1999 report is no lag and fiscal 2000 has
+        no I/A."""
+        _, _, funda_row = self._inputs(test_paths)
+        self._write_msf(test_paths, [("USA", 30, "g30", 1, 30, date(2000, 6, 1), date(2002, 6, 1))])
         funda_us = pl.DataFrame(
             {
                 "gvkey": ["g30"] * 3,
@@ -1995,15 +1908,16 @@ class TestHxzCharacteristicTables:
                 "be_a": [1.0, 1.0, 1.0],
             }
         )
-        out = _hxz_us_inv_by_permno(test_paths, funda_us).sort("port_year")
-        assert out.select("permno", "port_year", "inv").rows() == [
-            (30, 2001, None),
-            (30, 2002, 1.0),
+        out = hxz_annual_characteristics(test_paths, funda_us, funda_row)
+        assert out.filter(pl.col("id") == 30).select("port_year", "inv").rows() == [
+            (2000, None),
+            (2001, None),
+            (2002, 1.0),
         ]
 
     def test_roe_table(self, test_paths):
         funda_us, fundq_us, funda_row = self._inputs(test_paths)
-        roe = hxz_roe_by_month(test_paths, fundq_us, funda_row, self.FIRMS)
+        roe = hxz_roe_by_month(test_paths, fundq_us, funda_row)
         assert roe.columns == ["id", "ym", "roe"]
 
         def at(i: int, y: int, m: int) -> list[float]:
@@ -2014,8 +1928,8 @@ class TestHxzCharacteristicTables:
         # US Compustat: month after rdq to six months after the quarter end
         assert [at(200001, 2019, m) for m in (10, 11)] == [[], [0.1]]
         assert [at(200001, 2020, m) for m in (3, 4)] == [[0.1], []]
-        # US CRSP: the CCM-linked gvkey (g30), not the world_msf gvkey; the
-        # unlinked class 31 takes its company's Roe
+        # US CRSP: the world_msf gvkey of the month (g30); class 31, without one,
+        # takes its permco's Roe
         assert at(30, 2019, 11) == [0.2]
         assert (
             roe.filter(pl.col("id") == 31)
@@ -2027,13 +1941,13 @@ class TestHxzCharacteristicTables:
 
 
 class TestHxzUsClassFill:
-    """_hxz_us_class_fill: a US share class without its own CCM-linked record
-    takes its company's record (the FF firm's smallest non-tracking permno with
-    one); tracking stocks are neither filled nor a source."""
+    """_hxz_us_class_fill: a US share class without its own record takes its
+    permco's (the permco's smallest permno with one), in the periods the class
+    has a row."""
 
     @staticmethod
     def _fill(
-        firms: list[tuple[int, int, bool, bool]],
+        firms: list[tuple[int, int, int]],
         records: list[tuple[int, int, float, float]],
     ) -> list[tuple]:
         annual = pl.DataFrame(
@@ -2041,57 +1955,20 @@ class TestHxzUsClassFill:
             schema={"id": pl.Int64, "port_year": pl.Int64, "inv": pl.Float64, "be_a": pl.Float64},
             orient="row",
         )
-        out = _hxz_us_class_fill(annual, _firm_map(firms), "port_year")
+        out = _hxz_us_class_fill(annual, _firms(firms), "port_year")
         assert out.columns == annual.columns
         return out.sort("id", "port_year").rows()
 
     def test_secondary_class_gets_company_record(self):
-        # Class 1 is linked, class 2 is not (GOOGL/GOOG)
-        firms = [(1, 1, False, False), (2, 1, False, False)]
+        # Class 1 is linked, class 2 is not (GOOGL/GOOG); class 2 lists in 2021 only
+        firms = [(1, 2020, 1), (1, 2021, 1), (2, 2021, 1)]
         out = self._fill(firms, [(1, 2020, 0.1, 5.0), (1, 2021, 0.2, 6.0)])
-        assert out == [
-            (1, 2020, 0.1, 5.0),
-            (1, 2021, 0.2, 6.0),
-            (2, 2020, 0.1, 5.0),
-            (2, 2021, 0.2, 6.0),
-        ]
-
-    def test_tracking_stock_not_filled_nor_source(self):
-        # 5 is a linked tracking stock (smallest permno), 6 the linked company
-        # class, 7 an unlinked class, 8 an unlinked tracking stock
-        firms = [
-            (5, 5, False, True),
-            (6, 5, False, False),
-            (7, 5, False, False),
-            (8, 5, False, True),
-        ]
-        out = self._fill(firms, [(5, 2020, 0.9, 1.0), (6, 2020, 0.1, 5.0)])
-        assert out == [(5, 2020, 0.9, 1.0), (6, 2020, 0.1, 5.0), (7, 2020, 0.1, 5.0)]
-
-    def test_split_permco_fills_within_each_gvkey_piece(self):
-        # One permco whose classes link to gvkeys A (10, 11) and B (12, 13):
-        # _ff_us_firm_map makes two firms. In 2021 B has no record, and A's
-        # record doesn't cross over.
-        firms = [
-            (10, 10, True, False),
-            (11, 10, True, False),
-            (12, 12, True, False),
-            (13, 12, True, False),
-        ]
-        out = self._fill(firms, [(10, 2020, 0.1, 5.0), (12, 2020, 0.3, 7.0), (10, 2021, 0.2, 6.0)])
-        assert out == [
-            (10, 2020, 0.1, 5.0),
-            (10, 2021, 0.2, 6.0),
-            (11, 2020, 0.1, 5.0),
-            (11, 2021, 0.2, 6.0),
-            (12, 2020, 0.3, 7.0),
-            (13, 2020, 0.3, 7.0),
-        ]
+        assert out == [(1, 2020, 0.1, 5.0), (1, 2021, 0.2, 6.0), (2, 2021, 0.2, 6.0)]
 
     def test_class_with_own_record_keeps_it(self):
-        # 20 and 21 both linked in 2020 and keep their own records; the unlinked
-        # 22 takes the smallest permno's; in 2021 only 20 has a record
-        firms = [(20, 20, False, False), (21, 20, False, False), (22, 20, False, False)]
+        # 20 and 21 both linked in 2020 and keep their own records; 22 takes the
+        # smallest permno's; in 2021 only 20 has a record
+        firms = [(i, y, 20) for i in (20, 21, 22) for y in (2020, 2021)]
         out = self._fill(firms, [(20, 2020, 0.1, 5.0), (21, 2020, 0.4, 5.0), (20, 2021, 0.2, 6.0)])
         assert out == [
             (20, 2020, 0.1, 5.0),

@@ -281,10 +281,6 @@ FF_RET_MAX_GAP_DAYS = 5
 # First year of book equity in the Davis-Fama-French Moody's file (load_dff_be).
 DFF_BE_FIRST_YEAR = 1926
 
-# CCM link types accepted by the HXZ builder, the same set the accounting
-# stage uses (LC, LU, LS); LN/LX/LD links and non-L types are dropped.
-CCM_LINKTYPES = ["LC", "LU", "LS"]
-
 # Early-link rule (link_accounting_to_securities): for June formations in
 # [FROM, THROUGH], a US CRSP security whose June row has no gvkey takes the permno's
 # first gvkey when it starts after the formation and within FF_CCM_BACKDATE_MAX_YEARS

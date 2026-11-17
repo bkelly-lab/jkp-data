@@ -36,7 +36,6 @@ from .compustat_correction import (
 from .config import (
     BE_DEFERRED_TAX_END_YEAR,
     CALENDAR_RUN_MAX_GAP_DAYS,
-    CCM_LINKTYPES,
     CMP_MIN_STD,
     CMP_SIZE_GROUPS,
     CORRECTION_SPILL_COMPRESSION,
@@ -71,7 +70,6 @@ from .output_writer import write_dataframe
 from .paths import (
     DataPaths,
     get_dff_be_path,
-    get_ff_tracking_stocks_path,
     get_fx_cad_backfill_path,
 )
 from .wrds_connection import (
@@ -11044,18 +11042,6 @@ def _compustat_na_filter() -> pl.Expr:
     )
 
 
-def _ciz_universe() -> pl.Expr:
-    """CRSP CIZ universe filter of the FF builder (ff_load_crsp_panel)."""
-    return (
-        (pl.col("sharetype") == "NS")
-        & (pl.col("securitytype") == "EQTY")
-        & (pl.col("securitysubtype") == "COM")
-        & (pl.col("usincflg") == "Y")
-        & pl.col("issuertype").is_in(["ACOR", "CORP"])
-        & pl.col("primaryexch").is_in(["N", "A", "Q"])
-    )
-
-
 def _collapse_to_latest_fy(lf: pl.LazyFrame, *, resort: bool = True) -> pl.LazyFrame:
     """One accounting row per (gvkey, fiscal year), keeping the latest datadate.
 
@@ -11067,95 +11053,6 @@ def _collapse_to_latest_fy(lf: pl.LazyFrame, *, resort: bool = True) -> pl.LazyF
         subset=["gvkey", "year"], keep="last", maintain_order=True
     )
     return out.sort(["gvkey", "datadate"]) if resort else out
-
-
-def _ff_us_firm_map(paths: DataPaths) -> pl.DataFrame:
-    """
-    Description:
-        The FF firm of each US CRSP permno. Fama and French form portfolios from
-        companies (CRSP permcos) and split a permco by hand where its securities
-        are not one company; this map applies those splits by rule, plus the
-        hand-kept list of tracking stocks, resources/ff_tracking_stocks.csv.
-    Steps:
-        1) CIZ universe months of each permno, and the CCM links (CCM_LINKTYPES,
-           any linkprim) active in each month.
-        2) A permco is split if, in some month, its classes link to two or more
-           gvkeys (group stocks, tracking stocks). In a split permco each class
-           belongs, for its whole life, to the piece of its last link's gvkey;
-           any other permco is one piece.
-        3) Within a piece, a permno that starts after every earlier permno has
-           ended starts a new firm (sequential listings).
-        4) id = the firm's smallest permno, so a single-class firm keeps its permno.
-        5) tracking marks the listed tracking stocks, which stay out of the sorts.
-    Output:
-        Eager [permno, id, split, tracking], one row per permno in the CIZ universe.
-    """
-    raw = paths.raw_tables_dir
-    cls = (
-        pl.scan_parquet(raw / "crsp_msf_v2.parquet")
-        .with_columns(pl.col("mthcaldt").cast(pl.Date), pl.col("permno", "permco").cast(pl.Int64))
-        .filter(_ciz_universe())
-        .select("permno", "permco", date=pl.col("mthcaldt").dt.month_end())
-        .unique()
-        .collect()
-    )
-    lnk = (
-        pl.scan_parquet(raw / "crsp_ccmxpf_lnkhist.parquet")
-        .filter(pl.col("linktype").is_in(CCM_LINKTYPES) & pl.col("lpermno").is_not_null())
-        .select(
-            pl.col("gvkey").cast(pl.Utf8),
-            pl.col("linkdt", "linkenddt").cast(pl.Date),
-            permno=pl.col("lpermno").cast(pl.Int64),
-        )
-        .collect()
-    )
-    split_months = (
-        cls.join(lnk, on="permno")
-        .filter(
-            pl.col("date").is_between(
-                pl.col("linkdt"), pl.col("linkenddt").fill_null(date(9999, 12, 31))
-            )
-        )
-        .group_by("permco", "date")
-        .agg(n_gvkey=pl.col("gvkey").n_unique())
-        .filter(pl.col("n_gvkey") > 1)
-        .select("permco", "date")
-    )
-    tracking = pl.read_csv(
-        get_ff_tracking_stocks_path(), columns=["permno"], schema_overrides={"permno": pl.Int64}
-    ).with_columns(tracking=pl.lit(True))
-    last_gvkey = (
-        lnk.sort("permno", "linkdt", "linkenddt", "gvkey", nulls_last=True)
-        .group_by("permno")
-        .agg(last_gvkey=pl.col("gvkey").last())
-    )
-    ym = pl.col("date").dt.year() * 12 + pl.col("date").dt.month()
-    piece = ["permco", "piece"]
-    return (
-        cls.group_by("permno")
-        .agg(permco=pl.col("permco").sort_by("date").last(), first=ym.min(), last=ym.max())
-        .join(
-            split_months.select("permco").unique().with_columns(split=pl.lit(True)),
-            on="permco",
-            how="left",
-        )
-        .join(last_gvkey, on="permno", how="left")
-        .with_columns(pl.col("split").fill_null(False))
-        .with_columns(
-            piece=pl.when(pl.col("split")).then(pl.col("last_gvkey")).otherwise(None).fill_null("")
-        )
-        .sort("permco", "piece", "first", "permno")
-        .with_columns(prev_last=pl.col("last").cum_max().shift(1).over(piece))
-        .with_columns(
-            seq=(pl.col("prev_last").is_null() | (pl.col("first") > pl.col("prev_last")))
-            .cum_sum()
-            .over(piece)
-        )
-        .with_columns(id=pl.col("permno").min().over([*piece, "seq"]))
-        .join(tracking, on="permno", how="left")
-        .select("permno", "id", "split", pl.col("tracking").fill_null(False))
-        .sort("permno")
-    )
 
 
 def _ff_load_funda_na(paths: DataPaths) -> pl.LazyFrame:
@@ -11432,6 +11329,11 @@ def hxz_load_crsp(
 ) -> pl.DataFrame:
     """Load CRSP CIZ (msf_v2 or dsf_v2); permno-level (no permco aggregation).
 
+    Universe, as the FF builder's (load_ff_universe): JKP's CRSP common-share rows
+    (world_msf/world_dsf common == 1) of US-incorporated companies (CIZ usincflg Y)
+    listed on NYSE, AMEX or NASDAQ (CIZ primaryexch N, A or Q); NYSE (N) forms the
+    breakpoint pool.
+
     ME is JKP's market equity (me) from world_msf/world_dsf. A stock with a missing June
     ME gets no size or I/A portfolio from July to June, and a missing ME at the end of
     month t-1 (day t-1 for daily) gives it no weight in month t.
@@ -11460,14 +11362,16 @@ def hxz_load_crsp(
     key = pl.col(date_c).dt.month_end() if freq == "monthly" else pl.col(date_c)
     world_ret = (
         pl.scan_parquet(paths.interim_dir / world_f)
-        .filter(pl.col("source_crsp") == 1)
+        .filter((pl.col("source_crsp") == 1) & (pl.col("common") == 1))
         .select("id", world_d, "ret", "me", *(["sic"] if freq == "monthly" else []))
     )
     lf = (
         pl.scan_parquet(paths.raw_tables_dir / pq)
-        .filter(date_floor & _ciz_universe())
+        .filter(
+            date_floor & (pl.col("usincflg") == "Y") & pl.col("primaryexch").is_in(["N", "A", "Q"])
+        )
         .with_columns(pl.col(retx_c, prc_c).cast(pl.Float64))
-        .join(world_ret, left_on=["permno", key], right_on=["id", world_d], how="left")
+        .join(world_ret, left_on=["permno", key], right_on=["id", world_d], how="inner")
     )
     industry: list[str] = []
     if freq == "monthly":
@@ -11497,7 +11401,7 @@ def hxz_load_funda(paths: DataPaths, acc: pl.DataFrame) -> pl.DataFrame:
     BE: jkp be_x (null when <= 0) from `acc` at the record's datadate.
     I/A: jkp at_gr1 from `acc` (_jkp_annual_acc) at the record's datadate, null when
     the gvkey has no report exactly 12 months earlier. CRSP securities also need the
-    permno's previous linked record (_hxz_us_inv_by_permno).
+    link at the previous fiscal year-end (hxz_annual_characteristics).
 
     Output: Eager [gvkey, datadate, be_a, inv].
     """
@@ -11542,56 +11446,6 @@ def hxz_load_fundq(paths: DataPaths) -> pl.DataFrame:
         .unique(subset=["gvkey", "fyearq", "fqtr"], keep="first", maintain_order=True)
         .sort(["gvkey", "fyearq", "fqtr"])
         .select("gvkey", "datadate", "fyr", "fyearq", "fqtr", "rdq", "n")
-        .collect()
-    )
-
-
-def _hxz_best_link(
-    df: pl.DataFrame | pl.LazyFrame, *, subset: list[str], tail_key: str
-) -> pl.DataFrame | pl.LazyFrame:
-    """linkprim DESC, linktype ASC, longest-lived link DESC, linkdt ASC, tail_key ASC."""
-    return df.sort(
-        [*subset, "linkprim", "linktype", "_link_days", "linkdt", tail_key],
-        descending=[False] * len(subset) + [True, False, True, False, False],
-    ).unique(subset=subset, keep="first", maintain_order=True)
-
-
-def _hxz_ccm_links(paths: DataPaths, comp: pl.DataFrame | pl.LazyFrame) -> pl.LazyFrame:
-    """Every CCM link (linktype in CCM_LINKTYPES, linkprim P or C) of each comp row's
-    gvkey that is active at its datadate, with permno and the link length _link_days
-    that _hxz_best_link ranks on."""
-    lnk = (
-        pl.scan_parquet(paths.raw_tables_dir / "crsp_ccmxpf_lnkhist.parquet")
-        .filter(pl.col("linktype").is_in(CCM_LINKTYPES) & pl.col("linkprim").is_in(["P", "C"]))
-        .select("gvkey", "lpermno", "linkprim", "linktype", "linkdt", "linkenddt")
-        .with_columns(
-            pl.col("lpermno").cast(pl.Int64),
-            pl.col("linkdt", "linkenddt").cast(pl.Date),
-        )
-    )
-    return (
-        comp.lazy()
-        .join(lnk, on="gvkey", how="inner")
-        .filter(
-            (pl.col("linkdt") <= pl.col("datadate"))
-            & (pl.col("linkenddt").is_null() | (pl.col("linkenddt") >= pl.col("datadate")))
-        )
-        .rename({"lpermno": "permno"})
-        .with_columns(
-            _link_days=(
-                pl.coalesce(pl.col("linkenddt"), pl.lit(date(9999, 12, 31))) - pl.col("linkdt")
-            ).dt.total_days()
-        )
-    )
-
-
-def hxz_link_compustat(paths: DataPaths, comp: pl.DataFrame) -> pl.DataFrame:
-    """gvkey → permno via CCM; per-row datadate gating (NOT jun_end as FF
-    uses — HXZ links at fiscal-q-end). Primary first; one (datadate, permno)."""
-    return (
-        _hxz_ccm_links(paths, comp)
-        .pipe(_hxz_best_link, subset=["datadate", "permno"], tail_key="gvkey")
-        .drop("linktype", "_link_days")
         .collect()
     )
 
@@ -11801,31 +11655,19 @@ def _hxz_us_roe_windows(fq: pl.DataFrame) -> pl.DataFrame:
     )
 
 
-def _hxz_us_inv_by_permno(paths: DataPaths, funda_us: pl.DataFrame) -> pl.DataFrame:
-    """US I/A linked to permno via CCM at fiscal year end; latest fiscal record
-    per (permno, year), keyed to the July-June year it applies to.
-    I/A (jkp at_gr1) needs the permno's previous linked record to be the same
-    gvkey's prior calendar year: a record from before the firm's CRSP link, such as a
-    pre-IPO year, is no lag.
-    Output: [permno, port_year, inv, be_a]."""
-    consecutive = (pl.col("year") - pl.col("year").shift(1).over("permno") == 1) & (
-        pl.col("gvkey") == pl.col("gvkey").shift(1).over("permno")
-    )
+def _hxz_us_crsp_months(paths: DataPaths) -> pl.DataFrame:
+    """Every US CRSP security-month of world_msf with JKP's CCM gvkey (null when
+    unlinked) and its company, the permco. Output: Eager [id, eom, firm, gvkey]."""
     return (
-        hxz_link_compustat(
-            paths,
-            funda_us.with_columns(year=pl.col("datadate").dt.year()).select(
-                "gvkey", "datadate", "year", "inv", "be_a"
-            ),
+        pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
+        .filter(pl.col("source_crsp") == 1)
+        .select(
+            pl.col("id").cast(pl.Int64),
+            "eom",
+            firm=pl.col("permco").cast(pl.Int64),
+            gvkey=pl.col("gvkey").cast(pl.Utf8),
         )
-        .sort(["permno", "datadate"])
-        .with_columns(inv=pl.when(consecutive).then(pl.col("inv")))
-        .sort(["permno", "year", "datadate"])
-        # `unique(keep="last")` after sort: deterministic latest-datadate-per-
-        # (permno, year). `group_by().agg(last())` was non-deterministic because
-        # polars group_by doesn't preserve outer sort order within groups.
-        .unique(subset=["permno", "year"], keep="last", maintain_order=True)
-        .select("permno", (pl.col("year") + 1).alias("port_year"), "inv", "be_a")
+        .collect()
     )
 
 
@@ -11850,11 +11692,11 @@ def _hxz_us_roe_by_month(windows: pl.DataFrame, key: str) -> pl.DataFrame:
 
 def _hxz_inv_by_gvkey(funda: pl.DataFrame) -> pl.DataFrame:
     """Latest fiscal year-end record per (gvkey, year), keyed to the July-June
-    year it applies to. Output: [gvkey, port_year, inv, be_a]."""
+    year it applies to. Output: [gvkey, port_year, datadate, inv, be_a]."""
     return (
         funda.sort(["gvkey", "year", "datadate"])
         .unique(subset=["gvkey", "year"], keep="last", maintain_order=True)
-        .select("gvkey", (pl.col("year") + 1).alias("port_year"), "inv", "be_a")
+        .select("gvkey", (pl.col("year") + 1).alias("port_year"), "datadate", "inv", "be_a")
     )
 
 
@@ -11863,32 +11705,28 @@ def _hxz_ym(date_col: str) -> pl.Expr:
     return (pl.col(date_col).dt.year() * 12 + pl.col(date_col).dt.month()).cast(pl.Int64)
 
 
-def _hxz_us_class_fill(crsp: pl.DataFrame, firm_map: pl.DataFrame, period: str) -> pl.DataFrame:
+def _hxz_us_class_fill(crsp: pl.DataFrame, firms: pl.DataFrame, period: str) -> pl.DataFrame:
     """
     Description:
-        Gives a US share class without its own CCM-linked record its company's
+        Gives a US share class without its own linked record its company's
         record, so every class of a company carries the company's I/A or Roe.
-        The company is the FF firm (_ff_us_firm_map): the permco, split by gvkey
-        where its classes are separate companies, with a later listing as a new
-        firm. Tracking stocks keep their own records only: they are neither
-        filled nor a source.
+        The company is the CRSP permco, as in the FF builder.
     Steps:
-        1) Source: per (firm, period), the record of the firm's smallest
-           non-tracking permno that has one.
-        2) Every other non-tracking class of the firm without its own record
-           that period takes the source record.
+        1) Source: per (firm, period), the record of the firm's smallest permno
+           that has one.
+        2) Every other class of the firm without its own record that period takes
+           the source record.
     Output:
         crsp plus the filled rows, same columns, keyed by (id = permno, period).
     """
-    classes = firm_map.filter(~pl.col("tracking")).select(id="permno", firm="id")
     source = (
-        crsp.join(classes, on="id")
+        crsp.join(firms, on=["id", period])
         .sort("firm", period, "id")
         .unique(["firm", period], keep="first", maintain_order=True)
         .drop("id")
     )
     filled = (
-        classes.join(source, on="firm")
+        firms.join(source, on=["firm", period])
         .join(crsp, on=["id", period], how="anti")
         .select(crsp.columns)
     )
@@ -11896,7 +11734,7 @@ def _hxz_us_class_fill(crsp: pl.DataFrame, firm_map: pl.DataFrame, period: str) 
 
 
 def hxz_annual_characteristics(
-    paths: DataPaths, funda_us: pl.DataFrame, funda_row: pl.DataFrame, firm_map: pl.DataFrame
+    paths: DataPaths, funda_us: pl.DataFrame, funda_row: pl.DataFrame
 ) -> pl.DataFrame:
     """
     Description:
@@ -11905,9 +11743,12 @@ def hxz_annual_characteristics(
         calendar year y-1. The published ia_hxz and the June sorts both read this
         table.
     Steps:
-        1) CRSP securities: funda_us linked to permno by CCM at the fiscal
-           year-end, I/A computed after the link (_hxz_us_inv_by_permno); a class
-           without its own link takes its company's record (_hxz_us_class_fill).
+        1) CRSP securities: port_year y takes the record of the gvkey JKP links to
+           the security on its June-y world_msf row, as the FF builder does. I/A
+           also needs the security's world_msf row at the previous fiscal year-end
+           to carry the same gvkey: a lag from before the firm's CRSP link, such as
+           a pre-IPO year, is no lag. A class without its own record takes its
+           permco's (_hxz_us_class_fill).
         2) Compustat securities: their world_msf gvkey (_compustat_id_gvkey),
            matched to funda_us in the US and funda_row elsewhere.
     Output:
@@ -11922,10 +11763,21 @@ def hxz_annual_characteristics(
         ],
         how="vertical_relaxed",
     ).with_columns(pl.col("gvkey").cast(pl.Utf8))
+    months = _hxz_us_crsp_months(paths)
+    june = months.filter(pl.col("eom").dt.month() == 6).select(
+        "id", "firm", "gvkey", port_year=pl.col("eom").dt.year()
+    )
     crsp = (
-        _hxz_us_inv_by_permno(paths, funda_us)
-        .select(pl.col("permno").cast(pl.Int64).alias("id"), "port_year", "inv", "be_a")
-        .pipe(_hxz_us_class_fill, firm_map, "port_year")
+        june.join(by_gvkey.filter("us").drop("us"), on=["gvkey", "port_year"])
+        .with_columns(eom=pl.col("datadate").dt.offset_by("-1y").dt.month_end())
+        .join(months.select("id", "eom", prior_gvkey="gvkey"), on=["id", "eom"], how="left")
+        .select(
+            "id",
+            "port_year",
+            inv=pl.when(pl.col("prior_gvkey") == pl.col("gvkey")).then(pl.col("inv")),
+            be_a=pl.col("be_a"),
+        )
+        .pipe(_hxz_us_class_fill, june.select("id", "port_year", "firm"), "port_year")
     )
     compustat = (
         _compustat_id_gvkey(paths)
@@ -11940,7 +11792,7 @@ def hxz_annual_characteristics(
 
 
 def hxz_roe_by_month(
-    paths: DataPaths, fundq_us: pl.DataFrame, funda_row: pl.DataFrame, firm_map: pl.DataFrame
+    paths: DataPaths, fundq_us: pl.DataFrame, funda_row: pl.DataFrame
 ) -> pl.DataFrame:
     """
     Description:
@@ -11951,10 +11803,9 @@ def hxz_roe_by_month(
         1) US: quarterly Roe = jkp's niq_be (IBQ over the be_x of 3 months
            earlier, _jkp_quarterly_roe), usable from the month after the
            announcement (rdq) to HXZ_US_ROE_MAX_LAG_MONTHS after the quarter end; the latest quarter wins (_hxz_us_roe_windows,
-           _hxz_us_roe_by_month). CRSP securities link by CCM at the quarter end,
-           and a class without its own link takes its company's Roe
-           (_hxz_us_class_fill); Compustat securities link by their world_msf
-           gvkey.
+           _hxz_us_roe_by_month). Each security takes the Roe of the gvkey JKP
+           links to it in world_msf that month; a CRSP class without one takes its
+           permco's Roe (_hxz_us_class_fill).
         2) Elsewhere: annual roe_a, usable from HXZ_ROW_ROE_MIN_LAG_MONTHS to
            HXZ_ROW_ROE_MAX_LAG_MONTHS after the fiscal year-end; the latest fiscal
            year wins.
@@ -11985,10 +11836,11 @@ def hxz_roe_by_month(
         [_hxz_us_roe_by_month(_hxz_us_roe_windows(fq), "gvkey").with_columns(us=pl.lit(True)), row],
         how="vertical_relaxed",
     ).select(pl.col("gvkey").cast(pl.Utf8), pl.col("ym").cast(pl.Int64), "roe", "us")
+    months = _hxz_us_crsp_months(paths).select("id", "firm", "gvkey", ym=_hxz_ym("eom"))
     crsp = (
-        _hxz_us_roe_by_month(hxz_link_compustat(paths, fq).pipe(_hxz_us_roe_windows), "permno")
-        .select(pl.col("permno").cast(pl.Int64).alias("id"), "ym", "roe")
-        .pipe(_hxz_us_class_fill, firm_map, "ym")
+        months.join(by_gvkey.filter("us"), on=["gvkey", "ym"])
+        .select("id", "ym", "roe")
+        .pipe(_hxz_us_class_fill, months.drop("gvkey"), "ym")
     )
     compustat = (
         _compustat_id_gvkey(paths)
@@ -12206,9 +12058,10 @@ def gen_hxz_data(
         decide only which stocks enter a sort.
         - US: CRSP CIZ securities; each share class is its own stock, sized and
           weighted by its own ME (permno level, no share-class aggregation), as
-          Hou, Xue and Zhang define ME per stock; NYSE breakpoints. A class
-          without its own CCM link takes its company's I/A and Roe
-          (_hxz_us_class_fill), so it enters the sorts and the published file
+          Hou, Xue and Zhang define ME per stock; NYSE breakpoints. Accounting
+          links through the gvkey JKP attaches to each security in world_msf,
+          as in the FF builder; a class without one takes its permco's I/A and
+          Roe (_hxz_us_class_fill), so it enters the sorts and the published file
           like the company's linked class. Hou, Xue and Zhang don't say how they
           link classes to Compustat; this fill is our choice. Returns come from
           JKP's world_msf/world_dsf, so they include CRSP's delisting return (-30%
@@ -12247,7 +12100,7 @@ def gen_hxz_data(
     Steps:
         1) US fiscal quarters with their rdq, one row per quarter end, and jkp's
            niq_be at that quarter end; US annual and ex-US Compustat.
-        2) The FF firm map (_ff_us_firm_map), the I/A and Roe tables; write the
+        2) The I/A and Roe tables; write the
            characteristics: every world_msf security-month joined on its
            July-June year and year-month.
         3) Monthly panel; size, I/A and Roe portfolios from the same tables.
@@ -12276,10 +12129,9 @@ def gen_hxz_data(
     )
     funda_row = hxz_load_compustat_row(paths, acc)
     del acc
-    firm_map = _ff_us_firm_map(paths)
-    annual = hxz_annual_characteristics(paths, funda_us, funda_row, firm_map)
-    roe = hxz_roe_by_month(paths, fundq_us, funda_row, firm_map)
-    del funda_us, fundq_us, funda_row, firm_map
+    annual = hxz_annual_characteristics(paths, funda_us, funda_row)
+    roe = hxz_roe_by_month(paths, fundq_us, funda_row)
+    del funda_us, fundq_us, funda_row
     (
         pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
         .select("excntry", pl.col("id").cast(pl.Int64), date=pl.col("eom"))

@@ -1104,45 +1104,6 @@ def gen_comp_fundq(reg: pl.DataFrame, rng: np.random.Generator) -> pl.DataFrame:
     return _gen_fundq(reg, rng, is_global=False)
 
 
-def gen_ccm_lnkhist(reg: pl.DataFrame, nrng: np.random.Generator) -> pl.DataFrame:
-    """CCM link table: one LC/P link per US firm spanning inception to delisting.
-
-    Real tables have 34.5% L* links (never null lpermno), 27.4% of them still open, and the
-    rest non-L links (NR/NU, 18% open) with null lpermno. Open links are closed at DATE_END (the last
-    CRSP date of a firm alive at the end), which cannot change linking inside the sample.
-    """
-    us = reg.filter(pl.col("excntry") == "USA")
-    links = us.select(
-        "gvkey",
-        lpermno=pl.col("permno").cast(pl.Float64),
-        linktype=pl.lit("LC"),
-        linkprim=pl.lit("P"),
-        linkdt=pl.col("inception_eom"),
-        linkenddt=pl.col("delisting_eom"),
-    )
-    is_open = links["linkenddt"].is_null().to_numpy()
-    close = is_open & (nrng.random(links.height) < (is_open.mean() - 0.274) / is_open.mean())
-    links = links.with_columns(
-        linkenddt=pl.when(pl.Series(close)).then(DATE_END).otherwise(pl.col("linkenddt"))
-    )
-    n_extra = round(links.height * 0.655 / 0.345)
-    extra = us[nrng.integers(0, us.height, size=n_extra)].select(
-        "gvkey",
-        lpermno=pl.lit(None, dtype=pl.Float64),
-        linktype=pl.Series(nrng.choice(["NR", "NU"], size=n_extra)),
-        linkprim=pl.lit("C"),
-        linkdt=pl.col("inception_eom"),
-        linkenddt=pl.coalesce("delisting_eom", pl.lit(DATE_END)),
-    )
-    # real non-L links are 18% open
-    extra = extra.with_columns(
-        linkenddt=pl.when(pl.Series(nrng.random(n_extra) < 0.18))
-        .then(None)
-        .otherwise(pl.col("linkenddt"))
-    )
-    return pl.concat([links, extra])
-
-
 def gen_acc_std_qtr(fundq: pl.DataFrame) -> pl.DataFrame:
     """Synthesize jkp's standardized quarterly accounting panel (``acc_std_qtr``) for
     the US HXZ Roe (``_jkp_quarterly_roe``): a monthly grid per gvkey from the first
@@ -1205,7 +1166,6 @@ def write_synthetic_wrds(out_dir: Path, seed: int = SEED) -> None:
     fundq = gen_comp_fundq(reg, hrng)
     _write(fundq, out_dir, "comp_fundq")
     _write(gen_acc_std_qtr(fundq), out_dir, "acc_std_qtr")
-    _write(gen_ccm_lnkhist(reg, np.random.default_rng(seed + 3)), out_dir, "crsp_ccmxpf_lnkhist")
     _write(gen_crsp_stksecurityinfohist(reg), out_dir, "crsp_stksecurityinfohist")
 
 
