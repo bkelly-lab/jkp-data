@@ -11362,7 +11362,7 @@ def hxz_annual_characteristics(paths: DataPaths) -> pl.DataFrame:
         year they apply to: port_year y uses the fiscal year ending in calendar
         year y-1. The published ia_hxz and the June sorts both read this table. The
         records and the link are the FF builder's: JKP's fiscal records
-        (select_ff_fiscal_records; I/A is at_gr1, BE is be_x and 0 when BE <= 0),
+        (select_ff_fiscal_records; I/A is at_gr1, BE is be_x),
         linked through the gvkey on the security's June-y world_msf row
         (link_accounting_to_securities), without the DFF splice.
     Steps:
@@ -11404,7 +11404,8 @@ def hxz_annual_characteristics(paths: DataPaths) -> pl.DataFrame:
             inv=pl.when(pl.col("crsp").is_null() | (pl.col("prior_gvkey") == pl.col("gvkey"))).then(
                 pl.col("inv")
             ),
-            be_a=pl.col("be"),
+            # be_x: null both when BE <= 0 and when its inputs are missing
+            be_a=pl.when(pl.col("be") > 0).then(pl.col("be")),
         )
         .pipe(_hxz_us_class_fill, classes, "port_year")
         .sort("id", "port_year")
