@@ -1383,6 +1383,35 @@ class TestHxzClassifySizeIa:
         assert result_us["sizeport"][2] == 2
         assert result_us["sizeport"][3] == 2
 
+    def test_us_size_median_counts_missing_be(self):
+        """US size median pools NYSE non-financials with a missing BE (id 3), not
+        BE <= 0 (id 4) or financials (id 5); the I/A pool stays the eligible ones."""
+        rows = [
+            {
+                "excntry": "USA",
+                "id": i,
+                "permno": i,
+                "date": date(2020, 6, 30),
+                "exchcd": 1,
+                "elig": be is not None and be > 0 and not fin,
+                "me": me,
+                "inv": 0.1,
+                "be_a": be,
+                "is_fin": fin,
+            }
+            for i, me, be, fin in [
+                (1, 10.0, 1.0, False),
+                (2, 20.0, 1.0, False),
+                (3, 30.0, None, False),
+                (4, 5.0, -1.0, False),
+                (5, 1.0, 1.0, True),
+            ]
+        ]
+        result = _hxz_classify_size_ia(self._make_us_frame(rows)).sort("id")
+        # Pool me = [10, 20, 30]: median 20, so id 2 is small; without id 3 it would
+        # be [10, 20] and the median 10.
+        assert result["sizeport"].to_list()[:2] == [1, 1]
+
     def test_us_invport_assignment(self):
         """US: invport based on inv 30/70 breakpoints from NYSE pool."""
         # 10 stocks with inv=0.1,0.2,...,1.0; Q30=0.3, Q70=0.7 (QUANTILE_DISC)

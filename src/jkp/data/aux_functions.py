@@ -12423,15 +12423,27 @@ def _hxz_classify_size_ia(
     size_ia_form: pl.DataFrame, min_stocks_bp: int = FACTOR_MIN_STOCKS_BP
 ) -> pl.DataFrame:
     """Apply country-aware breakpoints + bucket cuts to June size+inv frame.
-    US: NYSE-only pool, per-date breaks. ROW: size_grp pool + min_stocks_bp
+    US: NYSE-only pools, per-date breaks; the size median pool keeps NYSE stocks
+    with a missing BE (non-financial, ME > 0, BE not <= 0), the I/A pool is the
+    eligible NYSE stocks. ROW: size_grp pool + min_stocks_bp
     gate, per-(excntry, date) breaks. Returns June-level classified frame
     with `sizeport`, `invport` (and `inv` preserved for downstream)."""
     specs = [("me", 0.50, "sizemedn"), ("inv", 0.30, "inv30"), ("inv", 0.70, "inv70")]
 
-    # US: NYSE-only pool, per-date breaks (sizemedn always present)
+    # US: NYSE-only pools, per-date breaks (sizemedn always present). The size
+    # median also counts NYSE stocks without BE; only BE <= 0 leaves its pool.
     us = size_ia_form.filter(pl.col("excntry") == US_EXCNTRY)
-    us_breaks = country_breakpoints(
-        us, specs, group_keys=["date"], pool=(pl.col("exchcd") == 1) & pl.col("elig")
+    nyse = pl.col("exchcd") == 1
+    size_pool = (
+        nyse
+        & ~pl.col("is_fin")
+        & (pl.col("be_a").is_null() | (pl.col("be_a") > 0))
+        & (pl.col("me") > 0)
+    )
+    us_breaks = country_breakpoints(us, specs[:1], group_keys=["date"], pool=size_pool).join(
+        country_breakpoints(us, specs[1:], group_keys=["date"], pool=nyse & pl.col("elig")),
+        on="date",
+        how="left",
     )
     us_cls = (
         us.join(us_breaks, on=["date"], how="left")
