@@ -11754,11 +11754,9 @@ def hxz_load_crsp(
 ) -> pl.DataFrame:
     """Load CRSP CIZ (msf_v2 or dsf_v2); permno-level (no permco aggregation).
 
-    Monthly ME is missing when the month's price (mthprc) is not from its last trading day
-    (mthprcdt missing or different from mthcaldt), as in HXZ. A stock with a missing June ME
-    gets no size or I/A portfolio from July to June, and a missing ME at the end of month
-    t-1 gives it no weight in month t. This ME only sizes and weights the HXZ sorts; the
-    published size variable is JKP's market_equity.
+    ME is JKP's market equity (me) from world_msf/world_dsf. A stock with a missing June
+    ME gets no size or I/A portfolio from July to June, and a missing ME at the end of
+    month t-1 (day t-1 for daily) gives it no weight in month t.
 
     Industry (siccd, is_fin) is attached to the monthly file only: it decides sort
     eligibility, and the daily factors take their portfolios from the monthly sorts.
@@ -11780,15 +11778,12 @@ def hxz_load_crsp(
     )
     date_c, retx_c, prc_c = f"{p}caldt", f"{p}retx", f"{p}prc"
     date_floor = pl.lit(True) if date_start is None else pl.col(date_c) >= date_start
-    # /1000: CIZ shrout is in thousands; me in USD millions matches the
-    # jkp world_msf convention so US and ex-US ME share one unit.
-    me = pl.col(prc_c).abs() * pl.col("shrout") / 1000.0
     # mthcaldt is the month's last trading day; world_msf is keyed by month-end.
     key = pl.col(date_c).dt.month_end() if freq == "monthly" else pl.col(date_c)
     world_ret = (
         pl.scan_parquet(paths.interim_dir / world_f)
         .filter(pl.col("source_crsp") == 1)
-        .select("id", world_d, "ret", *(["sic"] if freq == "monthly" else []))
+        .select("id", world_d, "ret", "me", *(["sic"] if freq == "monthly" else []))
     )
     lf = (
         pl.scan_parquet(paths.raw_tables_dir / pq)
@@ -11798,7 +11793,6 @@ def hxz_load_crsp(
     )
     industry: list[str] = []
     if freq == "monthly":
-        me = pl.when(pl.col("mthprcdt") == pl.col("mthcaldt")).then(me)
         lf = hxz_attach_siccd(paths, lf, date_c).with_columns(
             is_fin=pl.coalesce(pl.col("sic").is_between(6000, 6999), "is_fin")
         )
@@ -11811,7 +11805,7 @@ def hxz_load_crsp(
         pl.col(retx_c).alias("retx"),
         pl.col(prc_c).alias("prc"),
         "shrout",
-        me.alias("me"),
+        "me",
         pl.col("primaryexch")
         .replace_strict({"N": 1, "A": 2, "Q": 3}, default=None, return_dtype=pl.Int64)
         .alias("exchcd"),
@@ -12614,9 +12608,9 @@ def gen_hxz_data(
           like the company's linked class. Hou, Xue and Zhang don't say how they
           link classes to Compustat; this fill is our choice. Returns come from
           JKP's world_msf/world_dsf, so they include CRSP's delisting return (-30%
-          where a bad delisting has none). As in HXZ, a month's ME is missing when
-          its CIZ price is not from the month's last trading day: a missing June ME
-          leaves the stock out of the size and I/A sorts from July to June, and
+          where a bad delisting has none). ME is JKP's me, so unlike HXZ a price
+          not from the month's last trading day still gives an ME. A missing June
+          ME leaves the stock out of the size and I/A sorts from July to June, and
           a missing ME at the end of month t-1 leaves it out of month t's
           returns.
         - There is no me_hxz characteristic, as there is no me_ff: ME decides

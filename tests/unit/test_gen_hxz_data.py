@@ -366,9 +366,9 @@ class TestHxzAttachSiccd:
 
 
 class TestHxzLoadCrsp:
-    """Tests for hxz_load_crsp: the HXZ month-end price rule, and returns from the world files."""
+    """Tests for hxz_load_crsp: ME and returns from the world files."""
 
-    def test_me_missing_when_price_not_from_last_trading_day(self, test_paths):
+    def test_me_from_world_msf_whatever_the_price_date(self, test_paths):
         eom = date(2020, 6, 30)
         n = 2
         pl.DataFrame(
@@ -404,14 +404,15 @@ class TestHxzLoadCrsp:
                 "eom": [eom, eom],
                 "source_crsp": [1, 1],
                 "ret": [0.01, 0.02],
+                "me": [11.0, 25.0],
                 "sic": [3000, 3000],
             }
         ).write_parquet(test_paths.interim_dir / "world_msf.parquet")
 
         out = hxz_load_crsp(test_paths, "monthly").sort("permno")
 
-        # Price from June 26 (not the last trading day): ME missing, return kept.
-        assert out["me"].to_list() == [10.0, None]
+        # ME is JKP's me, also for permno 2 whose price is from June 26.
+        assert out["me"].to_list() == [11.0, 25.0]
         assert out["ret"].to_list() == [0.01, 0.02]
 
     def test_monthly_ret_from_world_msf_at_month_end(self, test_paths):
@@ -450,6 +451,7 @@ class TestHxzLoadCrsp:
                 "eom": [date(2020, 6, 30)] * n,
                 "source_crsp": [1, 0],
                 "ret": [-0.29, 0.5],
+                "me": [10.0, 20.0],
                 "sic": [3000] * n,
             }
         ).write_parquet(test_paths.interim_dir / "world_msf.parquet")
@@ -487,6 +489,7 @@ class TestHxzLoadCrsp:
                 "date": [date(2020, 6, 30)] * n,
                 "source_crsp": [1, 0],
                 "ret": [-0.29, 0.5],
+                "me": [10.0, 8.0],
             }
         ).write_parquet(test_paths.interim_dir / "world_dsf.parquet")
 
@@ -497,7 +500,7 @@ class TestHxzLoadCrsp:
 
 
 class TestHxzLoadCrspPrices:
-    """hxz_load_crsp: D4 month-end price rule on ME, and the industry columns by frequency."""
+    """hxz_load_crsp: the industry columns by frequency."""
 
     _UNIVERSE = {
         "sharetype": "NS",
@@ -507,49 +510,6 @@ class TestHxzLoadCrspPrices:
         "issuertype": "CORP",
         "primaryexch": "N",
     }
-
-    def test_monthly_me_is_abs_prc_times_shrout_only_on_price_date(self, test_paths):
-        """ME = |prc| * shrout / 1000 when mthprcdt == mthcaldt; null when mthprcdt is null
-        or differs. (The mismatch case alone is in TestHxzLoadCrsp.)"""
-        eom = date(2020, 6, 30)
-        n = 4
-        pl.DataFrame(
-            {
-                "permno": [1, 2, 3, 4],
-                "permco": [1, 2, 3, 4],
-                "mthcaldt": [eom] * n,
-                "mthprcdt": [eom, None, eom, date(2020, 6, 29)],
-                "mthret": [0.01] * n,
-                "mthretx": [0.01] * n,
-                "mthprc": [10.0, 20.0, -8.0, 30.0],
-                "shrout": [1000.0, 1000.0, 500.0, 1000.0],
-                **{k: [v] * n for k, v in self._UNIVERSE.items()},
-            },
-            schema_overrides={"mthprcdt": pl.Date},
-        ).write_parquet(test_paths.raw_tables_dir / "crsp_msf_v2.parquet")
-        pl.DataFrame(
-            {
-                "permno": [1, 2, 3, 4],
-                "secinfostartdt": [date(2000, 1, 1)] * n,
-                "secinfoenddt": [None] * n,
-                "siccd": [3000] * n,
-            },
-            schema_overrides={"secinfoenddt": pl.Date},
-        ).write_parquet(test_paths.raw_tables_dir / "crsp_stksecurityinfohist.parquet")
-        pl.DataFrame(
-            {
-                "id": [1, 2, 3, 4],
-                "eom": [eom] * n,
-                "source_crsp": [1] * n,
-                "ret": [0.01] * n,
-                "sic": [3000] * n,
-            }
-        ).write_parquet(test_paths.interim_dir / "world_msf.parquet")
-
-        out = hxz_load_crsp(test_paths, "monthly").sort("permno")
-
-        assert out["me"].to_list() == [10.0, None, 4.0, None]  # |-8| * 500 / 1000
-        assert {"siccd", "is_fin"} <= set(out.columns)
 
     def test_is_fin_from_world_msf_sic_then_crsp_siccd(self, test_paths):
         """is_fin reads JKP's world_msf sic (Compustat first) and falls back to CRSP siccd."""
@@ -583,6 +543,7 @@ class TestHxzLoadCrspPrices:
                 "eom": [eom] * n,
                 "source_crsp": [1] * n,
                 "ret": [0.01] * n,
+                "me": [10.0] * n,
                 "sic": [6020, 3000, None],
             }
         ).write_parquet(test_paths.interim_dir / "world_msf.parquet")
@@ -592,7 +553,7 @@ class TestHxzLoadCrspPrices:
         assert out["is_fin"].to_list() == [True, False, True]
 
     def test_daily_has_me_without_industry_columns(self, test_paths):
-        """Daily ME has no price-date rule, and no stksecurityinfohist is read (none written)."""
+        """Daily ME is world_dsf me, and no stksecurityinfohist is read (none written)."""
         n = 2
         pl.DataFrame(
             {
@@ -612,6 +573,7 @@ class TestHxzLoadCrspPrices:
                 "date": [date(2020, 6, 29), date(2020, 6, 30)],
                 "source_crsp": [1, 1],
                 "ret": [0.01, 0.02],
+                "me": [10.0, 12.0],
             }
         ).write_parquet(test_paths.interim_dir / "world_dsf.parquet")
 
