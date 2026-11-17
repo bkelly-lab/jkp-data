@@ -53,7 +53,7 @@ def _fiscal_change_rows(gvkey):
     ]
 
 
-def test_hxz_load_funda_collapses_and_takes_at_gr1(test_paths):
+def test_hxz_load_funda_collapses_and_takes_be_x_at_gr1(test_paths):
     pl.DataFrame(_fiscal_change_rows("001")).with_columns(
         pl.col("datadate").cast(pl.Date),
         *[pl.col(c).cast(pl.Float64) for c in _FLOAT_COLS],
@@ -75,6 +75,7 @@ def test_hxz_load_funda_collapses_and_takes_at_gr1(test_paths):
     r2019 = out.filter(pl.col("datadate") == date(2019, 12, 31))
     assert r2019["inv"].item() is not None
     assert abs(r2019["inv"].item() - 0.20) < 1e-9
+    assert r2019["be_a"].item() == 10.0  # jkp be_x, not the raw-funda formula
 
 
 def _write_compustat(path, rows, *, na):

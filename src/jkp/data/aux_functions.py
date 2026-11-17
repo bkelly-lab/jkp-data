@@ -11820,32 +11820,25 @@ def hxz_load_crsp(
 
 
 def hxz_load_funda(paths: DataPaths, acc: pl.DataFrame) -> pl.DataFrame:
-    """Annual BE and I/A per (gvkey, fiscal year).
+    """Annual BE and I/A per (gvkey, fiscal year), from jkp's standardized panel as ex US.
 
-    BE: SEQ → CEQ+PSTK → AT-LT, plus TXDITC unconditionally,
-    minus preferred (PSTKRV → PSTKL → PSTK).
+    BE: jkp be_x (null when <= 0) from `acc` at the record's datadate.
     I/A: jkp at_gr1 from `acc` (_jkp_annual_acc) at the record's datadate, null when
     the gvkey has no report exactly 12 months earlier. CRSP securities also need the
     permno's previous linked record (_hxz_us_inv_by_permno).
 
     Output: Eager [gvkey, datadate, be_a, inv].
     """
-    floats = ["pstkrv", "pstkl", "pstk", "seq", "ceq", "txditc", "lt", "at"]
     return (
         pl.scan_parquet(paths.raw_tables_dir / "comp_funda.parquet")
         .filter(_compustat_na_filter())
-        .with_columns(pl.col(*floats).cast(pl.Float64), pl.col("datadate").cast(pl.Date))
-        .with_columns(
-            ps_a=pl.coalesce("pstkrv", "pstkl", "pstk", pl.lit(0.0)),
-            sh_a=pl.coalesce("seq", pl.col("ceq") + pl.col("pstk"), pl.col("at") - pl.col("lt")),
-        )
-        .with_columns(be_a=pl.col("sh_a") + pl.col("txditc").fill_null(0.0) - pl.col("ps_a"))
-        # BEFORE the inv lag; mirrors ff_load_compustat_us. (year is transient;
-        # dropped by the select.)
+        .with_columns(pl.col("datadate").cast(pl.Date))
+        # One record per fiscal year; mirrors ff_load_compustat_us. (year is
+        # transient; dropped by the select.)
         .with_columns(year=pl.col("datadate").dt.year())
         .pipe(_collapse_to_latest_fy)
         .join(
-            acc.lazy().select("gvkey", "datadate", inv="at_gr1"),
+            acc.lazy().select("gvkey", "datadate", be_a="be_x", inv="at_gr1"),
             on=["gvkey", "datadate"],
             how="left",
         )
@@ -12310,7 +12303,9 @@ def hxz_annual_characteristics(
     Steps:
         1) CRSP securities: funda_us linked to permno by CCM at the fiscal
            year-end, I/A computed after the link (_hxz_us_inv_by_permno); a class
-           without its own link takes its company's record (_hxz_us_class_fill).
+           without its own link takes its company's record (_hxz_us_class_fill). A
+           null BE takes the DFF Moody's BE of year port_year (BE >= 0), as the FF
+           US loader does.
         2) Compustat securities: their world_msf gvkey (_compustat_id_gvkey),
            matched to funda_us in the US and funda_row elsewhere.
     Output:
@@ -12325,10 +12320,18 @@ def hxz_annual_characteristics(
         ],
         how="vertical_relaxed",
     ).with_columns(pl.col("gvkey").cast(pl.Utf8))
+    dff = (
+        load_dff_be()
+        .filter(pl.col("be") >= 0)
+        .select(id=pl.col("permno"), port_year=pl.col("year"), be_dff=pl.col("be"))
+    )
     crsp = (
         _hxz_us_inv_by_permno(paths, funda_us)
         .select(pl.col("permno").cast(pl.Int64).alias("id"), "port_year", "inv", "be_a")
         .pipe(_hxz_us_class_fill, firm_map, "port_year")
+        .join(dff, on=["id", "port_year"], how="left")
+        .with_columns(be_a=pl.coalesce("be_a", "be_dff"))
+        .drop("be_dff")
     )
     compustat = (
         _compustat_id_gvkey(paths)
