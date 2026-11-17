@@ -2,8 +2,7 @@
 Unit tests for HXZ q-factor builder helpers in aux_functions.py.
 
 Covers Stage 1 (_hxz_add_me_lag1_ym, hxz_attach_siccd), Stage 2
-(hxz_beq_lag, hxz_merge_be_chain,
-hxz_link_compustat), the characteristic tables (hxz_annual_characteristics,
+(_jkp_quarterly_roe, hxz_link_compustat), the characteristic tables (hxz_annual_characteristics,
 hxz_roe_by_month, _hxz_us_class_fill), Stage 4 (_hxz_nyse_breaks, _hxz_country_breaks,
 _hxz_classify_size_ia, _hxz_classify_roe, hxz_classify_portfolios), Stage 5
 (hxz_compute_factors), and the two-calendar quarter dedup (one_row_per_date).
@@ -27,17 +26,16 @@ from jkp.data.aux_functions import (
     _hxz_classify_size_ia,
     _hxz_us_class_fill,
     _hxz_us_inv_by_permno,
+    _jkp_quarterly_roe,
     country_breakpoints,
     hxz_annual_characteristics,
     hxz_attach_siccd,
-    hxz_beq_lag,
     hxz_classify_portfolios,
     hxz_compute_factors,
     hxz_load_crsp,
     hxz_load_fundq,
     hxz_load_panel_row,
     hxz_load_returns,
-    hxz_merge_be_chain,
     hxz_roe_by_month,
     one_row_per_date,
 )
@@ -588,8 +586,6 @@ class TestHxzLoadCrspPrices:
 class TestHxzLoadFundq:
     """hxz_load_fundq: NA screen, one row per (gvkey, fyearq, fqtr), sorted output."""
 
-    _FLOATS = ["ibq", "seqq", "ceqq", "pstkq", "atq", "ltq", "txditcq", "pstkrq"]
-
     @classmethod
     def _write(cls, test_paths, rows: list[dict]) -> None:
         base = {
@@ -603,9 +599,6 @@ class TestHxzLoadFundq:
             "datafmt": "STD",
             "popsrc": "D",
             "consol": "C",
-            **dict.fromkeys(cls._FLOATS),
-            "seqq": 10.0,
-            "ibq": 1.0,
         }
         schema = {
             "gvkey": pl.Utf8,
@@ -618,7 +611,6 @@ class TestHxzLoadFundq:
             "datafmt": pl.Utf8,
             "popsrc": pl.Utf8,
             "consol": pl.Utf8,
-            **dict.fromkeys(cls._FLOATS, pl.Float64),
         }
         pl.DataFrame([base | r for r in rows], schema=schema).write_parquet(
             test_paths.raw_tables_dir / "comp_fundq.parquet"
@@ -630,11 +622,11 @@ class TestHxzLoadFundq:
             [
                 # 0-1: same (gvkey, fyearq, fqtr) under two datadate: the latest datadate wins
                 # even though its rdq is earlier.
-                {"gvkey": "g1", "ibq": 1.0},
-                {"gvkey": "g1", "datadate": date(2020, 4, 30), "rdq": date(2020, 4, 1), "ibq": 2.0},
+                {"gvkey": "g1"},
+                {"gvkey": "g1", "datadate": date(2020, 4, 30), "rdq": date(2020, 4, 1)},
                 # 2-3: same datadate: the latest rdq wins.
-                {"gvkey": "g2", "datadate": date(2020, 6, 30), "rdq": date(2020, 8, 1), "ibq": 3.0},
-                {"gvkey": "g2", "datadate": date(2020, 6, 30), "rdq": date(2020, 9, 1), "ibq": 4.0},
+                {"gvkey": "g2", "datadate": date(2020, 6, 30), "rdq": date(2020, 8, 1)},
+                {"gvkey": "g2", "datadate": date(2020, 6, 30), "rdq": date(2020, 9, 1)},
                 # 4: no fiscal quarter. 5-8: fail one NA screen each.
                 {"gvkey": "g3", "fqtr": None},
                 {"gvkey": "g4", "indfmt": "FS"},
@@ -642,22 +634,55 @@ class TestHxzLoadFundq:
                 {"gvkey": "g6", "popsrc": "I"},
                 {"gvkey": "g7", "consol": "D"},
                 # 9: sorts before g1 although written last.
-                {"gvkey": "g0", "fyearq": 2019, "fqtr": 4, "ibq": 5.0},
+                {"gvkey": "g0", "fyearq": 2019, "fqtr": 4},
             ],
         )
 
         out = hxz_load_fundq(test_paths)
 
-        assert out.columns == [
-            "gvkey", "datadate", "fyr", "fyearq", "fqtr", "rdq", "ibq", "beq", "n",
-        ]  # fmt: skip
-        assert out.select("gvkey", "fyearq", "fqtr", "ibq", "n").rows() == [
-            ("g0", 2019, 4, 5.0, 9),
-            ("g1", 2020, 1, 2.0, 1),
-            ("g2", 2020, 1, 4.0, 3),
+        assert out.columns == ["gvkey", "datadate", "fyr", "fyearq", "fqtr", "rdq", "n"]
+        assert out.select("gvkey", "fyearq", "fqtr", "datadate", "rdq", "n").rows() == [
+            ("g0", 2019, 4, date(2020, 3, 31), date(2020, 5, 1), 9),
+            ("g1", 2020, 1, date(2020, 4, 30), date(2020, 4, 1), 1),
+            ("g2", 2020, 1, date(2020, 6, 30), date(2020, 9, 1), 3),
         ]
         assert out["fyr"].to_list() == [12, 12, 12]
-        assert out["beq"].to_list() == [10.0, 10.0, 10.0]  # seqq
+
+
+class TestJkpQuarterlyRoe:
+    """_jkp_quarterly_roe: niq_be = ni_qtr over the be_x of 3 months earlier, NA rows."""
+
+    def test_lag_guard_and_source(self, test_paths):
+        months = pl.date_range(date(2020, 1, 1), date(2020, 12, 1), "1mo", eager=True)
+        eoms = months.dt.month_end().to_list()
+        reports = {2: (100.0, 1.0), 5: (110.0, 5.0), 8: (-5.0, 6.0), 11: (120.0, 7.0)}
+        rows = [
+            {
+                "gvkey": "g1",
+                "curcd": "USD",
+                "datadate": d,
+                "source": "NA" if k in reports else None,
+                "be_x": reports[k][0] if k in reports else None,
+                "ni_qtr": reports[k][1] if k in reports else None,
+            }
+            for k, d in enumerate(eoms)
+        ] + [
+            {"gvkey": "g2", "curcd": "USD", "datadate": d, "source": s, "be_x": 50.0, "ni_qtr": 1.0}
+            for d, s in zip(eoms[:4], [None, None, None, "GLOBAL"], strict=True)
+        ]
+        pl.DataFrame(rows).write_parquet(test_paths.interim_dir / "acc_std_qtr.parquet")
+
+        out = _jkp_quarterly_roe(test_paths).sort("gvkey", "datadate")
+
+        # Mar: nothing 3 months earlier; Jun: 5/100; Sep: 6/110; Dec: be_x 3 months
+        # earlier is <= 0, so null. g2's only report is GLOBAL: dropped.
+        assert out.columns == ["gvkey", "datadate", "roe"]
+        assert out.select("datadate", "roe").rows() == [
+            (eoms[2], None),
+            (eoms[5], pytest.approx(0.05)),
+            (eoms[8], pytest.approx(6.0 / 110.0)),
+            (eoms[11], None),
+        ]
 
 
 class TestHxzLoadPanelRow:
@@ -877,90 +902,6 @@ class TestHxzLoadReturns:
         assert out.filter(pl.col("id") == 1)["me_lag1"].to_list() == [None, 10.0, 11.0]
         assert out.filter(pl.col("id") == 2)["me_lag1"].to_list() == [None]  # not 1's last ME
         assert out.filter(pl.col("id") == 10)["me_lag1"].to_list() == [None, 5.0]
-
-
-class TestHxzMergeBeChain:
-    """Tests for hxz_merge_be_chain: Q4 BEQ fill from annual BE_a."""
-
-    def _make_fundq(self, rows):
-        return pl.DataFrame(rows).with_columns(
-            pl.col("datadate").cast(pl.Date),
-            pl.col("beq").cast(pl.Float64),
-        )
-
-    def _make_funda(self, rows):
-        return pl.DataFrame(rows).with_columns(
-            pl.col("datadate").cast(pl.Date),
-            pl.col("be_a").cast(pl.Float64),
-        )
-
-    def test_q4_null_beq_filled_from_annual(self):
-        """Q4 with null beq gets be_a from funda."""
-        fundq = self._make_fundq(
-            [{"gvkey": "001", "datadate": date(2020, 12, 31), "fqtr": 4, "beq": None}]
-        )
-        funda = self._make_funda([{"gvkey": "001", "datadate": date(2020, 12, 31), "be_a": 500.0}])
-        result = hxz_merge_be_chain(fundq, funda)
-        assert result["beq"][0] == pytest.approx(500.0)
-
-    def test_q4_with_existing_beq_not_overwritten(self):
-        """Q4 with non-null beq keeps its own value."""
-        fundq = self._make_fundq(
-            [{"gvkey": "001", "datadate": date(2020, 12, 31), "fqtr": 4, "beq": 300.0}]
-        )
-        funda = self._make_funda([{"gvkey": "001", "datadate": date(2020, 12, 31), "be_a": 999.0}])
-        result = hxz_merge_be_chain(fundq, funda)
-        assert result["beq"][0] == pytest.approx(300.0)
-
-    def test_non_q4_null_beq_stays_null(self):
-        """Non-Q4 null beq is not filled (even if annual exists)."""
-        fundq = self._make_fundq(
-            [{"gvkey": "001", "datadate": date(2020, 9, 30), "fqtr": 3, "beq": None}]
-        )
-        funda = self._make_funda([{"gvkey": "001", "datadate": date(2020, 9, 30), "be_a": 400.0}])
-        result = hxz_merge_be_chain(fundq, funda)
-        assert result["beq"][0] is None
-
-    def test_drops_be_a_column(self):
-        """Output should not contain be_a column."""
-        fundq = self._make_fundq(
-            [{"gvkey": "001", "datadate": date(2020, 12, 31), "fqtr": 4, "beq": None}]
-        )
-        funda = self._make_funda([{"gvkey": "001", "datadate": date(2020, 12, 31), "be_a": 100.0}])
-        result = hxz_merge_be_chain(fundq, funda)
-        assert "be_a" not in result.columns
-
-
-class TestHxzBeqLag:
-    """hxz_beq_lag: prior-quarter BEQ on the firm's fiscal sequence, no imputation."""
-
-    @staticmethod
-    def _fq(rows: list[tuple]) -> pl.DataFrame:
-        return pl.DataFrame(
-            rows, schema=["gvkey", "datadate", "fyearq", "fqtr", "beq"], orient="row"
-        ).with_columns(pl.col("beq").cast(pl.Float64))
-
-    def test_lag_and_gap(self):
-        """beq_lag1 is the prior quarter's BEQ; a missing quarter (Q3) or a null BEQ
-        is not imputed, and the padded quarter is not in the output."""
-        out = hxz_beq_lag(
-            self._fq(
-                [
-                    ("g1", date(2020, 3, 31), 2020, 1, 100.0),
-                    ("g1", date(2020, 6, 30), 2020, 2, None),
-                    ("g1", date(2020, 12, 31), 2020, 4, 130.0),
-                    ("g1", date(2021, 3, 31), 2021, 1, 140.0),
-                    ("g2", date(2020, 3, 31), 2020, 1, 50.0),
-                ]
-            )
-        ).sort("gvkey", "datadate")
-        assert out.select("gvkey", "fqtr", "beq", "beq_lag1").rows() == [
-            ("g1", 1, 100.0, None),
-            ("g1", 2, None, 100.0),
-            ("g1", 4, 130.0, None),
-            ("g1", 1, 140.0, 130.0),
-            ("g2", 1, 50.0, None),
-        ]
 
 
 class TestHxzLinkCompustat:
@@ -2011,8 +1952,7 @@ class TestHxzCharacteristicTables:
                     date(1966, 2, 15),
                     None,
                 ],
-                "ibq": [1.0, 5.0, 2.0, 10.0, 50.0],
-                "beq_lag1": [10.0, 10.0, 10.0, 100.0, 100.0],
+                "roe": [0.1, 0.5, 0.2, 0.1, 0.5],
             }
         )
         funda_row = pl.DataFrame(
@@ -2164,38 +2104,33 @@ class TestHxzUsClassFill:
 
 
 # ---------------------------------------------------------------------------
-# Two fiscal calendars on one quarter end — one_row_per_date after the BEQ chain
+# Two fiscal calendars on one quarter end — one_row_per_date
 # ---------------------------------------------------------------------------
 
 
 class TestHxzTwoCalendarQuarters:
     """A firm that changes its fiscal year-end reports some quarter ends under
-    both calendars. The BEQ chain runs on both; one_row_per_date then keeps the
-    established calendar's row, and the new calendar's next quarter still lags
-    to the shared quarter end."""
+    both calendars. one_row_per_date keeps the established calendar's row, so its
+    announcement date (rdq) times the quarter's Roe."""
 
-    def test_established_calendar_kept_and_lag_intact(self):
+    def test_established_calendar_kept(self):
         # FYE December, then June: 1999-09-30 and 1999-12-31 appear as FY1999
         # Q3/Q4 (fyr 12) and as FY2000 Q1/Q2 (fyr 6).
         fq = pl.DataFrame(
             [
-                (date(1999, 3, 31), 12, 1999, 1, 100.0, 0),
-                (date(1999, 6, 30), 12, 1999, 2, 101.0, 1),
-                (date(1999, 9, 30), 12, 1999, 3, 102.0, 2),
-                (date(1999, 12, 31), 12, 1999, 4, 103.0, 3),
-                (date(1999, 9, 30), 6, 2000, 1, 102.5, 4),
-                (date(1999, 12, 31), 6, 2000, 2, 103.5, 5),
-                (date(2000, 3, 31), 6, 2000, 3, 104.0, 6),
+                (date(1999, 3, 31), 12, 1999, 1, date(1999, 5, 1), 0),
+                (date(1999, 6, 30), 12, 1999, 2, date(1999, 8, 1), 1),
+                (date(1999, 9, 30), 12, 1999, 3, date(1999, 11, 1), 2),
+                (date(1999, 12, 31), 12, 1999, 4, date(2000, 2, 1), 3),
+                (date(1999, 9, 30), 6, 2000, 1, date(1999, 11, 5), 4),
+                (date(1999, 12, 31), 6, 2000, 2, date(2000, 2, 5), 5),
+                (date(2000, 3, 31), 6, 2000, 3, date(2000, 5, 1), 6),
             ],
-            schema=["datadate", "fyr", "fyearq", "fqtr", "beq", "n"],
+            schema=["datadate", "fyr", "fyearq", "fqtr", "rdq", "n"],
             orient="row",
-        ).with_columns(
-            gvkey=pl.lit("g1"),
-            ibq=pl.lit(1.0),
-        )
+        ).with_columns(gvkey=pl.lit("g1"))
         out = (
-            hxz_beq_lag(fq)
-            .lazy()
+            fq.lazy()
             .with_columns(source=pl.lit("NA"))
             .pipe(one_row_per_date)
             .collect()
@@ -2209,4 +2144,4 @@ class TestHxzTwoCalendarQuarters:
             date(2000, 3, 31),
         ]
         assert out["fyr"].to_list() == [12, 12, 12, 12, 6]
-        assert out["beq_lag1"].to_list() == [None, 100.0, 101.0, 102.0, 103.5]
+        assert out["rdq"].to_list()[2:4] == [date(1999, 11, 1), date(2000, 2, 1)]

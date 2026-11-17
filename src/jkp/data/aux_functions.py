@@ -10660,6 +10660,28 @@ def _jkp_annual_acc(paths: DataPaths) -> pl.DataFrame:
     )
 
 
+def _jkp_quarterly_roe(paths: DataPaths) -> pl.DataFrame:
+    """
+    Description:
+        jkp's quarterly Roe (niq_be) at each NA quarterly report, for the US HXZ Roe.
+    Steps:
+        1) On acc_std_qtr's monthly grid, niq_be = ni_qtr (IBQ) over the be_x of 3 months
+           earlier, safe_div mode 9 as in create_acc_chars.
+        2) Keep the NA report rows.
+    Output:
+        Eager [gvkey, datadate, roe], one row per (gvkey, datadate).
+    """
+    return (
+        pl.scan_parquet(paths.interim_dir / "acc_std_qtr.parquet")
+        .sort(["gvkey", "curcd", "datadate"])
+        .with_columns(count=pl.col("gvkey").cum_count().over(["gvkey", "curcd"]))
+        .with_columns(safe_div("ni_qtr", "be_x", "roe", mode=9))
+        .filter(pl.col("source") == "NA")
+        .select("gvkey", pl.col("datadate").cast(pl.Date), "roe")
+        .collect()
+    )
+
+
 def ff_load_world_compustat(paths: DataPaths) -> pl.DataFrame:
     """
     Description:
@@ -11842,97 +11864,29 @@ def hxz_load_funda(paths: DataPaths, acc: pl.DataFrame) -> pl.DataFrame:
 
 
 def hxz_load_fundq(paths: DataPaths) -> pl.DataFrame:
-    """Compustat quarterly BEQ: SEQQ → CEQQ+PSTKQ → ATQ−LTQ, plus TXDITCQ,
-    minus PS_q (PSTKRQ → PSTKQ → 0). One row per (gvkey, fyearq, fqtr); rows
-    without a fiscal quarter are dropped. fyr and the raw row number n are kept
-    for one_row_per_date.
+    """US fiscal quarters and their announcement dates (rdq). One row per (gvkey, fyearq,
+    fqtr); rows without a fiscal quarter are dropped. fyr and the raw row number n are
+    kept for one_row_per_date.
 
-    Output: Eager [gvkey, datadate, fyr, fyearq, fqtr, rdq, ibq, beq, n].
+    Output: Eager [gvkey, datadate, fyr, fyearq, fqtr, rdq, n].
     """
-    floats = [
-        "ibq", "seqq", "ceqq", "pstkq", "atq", "ltq", "txditcq", "pstkrq",
-    ]  # fmt: skip
     return (
         pl.scan_parquet(paths.raw_tables_dir / "comp_fundq.parquet")
         .with_row_index("n")
         .filter(_compustat_na_filter() & pl.col("fqtr").is_not_null())
-        .with_columns(
-            pl.col(*floats).cast(pl.Float64),
-            pl.col("datadate").cast(pl.Date),
-            pl.col("rdq").cast(pl.Date),
-        )
-        .with_columns(
-            ps_q=pl.coalesce("pstkrq", "pstkq", pl.lit(0.0)),
-            sh_q=pl.coalesce(
-                "seqq", pl.col("ceqq") + pl.col("pstkq"), pl.col("atq") - pl.col("ltq")
-            ),
-        )
-        .with_columns(beq=pl.col("sh_q") + pl.col("txditcq").fill_null(0.0) - pl.col("ps_q"))
+        .with_columns(pl.col("datadate").cast(pl.Date), pl.col("rdq").cast(pl.Date))
         # One row per (gvkey, fiscal quarter): FYE changes can file the same
-        # (fyearq, fqtr) under two datadate, and dups fan the dense qidx axis in
-        # hxz_beq_lag -> nondeterministic roe_hxz. Keep latest
-        # datadate, then rdq, then the more valued filing.
+        # (fyearq, fqtr) under two datadate. Keep the latest datadate, then rdq,
+        # then the first filing.
         .sort(
-            ["gvkey", "fyearq", "fqtr", "datadate", "rdq", "ibq", "beq"],
-            descending=[False, False, False, True, True, True, True],
+            ["gvkey", "fyearq", "fqtr", "datadate", "rdq", "n"],
+            descending=[False, False, False, True, True, False],
             nulls_last=True,
         )
         .unique(subset=["gvkey", "fyearq", "fqtr"], keep="first", maintain_order=True)
         .sort(["gvkey", "fyearq", "fqtr"])
-        .select(
-            "gvkey",
-            "datadate",
-            "fyr",
-            "fyearq",
-            "fqtr",
-            "rdq",
-            "ibq",
-            "beq",
-            "n",
-        )  # fmt: skip
+        .select("gvkey", "datadate", "fyr", "fyearq", "fqtr", "rdq", "n")
         .collect()
-    )
-
-
-def hxz_merge_be_chain(fundq: pl.DataFrame, funda: pl.DataFrame) -> pl.DataFrame:
-    """Q4 BEQ ← annual BE_a where quarterly is missing."""
-    return (
-        fundq.join(funda.select("gvkey", "datadate", "be_a"), on=["gvkey", "datadate"], how="left")
-        .with_columns(
-            beq=pl.when((pl.col("fqtr") == 4) & pl.col("beq").is_null())
-            .then(pl.col("be_a"))
-            .otherwise(pl.col("beq"))
-        )
-        .drop("be_a")
-    )
-
-
-def hxz_beq_lag(fq: pl.DataFrame) -> pl.DataFrame:
-    """
-    Description:
-        BEQ of the prior quarter (beq_lag1), the denominator of Roe. A quarter missing
-        from the firm's fiscal sequence leaves the next quarter without one. BEQ is
-        not imputed: Hou, Xue and Zhang (2019) impute it by clean surplus only to
-        extend their factors before 1972, and the US factors start in 1972.
-    Steps:
-        1) Pad missing quarters per gvkey (qidx = fyearq*4 + fqtr − 1).
-        2) beq_lag1 = BEQ one quarter earlier; drop the padded rows.
-    Output:
-        fq plus beq_lag1.
-    """
-    df = fq.with_columns(qidx=pl.col("fyearq") * 4 + pl.col("fqtr") - 1)
-    ranges = df.group_by("gvkey").agg(qmin=pl.col("qidx").min(), qmax=pl.col("qidx").max())
-    dense = (
-        ranges.with_columns(qidx=pl.int_ranges("qmin", pl.col("qmax") + 1))
-        .explode("qidx")
-        .select("gvkey", "qidx")
-    )
-    return (
-        dense.join(df, on=["gvkey", "qidx"], how="left")
-        .sort(["gvkey", "qidx"])
-        .with_columns(beq_lag1=pl.col("beq").shift(1).over("gvkey"))
-        .filter(pl.col("datadate").is_not_null())
-        .drop("qidx")
     )
 
 
@@ -12348,9 +12302,9 @@ def hxz_roe_by_month(
         ym = year * 12 + month. The published roe_hxz and the monthly Roe sorts
         both read this table.
     Steps:
-        1) US: quarterly Roe = IBQ / BEQ of the prior quarter, usable from the
-           month after the announcement (rdq) to HXZ_US_ROE_MAX_LAG_MONTHS after
-           the quarter end; the latest quarter wins (_hxz_us_roe_windows,
+        1) US: quarterly Roe = jkp's niq_be (IBQ over the be_x of 3 months
+           earlier, _jkp_quarterly_roe), usable from the month after the
+           announcement (rdq) to HXZ_US_ROE_MAX_LAG_MONTHS after the quarter end; the latest quarter wins (_hxz_us_roe_windows,
            _hxz_us_roe_by_month). CRSP securities link by CCM at the quarter end,
            and a class without its own link takes its company's Roe
            (_hxz_us_class_fill); Compustat securities link by their world_msf
@@ -12361,7 +12315,7 @@ def hxz_roe_by_month(
     Output:
         Eager [id, ym, roe], sorted by (id, ym).
     """
-    fq = fundq_us.select("gvkey", "datadate", "rdq", safe_div("ibq", "beq_lag1", "roe", mode=3))
+    fq = fundq_us.select("gvkey", "datadate", "rdq", "roe")
     dd_ym = _hxz_ym("datadate")
     row = (
         funda_row.filter(pl.col("roe_a").is_not_null())
@@ -12630,16 +12584,19 @@ def gen_hxz_data(
           and Zhang (2015), whose start is set by the coverage of quarterly
           announcement dates (rdq) and book equity. Our data start earlier, but we
           keep their method: Roe needs rdq over the whole sample, and we don't use
-          the pre-1972 Roe rule or the clean-surplus BEQ imputation Hou, Xue and
-          Zhang (2019) add to extend their series back to January 1967. Elsewhere the factors start at
+          the pre-1972 Roe rule or the clean-surplus book equity imputation Hou,
+          Xue and Zhang (2019) add to extend their series back to January 1967. Elsewhere the factors start at
           HXZ_ROW_START (January 1967). The characteristics cover every world_msf
           month.
-        - Two fiscal calendars can report the same quarter end; after the BEQ
-          chain, which uses both, one_row_per_date keeps the established one, as
-          the accounting stage does.
+        - US Roe is jkp's quarterly niq_be (IBQ over jkp's quarterly be_x of 3
+          months earlier) with Hou, Xue and Zhang's timing: from the month after
+          the announcement (rdq) to six months after the quarter end.
+        - Two fiscal calendars can report the same quarter end; one_row_per_date
+          keeps the established one's announcement date, as the accounting stage
+          does.
     Steps:
-        1) US quarterly BEQ (fundq, Q4 filled with annual BE) and its prior-quarter
-           lag, then one row per quarter end; US annual and ex-US Compustat.
+        1) US fiscal quarters with their rdq, one row per quarter end, and jkp's
+           niq_be at that quarter end; US annual and ex-US Compustat.
         2) The FF firm map (_ff_us_firm_map), the I/A and Roe tables; write the
            characteristics: every world_msf security-month joined on its
            July-June year and year-month.
@@ -12659,14 +12616,13 @@ def gen_hxz_data(
     funda_us = hxz_load_funda(paths, acc)
     fundq_us = (
         hxz_load_fundq(paths)
-        .pipe(hxz_merge_be_chain, funda_us)
-        .pipe(hxz_beq_lag)
         .lazy()
         .with_columns(source=pl.lit("NA"))
         .pipe(one_row_per_date)
         .drop("fyr", "source", "n")
         .sort("gvkey", "datadate")
         .collect()
+        .join(_jkp_quarterly_roe(paths), on=["gvkey", "datadate"], how="left")
     )
     funda_row = hxz_load_compustat_row(paths, acc)
     del acc
