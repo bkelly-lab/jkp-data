@@ -11763,6 +11763,9 @@ def hxz_load_crsp(
 
     Industry (siccd, is_fin) is attached to the monthly file only: it decides sort
     eligibility, and the daily factors take their portfolios from the monthly sorts.
+    is_fin is SIC 6000-6999 on JKP's world_msf sic (Compustat SICH of the latest
+    fiscal year-end, else CRSP), else on CRSP's siccd (hxz_attach_siccd). Hou, Xue
+    and Zhang also put Compustat's SIC first.
 
     The return (ret) is JKP's CRSP return from world_msf/world_dsf: CIZ's return plus
     CRSP's delisting return, and -30% where a bad delisting has none (prepare_crsp_sf).
@@ -11786,7 +11789,7 @@ def hxz_load_crsp(
     world_ret = (
         pl.scan_parquet(paths.interim_dir / world_f)
         .filter(pl.col("source_crsp") == 1)
-        .select("id", world_d, "ret")
+        .select("id", world_d, "ret", *(["sic"] if freq == "monthly" else []))
     )
     lf = (
         pl.scan_parquet(paths.raw_tables_dir / pq)
@@ -11797,7 +11800,9 @@ def hxz_load_crsp(
     industry: list[str] = []
     if freq == "monthly":
         me = pl.when(pl.col("mthprcdt") == pl.col("mthcaldt")).then(me)
-        lf = hxz_attach_siccd(paths, lf, date_c)
+        lf = hxz_attach_siccd(paths, lf, date_c).with_columns(
+            is_fin=pl.coalesce(pl.col("sic").is_between(6000, 6999), "is_fin")
+        )
         industry = ["siccd", "is_fin"]
     return lf.select(
         "permno",

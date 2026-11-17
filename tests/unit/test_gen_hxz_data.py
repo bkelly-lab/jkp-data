@@ -399,7 +399,13 @@ class TestHxzLoadCrsp:
             schema_overrides={"secinfoenddt": pl.Date},
         ).write_parquet(test_paths.raw_tables_dir / "crsp_stksecurityinfohist.parquet")
         pl.DataFrame(
-            {"id": [1, 2], "eom": [eom, eom], "source_crsp": [1, 1], "ret": [0.01, 0.02]}
+            {
+                "id": [1, 2],
+                "eom": [eom, eom],
+                "source_crsp": [1, 1],
+                "ret": [0.01, 0.02],
+                "sic": [3000, 3000],
+            }
         ).write_parquet(test_paths.interim_dir / "world_msf.parquet")
 
         out = hxz_load_crsp(test_paths, "monthly").sort("permno")
@@ -444,6 +450,7 @@ class TestHxzLoadCrsp:
                 "eom": [date(2020, 6, 30)] * n,
                 "source_crsp": [1, 0],
                 "ret": [-0.29, 0.5],
+                "sic": [3000] * n,
             }
         ).write_parquet(test_paths.interim_dir / "world_msf.parquet")
 
@@ -530,13 +537,59 @@ class TestHxzLoadCrspPrices:
             schema_overrides={"secinfoenddt": pl.Date},
         ).write_parquet(test_paths.raw_tables_dir / "crsp_stksecurityinfohist.parquet")
         pl.DataFrame(
-            {"id": [1, 2, 3, 4], "eom": [eom] * n, "source_crsp": [1] * n, "ret": [0.01] * n}
+            {
+                "id": [1, 2, 3, 4],
+                "eom": [eom] * n,
+                "source_crsp": [1] * n,
+                "ret": [0.01] * n,
+                "sic": [3000] * n,
+            }
         ).write_parquet(test_paths.interim_dir / "world_msf.parquet")
 
         out = hxz_load_crsp(test_paths, "monthly").sort("permno")
 
         assert out["me"].to_list() == [10.0, None, 4.0, None]  # |-8| * 500 / 1000
         assert {"siccd", "is_fin"} <= set(out.columns)
+
+    def test_is_fin_from_world_msf_sic_then_crsp_siccd(self, test_paths):
+        """is_fin reads JKP's world_msf sic (Compustat first) and falls back to CRSP siccd."""
+        eom = date(2020, 6, 30)
+        n = 3
+        pl.DataFrame(
+            {
+                "permno": [1, 2, 3],
+                "permco": [1, 2, 3],
+                "mthcaldt": [eom] * n,
+                "mthprcdt": [eom] * n,
+                "mthret": [0.01] * n,
+                "mthretx": [0.01] * n,
+                "mthprc": [10.0] * n,
+                "shrout": [1000.0] * n,
+                **{k: [v] * n for k, v in self._UNIVERSE.items()},
+            }
+        ).write_parquet(test_paths.raw_tables_dir / "crsp_msf_v2.parquet")
+        pl.DataFrame(
+            {
+                "permno": [1, 2, 3],
+                "secinfostartdt": [date(2000, 1, 1)] * n,
+                "secinfoenddt": [None] * n,
+                "siccd": [3000, 6020, 6020],
+            },
+            schema_overrides={"secinfoenddt": pl.Date},
+        ).write_parquet(test_paths.raw_tables_dir / "crsp_stksecurityinfohist.parquet")
+        pl.DataFrame(
+            {
+                "id": [1, 2, 3],
+                "eom": [eom] * n,
+                "source_crsp": [1] * n,
+                "ret": [0.01] * n,
+                "sic": [6020, 3000, None],
+            }
+        ).write_parquet(test_paths.interim_dir / "world_msf.parquet")
+
+        out = hxz_load_crsp(test_paths, "monthly").sort("permno")
+
+        assert out["is_fin"].to_list() == [True, False, True]
 
     def test_daily_has_me_without_industry_columns(self, test_paths):
         """Daily ME has no price-date rule, and no stksecurityinfohist is read (none written)."""
