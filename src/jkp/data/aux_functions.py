@@ -58,7 +58,6 @@ from .config import (
     FF_UMD_ROW_MIN_DAYS,
     FF_UMD_ROW_MIN_MONTHS,
     FF_USE_DFF_BE,
-    HXZ_BEQ_IMPUTE_MAX_QUARTERS,
     HXZ_ROW_ROE_MAX_LAG_MONTHS,
     HXZ_ROW_ROE_MIN_LAG_MONTHS,
     HXZ_ROW_START,
@@ -11828,11 +11827,11 @@ def hxz_load_funda(paths: DataPaths) -> pl.DataFrame:
     inv is the gvkey's I/A; CRSP securities recompute it from `at` after the CCM
     link (_hxz_us_inv_by_permno).
 
-    Output: Eager [gvkey, datadate, be_a, inv, at, csho, ajex].
+    Output: Eager [gvkey, datadate, be_a, inv, at].
     """
     at_lag = pl.col("at").shift(1).over("gvkey")
     fy_gap = pl.col("datadate").dt.year() - pl.col("datadate").shift(1).over("gvkey").dt.year()
-    floats = ["pstkrv", "pstkl", "pstk", "seq", "ceq", "txditc", "lt", "at", "csho", "ajex"]
+    floats = ["pstkrv", "pstkl", "pstk", "seq", "ceq", "txditc", "lt", "at"]
     return (
         pl.scan_parquet(paths.raw_tables_dir / "comp_funda.parquet")
         .filter(_compustat_na_filter())
@@ -11849,7 +11848,7 @@ def hxz_load_funda(paths: DataPaths) -> pl.DataFrame:
         .with_columns(
             inv=pl.when(fy_gap == 1).then(safe_div(pl.col("at") - at_lag, at_lag, "inv", mode=3))
         )
-        .select("gvkey", "datadate", "be_a", "inv", "at", "csho", "ajex")
+        .select("gvkey", "datadate", "be_a", "inv", "at")
         .collect()
     )
 
@@ -11860,11 +11859,10 @@ def hxz_load_fundq(paths: DataPaths) -> pl.DataFrame:
     without a fiscal quarter are dropped. fyr and the raw row number n are kept
     for one_row_per_date.
 
-    Output: Eager [gvkey, datadate, fyr, fyearq, fqtr, rdq, ibq, dvpsxq, cshoq, ajexq, beq, n].
+    Output: Eager [gvkey, datadate, fyr, fyearq, fqtr, rdq, ibq, beq, n].
     """
     floats = [
-        "ibq", "dvpsxq", "cshoq", "ajexq",
-        "seqq", "ceqq", "pstkq", "atq", "ltq", "txditcq", "pstkrq",
+        "ibq", "seqq", "ceqq", "pstkq", "atq", "ltq", "txditcq", "pstkrq",
     ]  # fmt: skip
     return (
         pl.scan_parquet(paths.raw_tables_dir / "comp_fundq.parquet")
@@ -11884,7 +11882,7 @@ def hxz_load_fundq(paths: DataPaths) -> pl.DataFrame:
         .with_columns(beq=pl.col("sh_q") + pl.col("txditcq").fill_null(0.0) - pl.col("ps_q"))
         # One row per (gvkey, fiscal quarter): FYE changes can file the same
         # (fyearq, fqtr) under two datadate, and dups fan the dense qidx axis in
-        # hxz_impute_be_clean_surplus -> nondeterministic roe_hxz. Keep latest
+        # hxz_beq_lag -> nondeterministic roe_hxz. Keep latest
         # datadate, then rdq, then the more valued filing.
         .sort(
             ["gvkey", "fyearq", "fqtr", "datadate", "rdq", "ibq", "beq"],
@@ -11901,74 +11899,9 @@ def hxz_load_fundq(paths: DataPaths) -> pl.DataFrame:
             "fqtr",
             "rdq",
             "ibq",
-            "dvpsxq",
-            "cshoq",
-            "ajexq",
             "beq",
             "n",
         )  # fmt: skip
-        .collect()
-    )
-
-
-def hxz_supplement_q4_shares(
-    paths: DataPaths, fundq: pl.DataFrame, funda: pl.DataFrame
-) -> pl.DataFrame:
-    """HXZ footnote-3 share supplementation: cshoq/ajexq → annual csho/ajex on Q4 rows
-    → CRSP shrout (thousands) + mthcumfacshr at fiscal-quarter month-end.
-
-    Output: fundq schema + cshoq_eff, ajexq_eff.
-    """
-    df = (
-        fundq.lazy()
-        .join(
-            funda.lazy().select("gvkey", "datadate", "csho", "ajex"),
-            on=["gvkey", "datadate"],
-            how="left",
-        )
-        .with_columns(
-            cshoq_eff=pl.coalesce(
-                "cshoq", pl.when(pl.col("fqtr") == 4).then(pl.col("csho")).otherwise(None)
-            ),
-            ajexq_eff=pl.coalesce(
-                "ajexq", pl.when(pl.col("fqtr") == 4).then(pl.col("ajex")).otherwise(None)
-            ),
-        )
-        .drop("csho", "ajex")
-    )
-    needs = (
-        df.filter(pl.col("cshoq_eff").is_null() | pl.col("ajexq_eff").is_null())
-        .select("gvkey", "datadate")
-        .unique()
-    )
-    cfac = (
-        pl.scan_parquet(paths.raw_tables_dir / "crsp_msf_v2.parquet")
-        .select(
-            "permno",
-            pl.col("mthcaldt").dt.month_end().alias("eom"),
-            pl.col("shrout").cast(pl.Float64),
-            pl.col("mthcumfacshr").cast(pl.Float64).alias("cfacshr"),
-        )
-        # CIZ msf_v2 has one row per (permno, mthcaldt); after month_end
-        # bucketing the (permno, eom) pair is unique. Sort enforces stable
-        # order pre-unique so any future schema quirk stays deterministic.
-        .sort(["permno", "eom", "cfacshr", "shrout"], nulls_last=True)
-        .unique(subset=["permno", "eom"], keep="last", maintain_order=True)
-    )
-    nl = (
-        _hxz_ccm_links(paths, needs)
-        .pipe(_hxz_best_link, subset=["gvkey", "datadate"], tail_key="permno")
-        .with_columns(eom=pl.col("datadate").dt.month_end())
-        .join(cfac, on=["permno", "eom"], how="left")
-        .select("gvkey", "datadate", "shrout", "cfacshr")
-    )
-    return (
-        df.join(nl, on=["gvkey", "datadate"], how="left")
-        .with_columns(
-            cshoq_eff=pl.coalesce("cshoq_eff", safe_div(pl.col("shrout"), 1000.0, "cshoq_eff")),
-            ajexq_eff=pl.coalesce("ajexq_eff", "cfacshr"),
-        )
-        .drop("shrout", "cfacshr")
         .collect()
     )
 
@@ -11986,20 +11919,18 @@ def hxz_merge_be_chain(fundq: pl.DataFrame, funda: pl.DataFrame) -> pl.DataFrame
     )
 
 
-def hxz_impute_be_clean_surplus(fq: pl.DataFrame) -> pl.DataFrame:
+def hxz_beq_lag(fq: pl.DataFrame) -> pl.DataFrame:
     """
     Description:
-        Backward + forward (1≤j≤4) clean-surplus impute of BEQ on a dense
-        calendar-quarter axis (HXZ Appendix A.4).
+        BEQ of the prior quarter (beq_lag1), the denominator of Roe. A quarter missing
+        from the firm's fiscal sequence leaves the next quarter without one. BEQ is
+        not imputed: Hou, Xue and Zhang (2019) impute it by clean surplus only to
+        extend their factors before 1972, and the US factors start in 1972.
     Steps:
         1) Pad missing quarters per gvkey (qidx = fyearq*4 + fqtr − 1).
-        2) DVQ = dvpsxq × lag(cshoq_eff) × (lag ajexq_eff / ajexq_eff).
-        3) Backward: BEQ_{t−1} = BEQ_t − IBQ_t + DVQ_t (when t−1 null).
-        4) Forward: BEQ_t = BEQ_{t−j} + ΣIBQ − ΣDVQ over j-window, 1≤j≤4,
-           smallest j wins via coalesce.
-        5) Compute calendar-q-lagged BEQ (beq_lag1) for Roe.
+        2) beq_lag1 = BEQ one quarter earlier; drop the padded rows.
     Output:
-        DataFrame with imputed beq + beq_lag1, padded rows dropped.
+        fq plus beq_lag1.
     """
     df = fq.with_columns(qidx=pl.col("fyearq") * 4 + pl.col("fqtr") - 1)
     ranges = df.group_by("gvkey").agg(qmin=pl.col("qidx").min(), qmax=pl.col("qidx").max())
@@ -12008,42 +11939,12 @@ def hxz_impute_be_clean_surplus(fq: pl.DataFrame) -> pl.DataFrame:
         .explode("qidx")
         .select("gvkey", "qidx")
     )
-    df = dense.join(df, on=["gvkey", "qidx"], how="left").sort(["gvkey", "qidx"]).lazy()
-
-    cshoq_lag = pl.col("cshoq_eff").shift(1).over("gvkey")
-    ajexq_lag = pl.col("ajexq_eff").shift(1).over("gvkey")
-    df = df.with_columns(
-        dvq=pl.when(pl.col("dvpsxq").fill_null(0.0) > 0)
-        .then(
-            pl.col("dvpsxq")
-            * cshoq_lag
-            * pl.when(pl.col("ajexq_eff") > 0)
-            .then(safe_div(ajexq_lag, pl.col("ajexq_eff"), "_ajexq_ratio"))
-            .otherwise(1.0)
-        )
-        .otherwise(0.0)
-    ).with_columns(
-        beq=pl.coalesce(
-            "beq",
-            pl.col("beq").shift(-1).over("gvkey")
-            - pl.col("ibq").shift(-1).over("gvkey")
-            + pl.col("dvq").shift(-1).over("gvkey"),
-        )
-    )
-    fw_cols = [f"beq_fw{j}" for j in range(1, HXZ_BEQ_IMPUTE_MAX_QUARTERS + 1)]
-    df = df.with_columns(
-        **{
-            fw: pl.col("beq").shift(j).over("gvkey")
-            + pl.col("ibq").rolling_sum(window_size=j, min_samples=j).over("gvkey")
-            - pl.col("dvq").rolling_sum(window_size=j, min_samples=j).over("gvkey")
-            for j, fw in enumerate(fw_cols, start=1)
-        }
-    ).with_columns(beq=pl.coalesce("beq", *fw_cols))
     return (
-        df.drop(*fw_cols, "qidx")
+        dense.join(df, on=["gvkey", "qidx"], how="left")
+        .sort(["gvkey", "qidx"])
         .with_columns(beq_lag1=pl.col("beq").shift(1).over("gvkey"))
         .filter(pl.col("datadate").is_not_null())
-        .collect()
+        .drop("qidx")
     )
 
 
@@ -12722,17 +12623,16 @@ def gen_hxz_data(
           and Zhang (2015), whose start is set by the coverage of quarterly
           announcement dates (rdq) and book equity. Our data start earlier, but we
           keep their method: Roe needs rdq over the whole sample, and we don't use
-          the pre-1972 Roe rule Hou, Xue and Zhang (2019) add to extend their
-          series back to January 1967. Elsewhere the factors start at
+          the pre-1972 Roe rule or the clean-surplus BEQ imputation Hou, Xue and
+          Zhang (2019) add to extend their series back to January 1967. Elsewhere the factors start at
           HXZ_ROW_START (January 1967). The characteristics cover every world_msf
           month.
         - Two fiscal calendars can report the same quarter end; after the BEQ
           chain, which uses both, one_row_per_date keeps the established one, as
           the accounting stage does.
     Steps:
-        1) US quarterly BEQ chain (fundq, Q4 shares, annual BE, clean-surplus
-           imputation), then one row per quarter end; US annual and ex-US
-           Compustat.
+        1) US quarterly BEQ (fundq, Q4 filled with annual BE) and its prior-quarter
+           lag, then one row per quarter end; US annual and ex-US Compustat.
         2) The FF firm map (_ff_us_firm_map), the I/A and Roe tables; write the
            characteristics: every world_msf security-month joined on its
            July-June year and year-month.
@@ -12750,9 +12650,9 @@ def gen_hxz_data(
 
     funda_us = hxz_load_funda(paths)
     fundq_us = (
-        hxz_supplement_q4_shares(paths, hxz_load_fundq(paths), funda_us)
+        hxz_load_fundq(paths)
         .pipe(hxz_merge_be_chain, funda_us)
-        .pipe(hxz_impute_be_clean_surplus)
+        .pipe(hxz_beq_lag)
         .lazy()
         .with_columns(source=pl.lit("NA"))
         .pipe(one_row_per_date)

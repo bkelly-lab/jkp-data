@@ -2,7 +2,7 @@
 Unit tests for HXZ q-factor builder helpers in aux_functions.py.
 
 Covers Stage 1 (_hxz_add_me_lag1_ym, hxz_attach_siccd), Stage 2
-(hxz_impute_be_clean_surplus, hxz_supplement_q4_shares, hxz_merge_be_chain,
+(hxz_beq_lag, hxz_merge_be_chain,
 hxz_link_compustat), the characteristic tables (hxz_annual_characteristics,
 hxz_roe_by_month, _hxz_us_class_fill), Stage 4 (_hxz_nyse_breaks, _hxz_country_breaks,
 _hxz_classify_size_ia, _hxz_classify_roe, hxz_classify_portfolios), Stage 5
@@ -30,9 +30,9 @@ from jkp.data.aux_functions import (
     country_breakpoints,
     hxz_annual_characteristics,
     hxz_attach_siccd,
+    hxz_beq_lag,
     hxz_classify_portfolios,
     hxz_compute_factors,
-    hxz_impute_be_clean_surplus,
     hxz_load_crsp,
     hxz_load_fundq,
     hxz_load_panel_row,
@@ -626,10 +626,7 @@ class TestHxzLoadCrspPrices:
 class TestHxzLoadFundq:
     """hxz_load_fundq: NA screen, one row per (gvkey, fyearq, fqtr), sorted output."""
 
-    _FLOATS = [
-        "ibq", "dvpsxq", "cshoq", "ajexq",
-        "seqq", "ceqq", "pstkq", "atq", "ltq", "txditcq", "pstkrq",
-    ]  # fmt: skip
+    _FLOATS = ["ibq", "seqq", "ceqq", "pstkq", "atq", "ltq", "txditcq", "pstkrq"]
 
     @classmethod
     def _write(cls, test_paths, rows: list[dict]) -> None:
@@ -690,8 +687,7 @@ class TestHxzLoadFundq:
         out = hxz_load_fundq(test_paths)
 
         assert out.columns == [
-            "gvkey", "datadate", "fyr", "fyearq", "fqtr", "rdq",
-            "ibq", "dvpsxq", "cshoq", "ajexq", "beq", "n",
+            "gvkey", "datadate", "fyr", "fyearq", "fqtr", "rdq", "ibq", "beq", "n",
         ]  # fmt: skip
         assert out.select("gvkey", "fyearq", "fqtr", "ibq", "n").rows() == [
             ("g0", 2019, 4, 5.0, 9),
@@ -973,120 +969,36 @@ class TestHxzMergeBeChain:
         assert "be_a" not in result.columns
 
 
-class TestHxzImputeBeCleanSurplus:
-    """Tests for hxz_impute_be_clean_surplus: BEQ chain imputation."""
+class TestHxzBeqLag:
+    """hxz_beq_lag: prior-quarter BEQ on the firm's fiscal sequence, no imputation."""
 
-    def _base_row(
-        self, gvkey, fyearq, fqtr, beq, ibq, dvpsxq, cshoq_eff, ajexq_eff, rdq=None, datadate=None
-    ):
-        if datadate is None:
-            month = fqtr * 3
-            datadate = date(2000 + fyearq, month, 28)
-        return {
-            "gvkey": gvkey,
-            "datadate": datadate,
-            "fyearq": fyearq,
-            "fqtr": fqtr,
-            "rdq": rdq,
-            "beq": beq,
-            "ibq": ibq,
-            "dvpsxq": dvpsxq,
-            "cshoq_eff": cshoq_eff,
-            "ajexq_eff": ajexq_eff,
-        }
+    @staticmethod
+    def _fq(rows: list[tuple]) -> pl.DataFrame:
+        return pl.DataFrame(
+            rows, schema=["gvkey", "datadate", "fyearq", "fqtr", "beq"], orient="row"
+        ).with_columns(pl.col("beq").cast(pl.Float64))
 
-    def _make_df(self, rows):
-        df = pl.DataFrame(rows)
-        return df.with_columns(
-            pl.col("datadate").cast(pl.Date),
-            pl.col("rdq").cast(pl.Date),
-            pl.col("beq", "ibq", "dvpsxq", "cshoq_eff", "ajexq_eff").cast(pl.Float64),
-        )
-
-    def test_full_availability_passes_through(self):
-        """When all BEQ are present, imputation is a no-op (beq unchanged)."""
-        rows = [
-            self._base_row("G01", 20, 1, 100.0, 10.0, 1.0, 50.0, 1.0, datadate=date(2020, 3, 31)),
-            self._base_row("G01", 20, 2, 110.0, 12.0, 1.0, 50.0, 1.0, datadate=date(2020, 6, 30)),
-            self._base_row("G01", 20, 3, 122.0, 14.0, 1.0, 50.0, 1.0, datadate=date(2020, 9, 30)),
-            self._base_row("G01", 20, 4, 130.0, 10.0, 2.0, 50.0, 1.0, datadate=date(2020, 12, 31)),
+    def test_lag_and_gap(self):
+        """beq_lag1 is the prior quarter's BEQ; a missing quarter (Q3) or a null BEQ
+        is not imputed, and the padded quarter is not in the output."""
+        out = hxz_beq_lag(
+            self._fq(
+                [
+                    ("g1", date(2020, 3, 31), 2020, 1, 100.0),
+                    ("g1", date(2020, 6, 30), 2020, 2, None),
+                    ("g1", date(2020, 12, 31), 2020, 4, 130.0),
+                    ("g1", date(2021, 3, 31), 2021, 1, 140.0),
+                    ("g2", date(2020, 3, 31), 2020, 1, 50.0),
+                ]
+            )
+        ).sort("gvkey", "datadate")
+        assert out.select("gvkey", "fqtr", "beq", "beq_lag1").rows() == [
+            ("g1", 1, 100.0, None),
+            ("g1", 2, None, 100.0),
+            ("g1", 4, 130.0, None),
+            ("g1", 1, 140.0, 130.0),
+            ("g2", 1, 50.0, None),
         ]
-        df = self._make_df(rows)
-        result = hxz_impute_be_clean_surplus(df)
-        # All rows have real datadate so all should survive filter
-        result_g01 = result.filter(pl.col("gvkey") == "G01").sort("datadate")
-        # beq should match original values
-        assert result_g01["beq"][0] == pytest.approx(100.0)
-        assert result_g01["beq"][1] == pytest.approx(110.0)
-        assert result_g01["beq"][2] == pytest.approx(122.0)
-        assert result_g01["beq"][3] == pytest.approx(130.0)
-
-    def test_forward_impute_from_prior_beq(self):
-        """Missing BEQ is forward-imputed: BEQ_t = BEQ_{t-1} + IBQ_t - DVQ_t."""
-        # Q1: BEQ=100, IBQ=10, DVQ=0; Q2: BEQ=null, IBQ=5, DVQ=0
-        rows = [
-            self._base_row("G02", 20, 1, 100.0, 10.0, 0.0, 50.0, 1.0, datadate=date(2020, 3, 31)),
-            self._base_row("G02", 20, 2, None, 5.0, 0.0, 50.0, 1.0, datadate=date(2020, 6, 30)),
-        ]
-        df = self._make_df(rows)
-        result = hxz_impute_be_clean_surplus(df)
-        result_g02 = result.filter(pl.col("gvkey") == "G02").sort("datadate")
-        # Q1 beq=100; Q2 imputed = 100 + 5 - 0 = 105
-        assert result_g02["beq"][0] == pytest.approx(100.0)
-        assert result_g02["beq"][1] == pytest.approx(105.0)
-
-    def test_backward_impute_from_next_beq(self):
-        """Missing BEQ is backward-imputed: BEQ_{t-1} = BEQ_t - IBQ_t + DVQ_t."""
-        # Q1: BEQ=null; Q2: BEQ=110, IBQ=12, DVQ=0 → Q1 = 110 - 12 + 0 = 98
-        rows = [
-            self._base_row("G03", 20, 1, None, 12.0, 0.0, 50.0, 1.0, datadate=date(2020, 3, 31)),
-            self._base_row("G03", 20, 2, 110.0, 12.0, 0.0, 50.0, 1.0, datadate=date(2020, 6, 30)),
-        ]
-        df = self._make_df(rows)
-        result = hxz_impute_be_clean_surplus(df)
-        result_g03 = result.filter(pl.col("gvkey") == "G03").sort("datadate")
-        assert result_g03["beq"][0] == pytest.approx(110.0 - 12.0)
-
-    def test_beq_lag1_computed(self):
-        """beq_lag1 should equal the prior quarter's beq."""
-        rows = [
-            self._base_row("G04", 20, 1, 100.0, 5.0, 0.0, 50.0, 1.0, datadate=date(2020, 3, 31)),
-            self._base_row("G04", 20, 2, 120.0, 5.0, 0.0, 50.0, 1.0, datadate=date(2020, 6, 30)),
-        ]
-        df = self._make_df(rows)
-        result = hxz_impute_be_clean_surplus(df)
-        result_g04 = result.filter(pl.col("gvkey") == "G04").sort("datadate")
-        assert result_g04["beq_lag1"][0] is None
-        assert result_g04["beq_lag1"][1] == pytest.approx(100.0)
-
-    def test_missing_ibq_breaks_forward_impute(self):
-        """Forward impute propagates null when IBQ is null."""
-        rows = [
-            self._base_row("G05", 20, 1, 100.0, 10.0, 0.0, 50.0, 1.0, datadate=date(2020, 3, 31)),
-            # IBQ=null → sum over window includes null → forward impute fails
-            self._base_row("G05", 20, 2, None, None, 0.0, 50.0, 1.0, datadate=date(2020, 6, 30)),
-        ]
-        df = self._make_df(rows)
-        result = hxz_impute_be_clean_surplus(df)
-        result_g05 = result.filter(pl.col("gvkey") == "G05").sort("datadate")
-        # Q2 impute: beq_fw1 = beq_lag + rolling_sum(ibq,1) - rolling_sum(dvq,1)
-        # rolling_sum with min_samples=1 propagates null if ibq is null
-        assert result_g05["beq"][1] is None
-
-    def test_padded_rows_dropped_from_output(self):
-        """Rows with null datadate (dense padding gaps) are filtered out."""
-        # Single gvkey spanning Q1 and Q3 (Q2 gap filled by densification)
-        rows = [
-            self._base_row("G06", 20, 1, 100.0, 10.0, 0.0, 50.0, 1.0, datadate=date(2020, 3, 31)),
-            self._base_row("G06", 20, 3, 120.0, 10.0, 0.0, 50.0, 1.0, datadate=date(2020, 9, 30)),
-        ]
-        df = self._make_df(rows)
-        result = hxz_impute_be_clean_surplus(df)
-        # Output must not have rows with null datadate
-        assert result["datadate"].is_not_null().all()
-        # Both real quarters must appear
-        result_g06 = result.filter(pl.col("gvkey") == "G06")
-        assert len(result_g06) == 2
 
 
 class TestHxzLinkCompustat:
@@ -1228,137 +1140,6 @@ class TestHxzLinkCompustat:
         result = hxz_link_compustat(test_paths, comp)
         assert "linktype" not in result.columns
         assert "_link_days" not in result.columns
-
-
-class TestHxzSupplementQ4Shares:
-    """Tests for hxz_supplement_q4_shares: share fallback hierarchy."""
-
-    def test_q4_null_cshoq_filled_from_annual(self, test_paths):
-        """Q4 with null cshoq/ajexq gets values from funda csho/ajex."""
-        # Write a dummy ccmxpf_lnkhist and crsp_msf_v2 so the function
-        # doesn't crash on scan_parquet — this path is taken only when
-        # cshoq_eff is still null after the Q4 fill
-        lnk = pl.DataFrame(
-            {
-                "gvkey": ["001"],
-                "lpermno": [10001],
-                "linkprim": ["P"],
-                "linktype": ["LC"],
-                "linkdt": [date(2000, 1, 1)],
-                "linkenddt": [date(2025, 12, 31)],
-            }
-        ).with_columns(
-            pl.col("linkdt", "linkenddt").cast(pl.Date), pl.col("lpermno").cast(pl.Int64)
-        )
-        lnk.write_parquet(test_paths.raw_tables_dir / "crsp_ccmxpf_lnkhist.parquet")
-
-        msf = pl.DataFrame(
-            {
-                "permno": [10001],
-                "mthcaldt": [date(2020, 12, 31)],
-                "shrout": [1000.0],
-                "mthcumfacshr": [2.0],
-            }
-        ).with_columns(pl.col("mthcaldt").cast(pl.Date))
-        msf.write_parquet(test_paths.raw_tables_dir / "crsp_msf_v2.parquet")
-
-        fundq = pl.DataFrame(
-            {
-                "gvkey": ["001"],
-                "datadate": [date(2020, 12, 31)],
-                "fyearq": [2020],
-                "fqtr": [4],
-                "rdq": [None],
-                "ibq": [10.0],
-                "dvpsxq": [0.5],
-                "cshoq": [None],
-                "ajexq": [None],
-                "beq": [100.0],
-            }
-        ).with_columns(
-            pl.col("datadate", "rdq").cast(pl.Date),
-            pl.col("ibq", "dvpsxq", "cshoq", "ajexq", "beq").cast(pl.Float64),
-        )
-        funda = pl.DataFrame(
-            {
-                "gvkey": ["001"],
-                "datadate": [date(2020, 12, 31)],
-                "be_a": [90.0],
-                "inv": [0.05],
-                "csho": [50.0],
-                "ajex": [1.0],
-            }
-        ).with_columns(
-            pl.col("datadate").cast(pl.Date), pl.col("be_a", "inv", "csho", "ajex").cast(pl.Float64)
-        )
-
-        from jkp.data.aux_functions import hxz_supplement_q4_shares
-
-        result = hxz_supplement_q4_shares(test_paths, fundq, funda)
-        assert result["cshoq_eff"][0] == pytest.approx(50.0)  # from funda csho
-        assert result["ajexq_eff"][0] == pytest.approx(1.0)  # from funda ajex
-
-    def test_existing_cshoq_not_overwritten(self, test_paths):
-        """Non-null cshoq/ajexq should not be replaced by annual values."""
-        lnk = pl.DataFrame(
-            {
-                "gvkey": ["001"],
-                "lpermno": [10001],
-                "linkprim": ["P"],
-                "linktype": ["LC"],
-                "linkdt": [date(2000, 1, 1)],
-                "linkenddt": [date(2025, 12, 31)],
-            }
-        ).with_columns(
-            pl.col("linkdt", "linkenddt").cast(pl.Date), pl.col("lpermno").cast(pl.Int64)
-        )
-        lnk.write_parquet(test_paths.raw_tables_dir / "crsp_ccmxpf_lnkhist.parquet")
-
-        msf = pl.DataFrame(
-            {
-                "permno": [10001],
-                "mthcaldt": [date(2020, 12, 31)],
-                "shrout": [999.0],
-                "mthcumfacshr": [9.0],
-            }
-        ).with_columns(pl.col("mthcaldt").cast(pl.Date))
-        msf.write_parquet(test_paths.raw_tables_dir / "crsp_msf_v2.parquet")
-
-        fundq = pl.DataFrame(
-            {
-                "gvkey": ["001"],
-                "datadate": [date(2020, 12, 31)],
-                "fyearq": [2020],
-                "fqtr": [4],
-                "rdq": [None],
-                "ibq": [10.0],
-                "dvpsxq": [0.5],
-                "cshoq": [77.0],
-                "ajexq": [2.0],
-                "beq": [100.0],
-            }
-        ).with_columns(
-            pl.col("datadate", "rdq").cast(pl.Date),
-            pl.col("ibq", "dvpsxq", "cshoq", "ajexq", "beq").cast(pl.Float64),
-        )
-        funda = pl.DataFrame(
-            {
-                "gvkey": ["001"],
-                "datadate": [date(2020, 12, 31)],
-                "be_a": [90.0],
-                "inv": [0.05],
-                "csho": [50.0],
-                "ajex": [1.0],
-            }
-        ).with_columns(
-            pl.col("datadate").cast(pl.Date), pl.col("be_a", "inv", "csho", "ajex").cast(pl.Float64)
-        )
-
-        from jkp.data.aux_functions import hxz_supplement_q4_shares
-
-        result = hxz_supplement_q4_shares(test_paths, fundq, funda)
-        assert result["cshoq_eff"][0] == pytest.approx(77.0)
-        assert result["ajexq_eff"][0] == pytest.approx(2.0)
 
 
 # ---------------------------------------------------------------------------
@@ -2420,12 +2201,9 @@ class TestHxzTwoCalendarQuarters:
         ).with_columns(
             gvkey=pl.lit("g1"),
             ibq=pl.lit(1.0),
-            dvpsxq=pl.lit(0.0),
-            cshoq_eff=pl.lit(1.0),
-            ajexq_eff=pl.lit(1.0),
         )
         out = (
-            hxz_impute_be_clean_surplus(fq)
+            hxz_beq_lag(fq)
             .lazy()
             .with_columns(source=pl.lit("NA"))
             .pipe(one_row_per_date)

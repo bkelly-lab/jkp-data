@@ -337,9 +337,6 @@ HXZ_US_ROE_MAX_LAG_MONTHS = 6
 HXZ_ROW_ROE_MIN_LAG_MONTHS = 6
 HXZ_ROW_ROE_MAX_LAG_MONTHS = 18
 
-# Clean-surplus BEQ imputation reaches back at most this many quarters (HXZ A.4).
-HXZ_BEQ_IMPUTE_MAX_QUARTERS = 4
-
 # Floor on the standard deviation of raw USD `ret` over a rolling window. At or
 # below it the window counts as constant and the return-based statistics
 # (betas, residual vols and skews, correlations, residual momentum) are null.

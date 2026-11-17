@@ -35,8 +35,6 @@ _FLOAT_COLS = [
     "txdb",
     "at",
     "ib",
-    "csho",
-    "ajex",
 ]
 
 
