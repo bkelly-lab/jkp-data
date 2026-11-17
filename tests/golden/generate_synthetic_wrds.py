@@ -761,8 +761,9 @@ def gen_world_msf(
     permco = reg_us.join(reg.select("permno", "permco"), on="permno").select(
         pl.col("world_id").cast(pl.Int64).alias("id"), pl.col("permco").cast(pl.Int64)
     )
+    # gics is null: the HXZ ex-US industry rule takes NAICS, then SIC, first
     return world.join(permco, on="id", how="left", maintain_order="left").with_columns(
-        me_lag1=pl.col("me").shift(1).over("id")
+        me_lag1=pl.col("me").shift(1).over("id"), gics=pl.lit(None, dtype=pl.Int64)
     )
 
 
@@ -946,6 +947,7 @@ def gen_acc_std_ann(funda: pl.DataFrame, g_funda: pl.DataFrame) -> pl.DataFrame:
             mibt=pl.col("mibt"),
             mibn=pl.col("mibn"),
             at_x=pl.col("at"),
+            ni_x=pl.col("ib"),
         )
 
     reports = pl.concat(
@@ -1161,8 +1163,6 @@ def write_synthetic_wrds(out_dir: Path, seed: int = SEED) -> None:
 
     # HXZ inputs, from their own streams so the FF inputs above do not depend on them.
     hrng = np.random.default_rng(seed + 2)
-    _write(funda, out_dir, "comp_funda")
-    _write(g_funda, out_dir, "comp_g_funda")
     fundq = gen_comp_fundq(reg, hrng)
     _write(fundq, out_dir, "comp_fundq")
     _write(gen_acc_std_qtr(fundq), out_dir, "acc_std_qtr")

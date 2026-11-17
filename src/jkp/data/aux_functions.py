@@ -10833,27 +10833,25 @@ def build_ff_momentum_assignments(
     return assign_ff_portfolios(momentum_data, momentum_breakpoints, ["mom"])
 
 
-def compute_ff_portfolio_returns(
-    frame: pl.DataFrame, sort: str, min_stocks_pf: int
+def vw_portfolio_returns(
+    frame: pl.DataFrame, port: str, buckets: list[str], min_stocks_pf: int
 ) -> pl.DataFrame:
     """
     Description:
-        One sort's six value-weighted portfolio returns per (excntry, date), over
-        rows with a return and a positive weight. A portfolio with fewer than
-        min_stocks_pf units (firms in the US) is null, in every country; a portfolio nobody holds
-        that date is a null column.
+        Value-weighted portfolio returns per (excntry, date), over rows with a return,
+        a positive weight w and a portfolio in column `port`. A portfolio with fewer
+        than min_stocks_pf units (distinct id) is null; a portfolio nobody holds that
+        date is a null column. Shared by the FF and HXZ factors.
     Steps:
-        1) Value-weighted return per (excntry, date, bucket), null below min_stocks_pf.
+        1) Value-weighted return per (excntry, date, portfolio), null below
+           min_stocks_pf.
         2) Pivot to one column per bucket, adding null columns for missing ones.
     Output:
-        [excntry, date, <sort>_SL, ...] in the order S then B, low to high.
+        [excntry, date, *buckets].
     """
-    labels = ff_sort_definitions()[sort][1]
-    buckets = [f"{size}{label}" for size in "SB" for label in labels]
-    port = pl.col(f"{sort}_port")
     wide = (
-        frame.filter((pl.col("w") > 0) & pl.col("ret").is_not_null() & port.is_not_null())
-        .group_by("excntry", "date", port.alias("bucket"))
+        frame.filter((pl.col("w") > 0) & pl.col("ret").is_not_null() & pl.col(port).is_not_null())
+        .group_by("excntry", "date", pl.col(port).alias("bucket"))
         .agg(
             vwret=safe_div((pl.col("ret") * pl.col("w")).sum(), pl.col("w").sum(), "vwret"),
             n=pl.col("id").n_unique(),
@@ -10862,7 +10860,23 @@ def compute_ff_portfolio_returns(
         .pivot(values="vwret", index=["excntry", "date"], on="bucket")
     )
     missing = [pl.lit(None, dtype=pl.Float64).alias(b) for b in buckets if b not in wide.columns]
-    return wide.with_columns(*missing).select(
+    return wide.with_columns(*missing).select("excntry", "date", *buckets)
+
+
+def compute_ff_portfolio_returns(
+    frame: pl.DataFrame, sort: str, min_stocks_pf: int
+) -> pl.DataFrame:
+    """
+    Description:
+        One sort's six value-weighted portfolio returns per (excntry, date)
+        (vw_portfolio_returns). A portfolio with fewer than min_stocks_pf units
+        (firms in the US) is null, in every country.
+    Output:
+        [excntry, date, <sort>_SL, ...] in the order S then B, low to high.
+    """
+    labels = ff_sort_definitions()[sort][1]
+    buckets = [f"{size}{label}" for size in "SB" for label in labels]
+    return vw_portfolio_returns(frame, f"{sort}_port", buckets, min_stocks_pf).select(
         "excntry", "date", *[pl.col(b).alias(f"{sort}_{b}") for b in buckets]
     )
 
@@ -11042,100 +11056,6 @@ def _compustat_na_filter() -> pl.Expr:
     )
 
 
-def _collapse_to_latest_fy(lf: pl.LazyFrame, *, resort: bool = True) -> pl.LazyFrame:
-    """One accounting row per (gvkey, fiscal year), keeping the latest datadate.
-
-    A fiscal-year-end change can yield two datadates in one calendar year;
-    without this the at.shift(1) lag spans the sub-annual stub (fy_gap=0)
-    and nulls inv on the surviving row. Requires a `year` column.
-    """
-    out = lf.sort(["gvkey", "datadate"]).unique(
-        subset=["gvkey", "year"], keep="last", maintain_order=True
-    )
-    return out.sort(["gvkey", "datadate"]) if resort else out
-
-
-def _ff_load_funda_na(paths: DataPaths) -> pl.LazyFrame:
-    """Load comp_funda (NA) with the standard INDL/STD/D/C screen, then one row per
-    (gvkey, year), the latest datadate (_collapse_to_latest_fy). Only the fiscal-record
-    keys (gvkey, datadate, year) are used downstream."""
-    return (
-        pl.scan_parquet(paths.raw_tables_dir / "comp_funda.parquet")
-        .with_columns(pl.col("datadate").cast(pl.Date))
-        .filter(_compustat_na_filter())
-        .with_columns(year=pl.col("datadate").dt.year())
-        .pipe(_collapse_to_latest_fy, resort=False)
-    )
-
-
-def _ff_load_funda_global(paths: DataPaths) -> pl.LazyFrame:
-    """Load comp_g_funda (Global): INDL-or-FS / HIST_STD / I / C screen, then per
-    (gvkey, datadate) the INDL rows if there are any, else the FS rows
-    (apply_indfmt_filter, the accounting stage's rule), then one row per (gvkey, year),
-    the latest datadate. Only the fiscal-record keys (gvkey, datadate, year) are used
-    downstream."""
-    return (
-        pl.scan_parquet(paths.raw_tables_dir / "comp_g_funda.parquet")
-        .with_columns(pl.col("datadate").cast(pl.Date))
-        .filter(
-            pl.col("indfmt").is_in(["INDL", "FS"])
-            & (pl.col("datafmt") == "HIST_STD")
-            & (pl.col("popsrc") == "I")
-            & (pl.col("consol") == "C")
-        )
-        .pipe(apply_indfmt_filter, ["gvkey", "datadate"])
-        .with_columns(year=pl.col("datadate").dt.year())
-        .pipe(_collapse_to_latest_fy, resort=False)
-    )
-
-
-def _jkp_annual_acc(paths: DataPaths) -> pl.DataFrame:
-    """jkp standardized annual accounting at the fiscal-report rows, for the ROW FF/HXZ
-    loaders: book equity (be_x, nulled when <=0), the operating-profit inputs (ebitda_x,
-    xint) and minority interest (mib, mibt, mibn) for the ROW FF OP, asset growth
-    (at_gr1 = at_x/at_x.shift(12)-1, replicated exactly from create_acc_chars), and the
-    ROW HXZ ROE (roe_a = ni_x over the be_x 12 months earlier, safe_div mode 4, the
-    accounting stage's rule for ratios to lagged values such as ope_bel1).
-
-    acc_std_ann is monthly-expanded with the _x fields populated only on report months
-    (source not null); at_gr1 and roe_a are computed on the full monthly grid (count = cum
-    rows per gvkey/curcd, guard count>12 & the value 12 months earlier >0), then only real
-    fiscal rows are kept, so every value sits at the fiscal-year-end datadate. A lag needs
-    a report exactly 12 months earlier, so both are null after a gap year or a fiscal
-    year-end change. Keyed (gvkey, datadate).
-
-    acc_std_ann is built with convert_to_usd=1 (main.py), so every monetary field here is
-    already USD-denominated (curcd == "USD" for every row); no further FX conversion is applied.
-    """
-    return (
-        pl.scan_parquet(paths.interim_dir / "acc_std_ann.parquet")
-        .sort(["gvkey", "curcd", "datadate"])
-        .with_columns(count=pl.col("gvkey").cum_count().over(["gvkey", "curcd"]))
-        .with_columns(
-            at_gr1=pl.when(
-                (pl.col("count") > 12) & (pl.col("at_x").shift(12).over(["gvkey", "curcd"]) > 0)
-            )
-            .then(pl.col("at_x") / pl.col("at_x").shift(12).over(["gvkey", "curcd"]) - 1)
-            .otherwise(None),
-            roe_a=safe_div("ni_x", "be_x", "roe_a", mode=4),
-        )
-        .filter(pl.col("source").is_not_null())
-        .select(
-            "gvkey",
-            "datadate",
-            "be_x",
-            "ebitda_x",
-            "xint",
-            "mib",
-            "mibt",
-            "mibn",
-            "at_gr1",
-            "roe_a",
-        )
-        .collect()
-    )
-
-
 def _jkp_quarterly_roe(paths: DataPaths) -> pl.DataFrame:
     """
     Description:
@@ -11158,135 +11078,32 @@ def _jkp_quarterly_roe(paths: DataPaths) -> pl.DataFrame:
     )
 
 
-def _compustat_id_gvkey(paths: DataPaths) -> pl.LazyFrame:
+def _jkp_annual_roe(paths: DataPaths) -> pl.DataFrame:
     """
     Description:
-        The gvkey of each Compustat-sourced security in world_msf. CRSP securities
-        link to accounting by permno instead.
+        jkp's annual Roe at each fiscal report, for the ex-US HXZ Roe: ni_x over the
+        be_x reported 12 months earlier, Hou, Xue and Zhang's (2020) 1-year-lagged
+        book equity.
     Steps:
-        1) Keep world_msf rows with source_crsp == 0 and a gvkey.
-        2) Distinct (id, gvkey, us), sorted.
+        1) On acc_std_ann's monthly grid, roe_a = ni_x over the be_x of 12 months
+           earlier, safe_div mode 4 (the accounting stage's rule for ratios to lagged
+           values, such as ope_bel1): null without a report exactly 12 months
+           earlier, e.g. after a gap year or a fiscal year-end change.
+        2) Keep the report rows.
     Output:
-        Lazy [id, gvkey, us], where us marks a US security.
+        Eager [gvkey, datadate, roe_a]. acc_std_ann is in USD (convert_to_usd=1), each
+        record at the FX rate of its own datadate, as in the accounting stage's other
+        lagged ratios.
     """
     return (
-        pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
-        .filter((pl.col("source_crsp") == 0) & pl.col("gvkey").is_not_null())
-        .select(
-            pl.col("id").cast(pl.Int64),
-            pl.col("gvkey").cast(pl.Utf8),
-            us=pl.col("excntry") == US_EXCNTRY,
-        )
-        .unique()
-        .sort("id", "gvkey", "us")
+        pl.scan_parquet(paths.interim_dir / "acc_std_ann.parquet")
+        .sort(["gvkey", "curcd", "datadate"])
+        .with_columns(count=pl.col("gvkey").cum_count().over(["gvkey", "curcd"]))
+        .with_columns(safe_div("ni_x", "be_x", "roe_a", mode=4))
+        .filter(pl.col("source").is_not_null())
+        .select("gvkey", "datadate", "roe_a")
+        .collect()
     )
-
-
-def _ff_world_universe() -> pl.Expr:
-    """ROW FF universe: non-US common stock, main observation, primary security,
-    main exchange. The factor panel also requires ME; UMD eligibility does not."""
-    return (
-        (pl.col("excntry") != US_EXCNTRY)
-        & (pl.col("common") == 1)
-        & (pl.col("obs_main") == 1)
-        & (pl.col("primary_sec") == 1)
-        & (pl.col("exch_main") == 1)
-    )
-
-
-def ff_load_world_panel(paths: DataPaths, freq: str) -> pl.LazyFrame:
-    """Scan world_{m|d}sf.parquet for ROW FF computation; drop USA + apply
-    universe (common/obs_main/primary_sec/exch_main/me). gvkey may be null
-    (US parity — unlinked stocks stay in size pools, VW legs and momentum;
-    they never match the gvkey-keyed accounting join, so they simply drop
-    out of the B/M, OP and INV sorts).
-
-    Daily world_dsf lacks gvkey + size_grp (added only at monthly upstream
-    steps), so join those from world_msf on (id, eom). Returns a LazyFrame —
-    fused with the downstream prepare chain and collected once per leg.
-
-    Gap-spanning returns (ret_lag_dif > 1 month / > 5 days) are nulled, not
-    row-dropped: the VW legs filter ret.is_not_null() so the stale cumulated
-    return is excluded, while the row's me stays available for formation and
-    weight lags."""
-    base_filter = _ff_world_universe() & pl.col("me").is_not_null()
-    if freq == "monthly":
-        gap_ret = pl.when(pl.col("ret_lag_dif") == 1).then(pl.col("ret")).otherwise(None)
-        return (
-            pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
-            .filter(base_filter)
-            .select(
-                "excntry",
-                "id",
-                "gvkey",
-                pl.col("eom").alias("date"),
-                gap_ret.alias("ret"),
-                "me",
-                "size_grp",
-            )
-        )
-    # world_msf can carry duplicate share-class records per security-month
-    # dedup so the daily key join cannot fan out.
-    # Deterministic tie-break prefers a linked (non-null gvkey) record.
-    msf_keys = (
-        pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
-        .select("id", "eom", "gvkey", "size_grp")
-        .sort(
-            ["id", "eom", pl.col("gvkey").is_null(), "gvkey", "size_grp"],
-            nulls_last=True,
-        )
-        .unique(subset=["id", "eom"], keep="first", maintain_order=True)
-    )
-    gap_ret = pl.when(pl.col("ret_lag_dif") <= 5).then(pl.col("ret")).otherwise(None)
-    return (
-        pl.scan_parquet(paths.interim_dir / "world_dsf.parquet")
-        .filter(base_filter)
-        .select("excntry", "id", "eom", pl.col("date"), gap_ret.alias("ret"), "me")
-        .join(msf_keys, on=["id", "eom"], how="inner")
-        .select("excntry", "id", "gvkey", "date", "ret", "me", "size_grp")
-    )
-
-
-def vw_bucket_returns(
-    frame: pl.DataFrame,
-    *,
-    buckets: list[str],
-    weight_col: str,
-    bucket_col: str = "bucket",
-    ret_col: str = "ret",
-    date_col: str = "date",
-    min_stocks_pf: int,
-    ordered: bool = False,
-) -> pl.DataFrame:
-    """Value-weight `ret_col` by `weight_col` per (excntry, date_col, bucket_col),
-    apply the ROW min-stocks gate (USA bypassed), and pivot wide to `buckets`
-    (absent buckets filled as null Float64). Shared by the FF/HXZ/DHS size×char
-    sorts; the caller supplies the pre-built `bucket_col` and has already applied any
-    weight/return validity filter. `ordered`=True keeps input row order within each
-    group (maintain_order + a group-key presort) for float-sum determinism at a
-    discrete breakpoint; FF/HXZ leave it False. `safe_div` returns null on a zero
-    weight sum. Output: [excntry, date_col, *buckets]."""
-    if ordered:
-        frame = frame.sort(["excntry", date_col, bucket_col], maintain_order=True)
-    wide = (
-        frame.group_by(["excntry", date_col, bucket_col], maintain_order=ordered)
-        .agg(
-            vwret=safe_div(
-                (pl.col(ret_col) * pl.col(weight_col)).sum(), pl.col(weight_col).sum(), "vwret"
-            ),
-            _n=pl.len(),
-        )
-        .with_columns(
-            vwret=pl.when((pl.col("excntry") == US_EXCNTRY) | (pl.col("_n") >= min_stocks_pf))
-            .then(pl.col("vwret"))
-            .otherwise(None)
-        )
-        .pivot(values="vwret", index=["excntry", date_col], on=bucket_col)
-    )
-    missing = [c for c in buckets if c not in wide.columns]
-    if missing:
-        wide = wide.with_columns(*[pl.lit(None, dtype=pl.Float64).alias(c) for c in missing])
-    return wide.select("excntry", date_col, *buckets)
 
 
 def hxz_attach_siccd(paths: DataPaths, lf: pl.LazyFrame, date_col: str) -> pl.LazyFrame:
@@ -11297,7 +11114,7 @@ def hxz_attach_siccd(paths: DataPaths, lf: pl.LazyFrame, date_col: str) -> pl.La
     by `date_col` keeps its panel row with null siccd/is_fin."""
     sec = (
         pl.scan_parquet(paths.raw_tables_dir / "crsp_stksecurityinfohist.parquet")
-        .select("permno", "secinfostartdt", "secinfoenddt", "siccd")
+        .select(pl.col("permno").cast(pl.Int64), "secinfostartdt", "secinfoenddt", "siccd")
         .unique()
     )
     started = pl.col("secinfostartdt").is_not_null() & (
@@ -11324,103 +11141,74 @@ def hxz_attach_siccd(paths: DataPaths, lf: pl.LazyFrame, date_col: str) -> pl.La
     )
 
 
-def hxz_load_crsp(
+def hxz_load_panel(
     paths: DataPaths, freq: Literal["monthly", "daily"], date_start: date | None = None
 ) -> pl.DataFrame:
-    """Load CRSP CIZ (msf_v2 or dsf_v2); permno-level (no permco aggregation).
-
-    Universe, as the FF builder's (load_ff_universe): JKP's CRSP common-share rows
-    (world_msf/world_dsf common == 1) of US-incorporated companies (CIZ usincflg Y)
-    listed on NYSE, AMEX or NASDAQ (CIZ primaryexch N, A or Q); NYSE (N) forms the
-    breakpoint pool.
-
-    ME is JKP's market equity (me) from world_msf/world_dsf. A stock with a missing June
-    ME gets no size or I/A portfolio from July to June, and a missing ME at the end of
-    month t-1 (day t-1 for daily) gives it no weight in month t.
-
-    Industry (siccd, is_fin) is attached to the monthly file only: it decides sort
-    eligibility, and the daily factors take their portfolios from the monthly sorts.
-    is_fin is SIC 6000-6999 on JKP's world_msf sic (Compustat SICH of the latest
-    fiscal year-end, else CRSP), else on CRSP's siccd (hxz_attach_siccd). Hou, Xue
-    and Zhang also put Compustat's SIC first.
-
-    The return (ret) is JKP's CRSP return from world_msf/world_dsf: CIZ's return plus
-    CRSP's delisting return, and -30% where a bad delisting has none (prepare_crsp_sf).
-    Raw CIZ returns would lose the delisting return on every daily delisting and on
-    monthly delistings that MthRet leaves out (MthDelFlg G).
-
-    Output: Eager [permno, permco, date, ret, retx, prc, shrout, me, exchcd], plus
-    [siccd, is_fin] for monthly.
     """
-    pq, p = ("crsp_msf_v2.parquet", "mth") if freq == "monthly" else ("crsp_dsf_v2.parquet", "dly")
-    world_f, world_d = (
-        ("world_msf.parquet", "eom") if freq == "monthly" else ("world_dsf.parquet", "date")
-    )
-    date_c, retx_c, prc_c = f"{p}caldt", f"{p}retx", f"{p}prc"
-    date_floor = pl.lit(True) if date_start is None else pl.col(date_c) >= date_start
-    # mthcaldt is the month's last trading day; world_msf is keyed by month-end.
-    key = pl.col(date_c).dt.month_end() if freq == "monthly" else pl.col(date_c)
-    world_ret = (
-        pl.scan_parquet(paths.interim_dir / world_f)
-        .filter((pl.col("source_crsp") == 1) & (pl.col("common") == 1))
-        .select("id", world_d, "ret", "me", *(["sic"] if freq == "monthly" else []))
-    )
-    lf = (
-        pl.scan_parquet(paths.raw_tables_dir / pq)
-        .filter(
-            date_floor & (pl.col("usincflg") == "Y") & pl.col("primaryexch").is_in(["N", "A", "Q"])
-        )
-        .with_columns(pl.col(retx_c, prc_c).cast(pl.Float64))
-        .join(world_ret, left_on=["permno", key], right_on=["id", world_d], how="inner")
-    )
-    industry: list[str] = []
-    if freq == "monthly":
-        lf = hxz_attach_siccd(paths, lf, date_c).with_columns(
-            is_fin=pl.coalesce(pl.col("sic").is_between(6000, 6999), "is_fin")
-        )
-        industry = ["siccd", "is_fin"]
-    return lf.select(
-        "permno",
-        "permco",
-        pl.col(date_c).alias("date"),
-        "ret",
-        pl.col(retx_c).alias("retx"),
-        pl.col(prc_c).alias("prc"),
-        "shrout",
-        "me",
-        pl.col("primaryexch")
-        .replace_strict({"N": 1, "A": 2, "Q": 3}, default=None, return_dtype=pl.Int64)
-        .alias("exchcd"),
-        *industry,
-    ).collect()
-
-
-def hxz_load_funda(paths: DataPaths, acc: pl.DataFrame) -> pl.DataFrame:
-    """Annual BE and I/A per (gvkey, fiscal year), from jkp's standardized panel as ex US.
-
-    BE: jkp be_x (null when <= 0) from `acc` at the record's datadate.
-    I/A: jkp at_gr1 from `acc` (_jkp_annual_acc) at the record's datadate, null when
-    the gvkey has no report exactly 12 months earlier. CRSP securities also need the
-    link at the previous fiscal year-end (hxz_annual_characteristics).
-
-    Output: Eager [gvkey, datadate, be_a, inv].
+    Description:
+        The HXZ stock panel at one frequency: the FF universe (load_ff_universe) with
+        each security its own stock, so a US share class is sized and weighted by its
+        own ME (permno level), as Hou, Xue and Zhang define ME per stock. The
+        breakpoint pool (bp_pool) is the FF universe's: NYSE in the US, size_grp
+        small, large or mega elsewhere.
+    Steps:
+        1) load_ff_universe from date_start; id = the security (sec).
+        2) A return spanning a gap (ret_lag_dif beyond _ff_max_gap) is null.
+        3) me_lag1, the weight: the security's ME at the end of the previous period,
+           null after a gap. US: FF's w_cls; elsewhere the previous row's ME when it
+           is contiguous (_add_ff_contiguous).
+        4) Monthly only, industry, which decides sort eligibility (the daily factors
+           take their portfolios from the monthly sorts). US: is_fin is SIC
+           6000-6999 on JKP's world_msf sic, else on CRSP's siccd (hxz_attach_siccd).
+           Elsewhere the first classification present: NAICS sector 52 or 53, else
+           SIC 6000-6999, else GICS sector 40 or 60; with none, non-financial.
+    Output:
+        Eager [excntry, id, date, ret, me, me_lag1, bp_pool], plus is_fin monthly.
     """
-    return (
-        pl.scan_parquet(paths.raw_tables_dir / "comp_funda.parquet")
-        .filter(_compustat_na_filter())
-        .with_columns(pl.col("datadate").cast(pl.Date))
-        # One record per fiscal year; mirrors ff_load_compustat_us. (year is
-        # transient; dropped by the select.)
-        .with_columns(year=pl.col("datadate").dt.year())
-        .pipe(_collapse_to_latest_fy)
-        .join(
-            acc.lazy().select("gvkey", "datadate", be_a="be_x", inv="at_gr1"),
-            on=["gvkey", "datadate"],
-            how="left",
+    lf = load_ff_universe(paths, freq)
+    if date_start is not None:
+        lf = lf.filter(pl.col("date") >= date_start)
+    panel = (
+        lf.sort("sec", "date")
+        .pipe(_add_ff_contiguous, freq, ["sec"])
+        .select(
+            "excntry",
+            "date",
+            "me",
+            "bp_pool",
+            id="sec",
+            ret=pl.when(pl.col("ret_lag_dif") <= _ff_max_gap(freq)).then(pl.col("ret")),
+            me_lag1=pl.when(pl.col("excntry") == US_EXCNTRY)
+            .then(pl.col("w_cls"))
+            .when(pl.col("contiguous"))
+            .then(pl.col("me").shift(1).over("sec")),
         )
-        .select("gvkey", "datadate", "be_a", "inv")
-        .collect()
     )
+    if freq == "daily":
+        return panel.collect()
+    panel = panel.join(
+        pl.scan_parquet(paths.interim_dir / "world_msf.parquet").select(
+            pl.col("id").cast(pl.Int64), "sic", "naics", "gics", date=pl.col("eom")
+        ),
+        on=["id", "date"],
+        how="left",
+    )
+    us = pl.col("excntry") == US_EXCNTRY
+    us_rows = (
+        hxz_attach_siccd(paths, panel.filter(us).rename({"id": "permno"}), "date")
+        .rename({"permno": "id"})
+        .with_columns(is_fin=pl.coalesce(pl.col("sic").is_between(6000, 6999), "is_fin"))
+    )
+    other = panel.filter(~us).with_columns(
+        is_fin=pl.when(pl.col("naics").is_not_null())
+        .then(pl.col("naics").cast(pl.Utf8).str.slice(0, 2).is_in(["52", "53"]))
+        .when(pl.col("sic").is_not_null())
+        .then(pl.col("sic").is_between(6000, 6999))
+        .otherwise(pl.col("gics").cast(pl.Utf8).str.slice(0, 2).is_in(["40", "60"]))
+        .fill_null(False)
+    )
+    cols = ["excntry", "id", "date", "ret", "me", "me_lag1", "bp_pool", "is_fin"]
+    return pl.concat([us_rows.select(cols), other.select(cols)]).collect()
 
 
 def hxz_load_fundq(paths: DataPaths) -> pl.DataFrame:
@@ -11450,120 +11238,40 @@ def hxz_load_fundq(paths: DataPaths) -> pl.DataFrame:
     )
 
 
-def hxz_load_compustat_row(paths: DataPaths, acc: pl.DataFrame) -> pl.DataFrame:
-    """Annual Compustat for ex-US HXZ: the fiscal records of comp_funda (NA) and
-    comp_g_funda (Global), the universe of the FF loaders (_ff_load_funda_na,
-    _ff_load_funda_global), one per (gvkey, year) with NA preferred, valued from jkp's
-    standardized panel: be_a = be_x, inv = at_gr1, and roe_a = ni_x over the be_x reported
-    12 months earlier, Hou, Xue and Zhang's (2020) 1-year-lagged book
-    equity. The lag is the accounting stage's (_jkp_annual_acc), the same one inv uses, so
-    roe_a is null when the gvkey has no report exactly 12 months earlier (a gap year, a
-    fiscal year-end change, or the first year after a stub period). Values sit at the
-    fiscal-year-end datadate.
-
-    Roe is annual here, unlike the US quarterly Roe (hxz_roe_by_month): Compustat Global's
-    quarterly coverage is too thin to carry ex-US Roe, and a quarterly Roe is about a
-    quarter of an annual one, so the two can't share one sort.
-
-    Output: Eager [gvkey, datadate, year, be_a, inv, roe_a]. acc_std_ann is in USD
-    (convert_to_usd=1), each record at the FX rate of its own datadate, so roe_a and inv
-    divide values converted at two dates 12 months apart, as the accounting stage's other
-    lagged ratios do. be_a (= be_x) is used for the eligibility gate be_a > 0, whose sign
-    the conversion doesn't change.
-    """
-    na = _ff_load_funda_na(paths).select("gvkey", "datadate", "year", _src=pl.lit(0))
-    gl = _ff_load_funda_global(paths).select("gvkey", "datadate", "year", _src=pl.lit(1))
-    acc = acc.lazy().select("gvkey", "datadate", "be_x", "at_gr1", "roe_a")
-    return (
-        pl.concat([na, gl], how="vertical_relaxed")
-        # A gvkey in both NA and Global has two records per year; keep NA's.
-        .sort("gvkey", "year", "_src")
-        .unique(subset=["gvkey", "year"], keep="first", maintain_order=True)
-        .drop("_src")
-        .join(acc, on=["gvkey", "datadate"], how="left")
-        .sort("gvkey", "datadate")
-        .rename({"be_x": "be_a", "at_gr1": "inv"})
-        .collect()
-    )
-
-
-def hxz_load_panel_row(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.DataFrame:
-    """ROW panel from ff_load_world_panel; the monthly panel gets (naics, sic, gics) from
-    world_msf to derive is_fin. Daily skips it: industry decides sort eligibility, and the
-    daily factors take their portfolios from the monthly sorts.
-
-    is_fin uses the first classification present: NAICS sector 52 or 53, else SIC
-    6000-6999, else GICS sector 40 (Financials) or 60 (Real Estate). A security with
-    none of the three counts as non-financial.
-
-    Output: Eager [excntry, id, gvkey, date, ret, me, size_grp], plus
-    [naics, sic, gics, is_fin] for monthly.
-    """
-    # HXZ keeps the gvkey-linked universe (JKP convention); the FF path drops
-    # the screen for US parity, so re-apply it here.
-    panel = ff_load_world_panel(paths, freq).filter(pl.col("gvkey").is_not_null()).collect()
-    if freq == "daily":
-        return panel
-    # Dedup (id, eom): world_msf can carry duplicate share-class records per
-    # security-month; without unique() the join multiplies rows non-deterministically
-    # under the parallel scan. Tie-break: non-null naics, then larger (more specific)
-    # naics, sic and gics.
-    ind = (
-        pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
-        .select("id", "eom", "naics", "sic", "gics")
-        .with_columns(_naics_null=pl.col("naics").is_null())
-        .sort(
-            ["id", "eom", "_naics_null", "naics", "sic", "gics"],
-            descending=[False, False, False, True, True, True],
-            nulls_last=True,
-        )
-        .unique(subset=["id", "eom"], keep="first", maintain_order=True)
-        .drop("_naics_null")
-        .collect()
-    )
-    is_fin = (
-        pl.when(pl.col("naics").is_not_null())
-        .then(pl.col("naics").cast(pl.Utf8).str.slice(0, 2).is_in(["52", "53"]))
-        .when(pl.col("sic").is_not_null())
-        .then(pl.col("sic").is_between(6000, 6999))
-        .otherwise(pl.col("gics").cast(pl.Utf8).str.slice(0, 2).is_in(["40", "60"]))
-        .fill_null(False)
-    )
-    return panel.join(ind, left_on=["id", "date"], right_on=["id", "eom"], how="left").with_columns(
-        is_fin=is_fin
-    )
-
-
 def hxz_compute_factors(
     panel: pl.DataFrame, min_stocks_pf: int = FACTOR_MIN_STOCKS_PF
 ) -> pl.DataFrame:
-    """18-bucket VW returns per (excntry, date) → HXZ formulas 1-3
-    (me_hxz, ia_hxz, roe_hxz). US bypasses the ROW min_stocks_pf gate."""
+    """
+    Description:
+        HXZ factor returns per (excntry, date) from the 18 size x I/A x Roe
+        portfolios, value-weighted by me_lag1 (vw_portfolio_returns). Outside the
+        US a portfolio with fewer than min_stocks_pf stocks is null.
+    Steps:
+        1) The 18 portfolio returns; the US has no minimum.
+        2) me_hxz = the 9 small portfolios' mean minus the 9 big ones'; ia_hxz = low
+           minus high I/A and roe_hxz = high minus low Roe, each over 6 portfolios. A
+           null portfolio drops out of its mean, so a thin country keeps its legs.
+    Output:
+        [excntry, date, me_hxz, ia_hxz, roe_hxz], sorted by (excntry, date).
+    """
     buckets = [f"S{i}I{j}R{k}" for i in (1, 2) for j in (1, 2, 3) for k in (1, 2, 3)]
-    vw = vw_bucket_returns(
-        panel.filter(
-            (pl.col("me_lag1") > 0)
-            & pl.col("me_lag1").is_finite()
-            & pl.col("ret").is_not_null()
-            & pl.col("ret").is_finite()
-            & pl.col("sizeport").is_not_null()
-            & pl.col("invport").is_not_null()
-            & pl.col("roeport").is_not_null()
-        ).with_columns(
-            bucket=pl.format(
-                "S{}I{}R{}",
-                pl.col("sizeport").cast(pl.Utf8),
-                pl.col("invport").cast(pl.Utf8),
-                pl.col("roeport").cast(pl.Utf8),
-            )
+    frame = panel.filter(pl.col("me_lag1").is_finite() & pl.col("ret").is_finite()).with_columns(
+        w=pl.col("me_lag1"),
+        port=pl.format(
+            "S{}I{}R{}",
+            pl.col("sizeport").cast(pl.Utf8),
+            pl.col("invport").cast(pl.Utf8),
+            pl.col("roeport").cast(pl.Utf8),
         ),
-        buckets=buckets,
-        weight_col="me_lag1",
-        min_stocks_pf=min_stocks_pf,
+    )
+    us = pl.col("excntry") == US_EXCNTRY
+    vw = pl.concat(
+        [
+            vw_portfolio_returns(frame.filter(us), "port", buckets, 1),
+            vw_portfolio_returns(frame.filter(~us), "port", buckets, min_stocks_pf),
+        ]
     )
 
-    # mean_horizontal skips nulls so a missing bucket doesn't void the leg
-    # — needed for thin ROW countries where 18 buckets often have empties.
     def avg(cols: list[str]) -> pl.Expr:
         return pl.mean_horizontal(*[pl.col(c) for c in cols])
 
@@ -11582,69 +11290,11 @@ def hxz_compute_factors(
     ).sort(["excntry", "date"])
 
 
-def _hxz_add_me_lag1_ym(
-    df: pl.DataFrame, key: str, freq: Literal["monthly", "daily"]
-) -> pl.DataFrame:
-    """Attach me_lag1 to a returns frame keyed by `key`.
-
-    Monthly: YM-int (year*100 + month) join — gap-robust + correct when `date`
-    is not calendar month-end (CIZ `mthcaldt` is last trading day).
-    Daily: shift(1).over(key).
-    """
-    if freq == "monthly":
-        ym = (pl.col("date").dt.year() * 100 + pl.col("date").dt.month()).alias("ym")
-        prev_ym_date = pl.col("date").dt.offset_by("-1mo")
-        # Sort by (key, date) so `last()` per (key, ym) group is deterministic
-        # (max-date within month) regardless of polars' hash-grouped ordering.
-        me_by_ym = (
-            df.with_columns(ym)
-            .sort([key, "date"])
-            .group_by([key, "ym"], maintain_order=True)
-            .agg(me_lag1=pl.col("me").last())
-        )
-        return (
-            df.with_columns(prev_ym=prev_ym_date.dt.year() * 100 + prev_ym_date.dt.month())
-            .join(me_by_ym, left_on=[key, "prev_ym"], right_on=[key, "ym"], how="left")
-            .drop("prev_ym")
-        )
-    return df.with_columns(me_lag1=pl.col("me").shift(1).over(key))
-
-
-def hxz_load_returns(
-    paths: DataPaths,
-    freq: Literal["monthly", "daily"],
-    date_start: date | None = None,
-) -> pl.DataFrame:
-    """Unified US + ROW returns/me panel with me_lag1 attached.
-
-    US keyed by excntry=USA, id=permno; ROW by excntry/id/gvkey.
-    Country-specific cols null on the opposite branch.
-
-    Output: Eager [excntry, id, date, ret, me, me_lag1, is_fin, ...].
-    """
-    us = (
-        hxz_load_crsp(paths, freq, date_start=date_start)
-        .sort(["permno", "date"])
-        .with_columns(excntry=pl.lit(US_EXCNTRY), id=pl.col("permno"))
-    )
-    us = _hxz_add_me_lag1_ym(us, key="id", freq=freq)
-
-    row = hxz_load_panel_row(paths, freq).sort(["id", "date"])
-    if date_start is not None:
-        row = row.filter(pl.col("date") >= date_start)
-    row = _hxz_add_me_lag1_ym(row, key="id", freq=freq)
-
-    return pl.concat([us, row], how="diagonal_relaxed")
-
-
 def _hxz_us_roe_windows(fq: pl.DataFrame) -> pl.DataFrame:
     """Availability window of each quarterly Roe as year-month ints (year*12 +
     month): from the month after the announcement (rdq) to six months after the
     fiscal quarter end (HXZ_US_ROE_MAX_LAG_MONTHS). Quarters announced on or
-    before datadate are dropped.
-    YM ints because US panel dates are CIZ last *trading* days: an exact-date
-    compare against a calendar month-end (rdq.month_end() + 1mo) would skip the
-    freshest announcement whenever the month ends on a weekend/holiday."""
+    before datadate are dropped."""
     return fq.filter(pl.col("rdq").is_null() | (pl.col("rdq") > pl.col("datadate"))).with_columns(
         formation_min_ym=pl.when(pl.col("rdq").is_not_null())
         .then(pl.col("rdq").dt.year() * 12 + pl.col("rdq").dt.month() + 1)
@@ -11652,22 +11302,6 @@ def _hxz_us_roe_windows(fq: pl.DataFrame) -> pl.DataFrame:
         formation_max_ym=pl.col("datadate").dt.year() * 12
         + pl.col("datadate").dt.month()
         + HXZ_US_ROE_MAX_LAG_MONTHS,
-    )
-
-
-def _hxz_us_crsp_months(paths: DataPaths) -> pl.DataFrame:
-    """Every US CRSP security-month of world_msf with JKP's CCM gvkey (null when
-    unlinked) and its company, the permco. Output: Eager [id, eom, firm, gvkey]."""
-    return (
-        pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
-        .filter(pl.col("source_crsp") == 1)
-        .select(
-            pl.col("id").cast(pl.Int64),
-            "eom",
-            firm=pl.col("permco").cast(pl.Int64),
-            gvkey=pl.col("gvkey").cast(pl.Utf8),
-        )
-        .collect()
     )
 
 
@@ -11687,16 +11321,6 @@ def _hxz_us_roe_by_month(windows: pl.DataFrame, key: str) -> pl.DataFrame:
         )
         .unique(subset=[key, "ym"], keep="last", maintain_order=True)
         .select(key, pl.col("ym").cast(pl.Int64), "roe")
-    )
-
-
-def _hxz_inv_by_gvkey(funda: pl.DataFrame) -> pl.DataFrame:
-    """Latest fiscal year-end record per (gvkey, year), keyed to the July-June
-    year it applies to. Output: [gvkey, port_year, datadate, inv, be_a]."""
-    return (
-        funda.sort(["gvkey", "year", "datadate"])
-        .unique(subset=["gvkey", "year"], keep="last", maintain_order=True)
-        .select("gvkey", (pl.col("year") + 1).alias("port_year"), "datadate", "inv", "be_a")
     )
 
 
@@ -11733,67 +11357,63 @@ def _hxz_us_class_fill(crsp: pl.DataFrame, firms: pl.DataFrame, period: str) -> 
     return pl.concat([crsp, filled], how="vertical_relaxed")
 
 
-def hxz_annual_characteristics(
-    paths: DataPaths, funda_us: pl.DataFrame, funda_row: pl.DataFrame
-) -> pl.DataFrame:
+def hxz_annual_characteristics(paths: DataPaths) -> pl.DataFrame:
     """
     Description:
         HXZ I/A and annual book equity for every security, keyed by the July-June
-        year they apply to: port_year y uses the latest fiscal year ending in
-        calendar year y-1. The published ia_hxz and the June sorts both read this
-        table.
+        year they apply to: port_year y uses the fiscal year ending in calendar
+        year y-1. The published ia_hxz and the June sorts both read this table. The
+        records and the link are the FF builder's: JKP's fiscal records
+        (select_ff_fiscal_records; I/A is at_gr1, BE is be_x and 0 when BE <= 0),
+        linked through the gvkey on the security's June-y world_msf row
+        (link_accounting_to_securities), without the DFF splice.
     Steps:
-        1) CRSP securities: port_year y takes the record of the gvkey JKP links to
-           the security on its June-y world_msf row, as the FF builder does. I/A
-           also needs the security's world_msf row at the previous fiscal year-end
-           to carry the same gvkey: a lag from before the firm's CRSP link, such as
-           a pre-IPO year, is no lag. A class without its own record takes its
-           permco's (_hxz_us_class_fill).
-        2) Compustat securities: their world_msf gvkey (_compustat_id_gvkey),
-           matched to funda_us in the US and funda_row elsewhere.
+        1) Fiscal records linked to securities.
+        2) A CRSP security's I/A also needs its world_msf row at the previous fiscal
+           year-end to carry the same gvkey: a lag from before the firm's CRSP link,
+           such as a pre-IPO year, is no lag.
+        3) A CRSP class without its own record takes its permco's
+           (_hxz_us_class_fill).
     Output:
         Eager [id, port_year, inv, be_a], sorted by (id, port_year).
     """
-    by_gvkey = pl.concat(
-        [
-            _hxz_inv_by_gvkey(
-                funda_us.with_columns(year=pl.col("datadate").dt.year())
-            ).with_columns(us=pl.lit(True)),
-            _hxz_inv_by_gvkey(funda_row).with_columns(us=pl.lit(False)),
-        ],
-        how="vertical_relaxed",
-    ).with_columns(pl.col("gvkey").cast(pl.Utf8))
-    months = _hxz_us_crsp_months(paths)
-    june = months.filter(pl.col("eom").dt.month() == 6).select(
-        "id", "firm", "gvkey", port_year=pl.col("eom").dt.year()
+    months = (
+        pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
+        .select(
+            pl.col("id").cast(pl.Int64),
+            "eom",
+            gvkey=pl.col("gvkey").cast(pl.Utf8),
+            firm=pl.when(pl.col("source_crsp") == 1).then(pl.col("permco")).cast(pl.Int64),
+        )
+        .collect()
     )
-    crsp = (
-        june.join(by_gvkey.filter("us").drop("us"), on=["gvkey", "port_year"])
-        .with_columns(eom=pl.col("datadate").dt.offset_by("-1y").dt.month_end())
+    classes = months.filter((pl.col("eom").dt.month() == 6) & pl.col("firm").is_not_null()).select(
+        "id", "firm", port_year=pl.col("eom").dt.year()
+    )
+    records = link_accounting_to_securities(
+        paths, select_ff_fiscal_records(load_jkp_annual_accounting(paths))
+    )
+    return (
+        records.with_columns(
+            port_year=pl.col("year") + 1,
+            eom=pl.col("datadate").dt.offset_by("-1y").dt.month_end(),
+        )
         .join(months.select("id", "eom", prior_gvkey="gvkey"), on=["id", "eom"], how="left")
+        .join(classes.select("id", "port_year", crsp="firm"), on=["id", "port_year"], how="left")
         .select(
             "id",
             "port_year",
-            inv=pl.when(pl.col("prior_gvkey") == pl.col("gvkey")).then(pl.col("inv")),
-            be_a=pl.col("be_a"),
+            inv=pl.when(pl.col("crsp").is_null() | (pl.col("prior_gvkey") == pl.col("gvkey"))).then(
+                pl.col("inv")
+            ),
+            be_a=pl.col("be"),
         )
-        .pipe(_hxz_us_class_fill, june.select("id", "port_year", "firm"), "port_year")
-    )
-    compustat = (
-        _compustat_id_gvkey(paths)
-        .join(by_gvkey.lazy(), on=["gvkey", "us"])
-        .select("id", "port_year", "inv", "be_a")
-    )
-    return (
-        pl.concat([crsp.lazy(), compustat], how="vertical_relaxed")
+        .pipe(_hxz_us_class_fill, classes, "port_year")
         .sort("id", "port_year")
-        .collect()
     )
 
 
-def hxz_roe_by_month(
-    paths: DataPaths, fundq_us: pl.DataFrame, funda_row: pl.DataFrame
-) -> pl.DataFrame:
+def hxz_roe_by_month(paths: DataPaths, fundq_us: pl.DataFrame) -> pl.DataFrame:
     """
     Description:
         HXZ Roe for every security and every month it applies to, keyed by
@@ -11802,20 +11422,21 @@ def hxz_roe_by_month(
     Steps:
         1) US: quarterly Roe = jkp's niq_be (IBQ over the be_x of 3 months
            earlier, _jkp_quarterly_roe), usable from the month after the
-           announcement (rdq) to HXZ_US_ROE_MAX_LAG_MONTHS after the quarter end; the latest quarter wins (_hxz_us_roe_windows,
-           _hxz_us_roe_by_month). Each security takes the Roe of the gvkey JKP
-           links to it in world_msf that month; a CRSP class without one takes its
-           permco's Roe (_hxz_us_class_fill).
-        2) Elsewhere: annual roe_a, usable from HXZ_ROW_ROE_MIN_LAG_MONTHS to
-           HXZ_ROW_ROE_MAX_LAG_MONTHS after the fiscal year-end; the latest fiscal
-           year wins.
+           announcement (rdq) to HXZ_US_ROE_MAX_LAG_MONTHS after the quarter end;
+           the latest quarter wins (_hxz_us_roe_windows, _hxz_us_roe_by_month).
+        2) Elsewhere: jkp's annual Roe (_jkp_annual_roe), usable from
+           HXZ_ROW_ROE_MIN_LAG_MONTHS to HXZ_ROW_ROE_MAX_LAG_MONTHS after the fiscal
+           year-end; the latest fiscal year wins.
+        3) Each security-month takes the Roe of the gvkey on its world_msf row (for a
+           CRSP security, JKP's CCM link), quarterly in the US and annual elsewhere; a
+           CRSP class without one takes its permco's Roe (_hxz_us_class_fill).
     Output:
         Eager [id, ym, roe], sorted by (id, ym).
     """
-    fq = fundq_us.select("gvkey", "datadate", "rdq", "roe")
     dd_ym = _hxz_ym("datadate")
     row = (
-        funda_row.filter(pl.col("roe_a").is_not_null())
+        _jkp_annual_roe(paths)
+        .filter(pl.col("roe_a").is_not_null())
         .with_columns(
             ym=pl.int_ranges(
                 dd_ym + HXZ_ROW_ROE_MIN_LAG_MONTHS, dd_ym + HXZ_ROW_ROE_MAX_LAG_MONTHS + 1
@@ -11832,22 +11453,33 @@ def hxz_roe_by_month(
         .unique(subset=["gvkey", "ym"], keep="last", maintain_order=True)
         .select("gvkey", "ym", roe=pl.col("roe_a"), us=pl.lit(False))
     )
-    by_gvkey = pl.concat(
-        [_hxz_us_roe_by_month(_hxz_us_roe_windows(fq), "gvkey").with_columns(us=pl.lit(True)), row],
-        how="vertical_relaxed",
-    ).select(pl.col("gvkey").cast(pl.Utf8), pl.col("ym").cast(pl.Int64), "roe", "us")
-    months = _hxz_us_crsp_months(paths).select("id", "firm", "gvkey", ym=_hxz_ym("eom"))
-    crsp = (
-        months.join(by_gvkey.filter("us"), on=["gvkey", "ym"])
-        .select("id", "ym", "roe")
-        .pipe(_hxz_us_class_fill, months.drop("gvkey"), "ym")
+    us = _hxz_us_roe_by_month(
+        _hxz_us_roe_windows(fundq_us.select("gvkey", "datadate", "rdq", "roe")), "gvkey"
+    ).with_columns(us=pl.lit(True))
+    by_gvkey = pl.concat([us, row], how="vertical_relaxed").select(
+        pl.col("gvkey").cast(pl.Utf8), pl.col("ym").cast(pl.Int64), "roe", "us"
     )
-    compustat = (
-        _compustat_id_gvkey(paths)
-        .join(by_gvkey.lazy(), on=["gvkey", "us"])
-        .select("id", "ym", "roe")
+    months = (
+        pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
+        .select(
+            pl.col("id").cast(pl.Int64),
+            gvkey=pl.col("gvkey").cast(pl.Utf8),
+            firm=pl.when(pl.col("source_crsp") == 1).then(pl.col("permco")).cast(pl.Int64),
+            us=pl.col("excntry") == US_EXCNTRY,
+            ym=_hxz_ym("eom"),
+        )
+        .collect()
     )
-    return pl.concat([crsp.lazy(), compustat], how="vertical_relaxed").sort("id", "ym").collect()
+    return (
+        months.join(by_gvkey, on=["gvkey", "ym", "us"])
+        .select("id", "ym", "roe")
+        .pipe(
+            _hxz_us_class_fill,
+            months.filter(pl.col("firm").is_not_null()).select("id", "ym", "firm"),
+            "ym",
+        )
+        .sort("id", "ym")
+    )
 
 
 def _hxz_tercile_port(value_col: str, b30: str, b70: str, gate: pl.Expr) -> pl.Expr:
@@ -11880,7 +11512,7 @@ def _hxz_classify_size_ia(
     # US: NYSE-only pools, per-date breaks (sizemedn always present). The size
     # median also counts NYSE stocks without BE; only BE <= 0 leaves its pool.
     us = size_ia_form.filter(pl.col("excntry") == US_EXCNTRY)
-    nyse = pl.col("exchcd") == 1
+    nyse = pl.col("bp_pool")
     size_pool = (
         nyse
         & ~pl.col("is_fin")
@@ -11922,7 +11554,7 @@ def _hxz_classify_size_ia(
         row,
         specs,
         group_keys=["excntry", "date"],
-        pool=pl.col("elig") & pl.col("size_grp").is_in(["small", "large", "mega"]),
+        pool=pl.col("elig") & pl.col("bp_pool"),
         min_stocks=min_stocks_bp,
     )
     row_cls = (
@@ -11957,7 +11589,7 @@ def _hxz_classify_roe(
     # US: NYSE-only pool, per-date breaks
     us = roe_m.filter(pl.col("excntry") == US_EXCNTRY).with_columns(elig=elig)
     us_breaks = country_breakpoints(
-        us, specs, group_keys=["date"], pool=(pl.col("exchcd") == 1) & pl.col("elig"), min_stocks=1
+        us, specs, group_keys=["date"], pool=pl.col("bp_pool") & pl.col("elig"), min_stocks=1
     )
     us_cls = (
         us.join(us_breaks, on=["date"], how="left")
@@ -11975,7 +11607,7 @@ def _hxz_classify_roe(
         row,
         specs,
         group_keys=["excntry", "date"],
-        pool=pl.col("elig") & pl.col("size_grp").is_in(["small", "large", "mega"]),
+        pool=pl.col("elig") & pl.col("bp_pool"),
         min_stocks=min_stocks_bp,
     )
     row_cls = (
@@ -12023,9 +11655,9 @@ def hxz_classify_portfolios(
         "excntry", "id", "sizeport", "invport", "inv", port_year=pl.col("date").dt.year()
     )
     roe_cls = _hxz_classify_roe(
-        panel_m.select(
-            "excntry", "id", "date", "is_fin", "exchcd", "size_grp", ym=_hxz_ym("date")
-        ).join(roe, on=["id", "ym"], how="left"),
+        panel_m.select("excntry", "id", "date", "is_fin", "bp_pool", ym=_hxz_ym("date")).join(
+            roe, on=["id", "ym"], how="left"
+        ),
         min_stocks_bp,
     )
     return (
@@ -12056,9 +11688,11 @@ def gen_hxz_data(
         hxz_annual_characteristics (I/A) and hxz_roe_by_month (Roe); the
         published file and the sorts read those tables, and the sample screens
         decide only which stocks enter a sort.
-        - US: CRSP CIZ securities; each share class is its own stock, sized and
+        - The sample is the FF builder's universe (load_ff_universe, hxz_load_panel)
+          and its breakpoint pool: NYSE in the US, size_grp elsewhere.
+        - US: each share class is its own stock, sized and
           weighted by its own ME (permno level, no share-class aggregation), as
-          Hou, Xue and Zhang define ME per stock; NYSE breakpoints. Accounting
+          Hou, Xue and Zhang define ME per stock. Accounting
           links through the gvkey JKP attaches to each security in world_msf,
           as in the FF builder; a class without one takes its permco's I/A and
           Roe (_hxz_us_class_fill), so it enters the sorts and the published file
@@ -12073,8 +11707,7 @@ def gen_hxz_data(
         - There is no me_hxz characteristic, as there is no me_ff: ME decides
           only membership and weights, and the published size variable is
           JKP's market_equity. (me_hxz in the factor files is the size factor.)
-        - Elsewhere: JKP's main sample with a gvkey, the size_grp breakpoint
-          pool, and the FACTOR_MIN_STOCKS_BP / FACTOR_MIN_STOCKS_PF minimums.
+        - Elsewhere: the FACTOR_MIN_STOCKS_BP / FACTOR_MIN_STOCKS_PF minimums.
         - Ex-US Roe is annual: net income over the book equity reported 12 months
           earlier (Hou, Xue and Zhang's (2020) 1-year-lagged book equity), usable 6
           to 18 months after the fiscal year-end. The lag is the accounting stage's,
@@ -12099,7 +11732,7 @@ def gen_hxz_data(
           does.
     Steps:
         1) US fiscal quarters with their rdq, one row per quarter end, and jkp's
-           niq_be at that quarter end; US annual and ex-US Compustat.
+           niq_be at that quarter end.
         2) The I/A and Roe tables; write the
            characteristics: every world_msf security-month joined on its
            July-June year and year-month.
@@ -12115,8 +11748,6 @@ def gen_hxz_data(
         pl.lit(HXZ_US_START)
     ).otherwise(pl.lit(HXZ_ROW_START))
 
-    acc = _jkp_annual_acc(paths)
-    funda_us = hxz_load_funda(paths, acc)
     fundq_us = (
         hxz_load_fundq(paths)
         .lazy()
@@ -12127,11 +11758,9 @@ def gen_hxz_data(
         .collect()
         .join(_jkp_quarterly_roe(paths), on=["gvkey", "datadate"], how="left")
     )
-    funda_row = hxz_load_compustat_row(paths, acc)
-    del acc
-    annual = hxz_annual_characteristics(paths, funda_us, funda_row)
-    roe = hxz_roe_by_month(paths, fundq_us, funda_row)
-    del funda_us, fundq_us, funda_row
+    annual = hxz_annual_characteristics(paths)
+    roe = hxz_roe_by_month(paths, fundq_us)
+    del fundq_us
     (
         pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
         .select("excntry", pl.col("id").cast(pl.Int64), date=pl.col("eom"))
@@ -12144,7 +11773,7 @@ def gen_hxz_data(
     )
 
     panel_m = hxz_classify_portfolios(
-        hxz_load_returns(paths, freq="monthly"), annual, roe, min_stocks_bp
+        hxz_load_panel(paths, "monthly"), annual, roe, min_stocks_bp
     ).filter(start_filter)
     port_assigns = panel_m.select(
         "excntry",
@@ -12168,7 +11797,7 @@ def gen_hxz_data(
         # on the first output day without holding the full 1925+ daily file.
         daily_start = date(HXZ_ROW_START.year - 1, 7, 1)
         panel_d = (
-            hxz_load_returns(paths, freq="daily", date_start=daily_start)
+            hxz_load_panel(paths, "daily", date_start=daily_start)
             .filter(start_filter)
             .with_columns(eom=pl.col("date").dt.month_end())
             .join(port_assigns, on=["excntry", "id", "eom"], how="left")
