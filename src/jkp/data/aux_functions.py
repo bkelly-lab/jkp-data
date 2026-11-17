@@ -11154,9 +11154,9 @@ def hxz_load_panel(
     Steps:
         1) load_ff_universe from date_start; id = the security (sec).
         2) A return spanning a gap (ret_lag_dif beyond _ff_max_gap) is null.
-        3) me_lag1, the weight: the security's ME at the end of the previous period,
-           null after a gap. US: FF's w_cls; elsewhere the previous row's ME when it
-           is contiguous (_add_ff_contiguous).
+        3) me_lag1, the weight: monthly, the security's ME in the previous calendar
+           month, null when it has no row there; daily, its previous row's ME. Ex US
+           a row without ME leaves the panel.
         4) Monthly only, industry, which decides sort eligibility (the daily factors
            take their portfolios from the monthly sorts). US: is_fin is SIC
            6000-6999 on JKP's world_msf sic, else on CRSP's siccd (hxz_attach_siccd).
@@ -11165,24 +11165,22 @@ def hxz_load_panel(
     Output:
         Eager [excntry, id, date, ret, me, me_lag1, bp_pool], plus is_fin monthly.
     """
-    lf = load_ff_universe(paths, freq)
+    lf = load_ff_universe(paths, freq).filter(
+        (pl.col("excntry") == US_EXCNTRY) | pl.col("me").is_not_null()
+    )
     if date_start is not None:
         lf = lf.filter(pl.col("date") >= date_start)
-    panel = (
-        lf.sort("sec", "date")
-        .pipe(_add_ff_contiguous, freq, ["sec"])
-        .select(
-            "excntry",
-            "date",
-            "me",
-            "bp_pool",
-            id="sec",
-            ret=pl.when(pl.col("ret_lag_dif") <= _ff_max_gap(freq)).then(pl.col("ret")),
-            me_lag1=pl.when(pl.col("excntry") == US_EXCNTRY)
-            .then(pl.col("w_cls"))
-            .when(pl.col("contiguous"))
-            .then(pl.col("me").shift(1).over("sec")),
-        )
+    lag_ok = pl.lit(True)
+    if freq == "monthly":
+        lag_ok = _hxz_ym("date") - _hxz_ym("date").shift(1).over("sec") == 1
+    panel = lf.sort("sec", "date").select(
+        "excntry",
+        "date",
+        "me",
+        "bp_pool",
+        id="sec",
+        ret=pl.when(pl.col("ret_lag_dif") <= _ff_max_gap(freq)).then(pl.col("ret")),
+        me_lag1=pl.when(lag_ok).then(pl.col("me").shift(1).over("sec")),
     )
     if freq == "daily":
         return panel.collect()
