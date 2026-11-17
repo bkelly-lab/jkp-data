@@ -2082,14 +2082,14 @@ class TestHxzCharacteristicTables:
         ]
 
     def test_us_ia_lag_after_link(self, test_paths):
-        """US I/A lags the permno's linked records: a fiscal year before the CCM
-        link (g30 links from 2000) is no lag, so 2000 has no I/A."""
+        """US I/A (at_gr1) needs the permno's previous linked record: a fiscal year
+        before the CCM link (g30 links from 2000) is no lag, so 2000 has no I/A."""
         self._inputs(test_paths)
         funda_us = pl.DataFrame(
             {
                 "gvkey": ["g30"] * 3,
                 "datadate": [date(1999, 12, 31), date(2000, 12, 31), date(2001, 12, 31)],
-                "at": [100.0, 150.0, 300.0],
+                "inv": [None, 0.5, 1.0],
                 "be_a": [1.0, 1.0, 1.0],
             }
         )

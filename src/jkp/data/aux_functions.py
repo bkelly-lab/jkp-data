@@ -11819,18 +11819,17 @@ def hxz_load_crsp(
     ).collect()
 
 
-def hxz_load_funda(paths: DataPaths) -> pl.DataFrame:
+def hxz_load_funda(paths: DataPaths, acc: pl.DataFrame) -> pl.DataFrame:
     """Annual BE and I/A per (gvkey, fiscal year).
 
     BE: SEQ → CEQ+PSTK → AT-LT, plus TXDITC unconditionally,
     minus preferred (PSTKRV → PSTKL → PSTK).
-    inv is the gvkey's I/A; CRSP securities recompute it from `at` after the CCM
-    link (_hxz_us_inv_by_permno).
+    I/A: jkp at_gr1 from `acc` (_jkp_annual_acc) at the record's datadate, null when
+    the gvkey has no report exactly 12 months earlier. CRSP securities also need the
+    permno's previous linked record (_hxz_us_inv_by_permno).
 
-    Output: Eager [gvkey, datadate, be_a, inv, at].
+    Output: Eager [gvkey, datadate, be_a, inv].
     """
-    at_lag = pl.col("at").shift(1).over("gvkey")
-    fy_gap = pl.col("datadate").dt.year() - pl.col("datadate").shift(1).over("gvkey").dt.year()
     floats = ["pstkrv", "pstkl", "pstk", "seq", "ceq", "txditc", "lt", "at"]
     return (
         pl.scan_parquet(paths.raw_tables_dir / "comp_funda.parquet")
@@ -11845,10 +11844,12 @@ def hxz_load_funda(paths: DataPaths) -> pl.DataFrame:
         # dropped by the select.)
         .with_columns(year=pl.col("datadate").dt.year())
         .pipe(_collapse_to_latest_fy)
-        .with_columns(
-            inv=pl.when(fy_gap == 1).then(safe_div(pl.col("at") - at_lag, at_lag, "inv", mode=3))
+        .join(
+            acc.lazy().select("gvkey", "datadate", inv="at_gr1"),
+            on=["gvkey", "datadate"],
+            how="left",
         )
-        .select("gvkey", "datadate", "be_a", "inv", "at")
+        .select("gvkey", "datadate", "be_a", "inv")
         .collect()
     )
 
@@ -11998,7 +11999,7 @@ def hxz_link_compustat(paths: DataPaths, comp: pl.DataFrame) -> pl.DataFrame:
     )
 
 
-def hxz_load_compustat_row(paths: DataPaths) -> pl.DataFrame:
+def hxz_load_compustat_row(paths: DataPaths, acc: pl.DataFrame) -> pl.DataFrame:
     """Annual Compustat for ex-US HXZ: the fiscal records of comp_funda (NA) and
     comp_g_funda (Global), the universe of the FF loaders (_ff_load_funda_na,
     _ff_load_funda_global), one per (gvkey, year) with NA preferred, valued from jkp's
@@ -12021,7 +12022,7 @@ def hxz_load_compustat_row(paths: DataPaths) -> pl.DataFrame:
     """
     na = _ff_load_funda_na(paths).select("gvkey", "datadate", "year", _src=pl.lit(0))
     gl = _ff_load_funda_global(paths).select("gvkey", "datadate", "year", _src=pl.lit(1))
-    acc = _jkp_annual_acc(paths).select("gvkey", "datadate", "be_x", "at_gr1", "roe_a").lazy()
+    acc = acc.lazy().select("gvkey", "datadate", "be_x", "at_gr1", "roe_a")
     return (
         pl.concat([na, gl], how="vertical_relaxed")
         # A gvkey in both NA and Global has two records per year; keep NA's.
@@ -12206,11 +12207,10 @@ def _hxz_us_roe_windows(fq: pl.DataFrame) -> pl.DataFrame:
 def _hxz_us_inv_by_permno(paths: DataPaths, funda_us: pl.DataFrame) -> pl.DataFrame:
     """US I/A linked to permno via CCM at fiscal year end; latest fiscal record
     per (permno, year), keyed to the July-June year it applies to.
-    I/A is computed after the link: the change in total assets from the permno's
-    previous linked record, which must be the same gvkey's prior calendar year. A
-    record from before the firm's CRSP link, such as a pre-IPO year, is no lag.
+    I/A (jkp at_gr1) needs the permno's previous linked record to be the same
+    gvkey's prior calendar year: a record from before the firm's CRSP link, such as a
+    pre-IPO year, is no lag.
     Output: [permno, port_year, inv, be_a]."""
-    at_lag = pl.col("at").shift(1).over("permno")
     consecutive = (pl.col("year") - pl.col("year").shift(1).over("permno") == 1) & (
         pl.col("gvkey") == pl.col("gvkey").shift(1).over("permno")
     )
@@ -12218,13 +12218,11 @@ def _hxz_us_inv_by_permno(paths: DataPaths, funda_us: pl.DataFrame) -> pl.DataFr
         hxz_link_compustat(
             paths,
             funda_us.with_columns(year=pl.col("datadate").dt.year()).select(
-                "gvkey", "datadate", "year", "at", "be_a"
+                "gvkey", "datadate", "year", "inv", "be_a"
             ),
         )
         .sort(["permno", "datadate"])
-        .with_columns(
-            inv=pl.when(consecutive).then(safe_div(pl.col("at") - at_lag, at_lag, "inv", mode=3))
-        )
+        .with_columns(inv=pl.when(consecutive).then(pl.col("inv")))
         .sort(["permno", "year", "datadate"])
         # `unique(keep="last")` after sort: deterministic latest-datadate-per-
         # (permno, year). `group_by().agg(last())` was non-deterministic because
@@ -12660,7 +12658,8 @@ def gen_hxz_data(
         pl.lit(HXZ_US_START)
     ).otherwise(pl.lit(HXZ_ROW_START))
 
-    funda_us = hxz_load_funda(paths)
+    acc = _jkp_annual_acc(paths)
+    funda_us = hxz_load_funda(paths, acc)
     fundq_us = (
         hxz_load_fundq(paths)
         .pipe(hxz_merge_be_chain, funda_us)
@@ -12672,7 +12671,8 @@ def gen_hxz_data(
         .sort("gvkey", "datadate")
         .collect()
     )
-    funda_row = hxz_load_compustat_row(paths)
+    funda_row = hxz_load_compustat_row(paths, acc)
+    del acc
     firm_map = _ff_us_firm_map(paths)
     annual = hxz_annual_characteristics(paths, funda_us, funda_row, firm_map)
     roe = hxz_roe_by_month(paths, fundq_us, funda_row, firm_map)

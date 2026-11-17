@@ -3,13 +3,11 @@ Unit tests for the fiscal-year-change dedup in the HXZ Compustat loaders
 (Part B of the HXZ fix — mirrors test_ff_compustat_dedup.py).
 
 A firm that moves its fiscal-year-end reports two `datadate` in one calendar
-year. Before the fix, `inv` (= `ia_hxz`) was computed over the raw datadate
-sequence, so the `at.shift(1)` lag (gated on `fy_gap == 1`) spanned the
-sub-annual stub and nulled `inv` on the surviving row. The loaders now collapse
-to one row per `(gvkey, year)` (latest datadate) BEFORE the lag.
+year. The loaders collapse to one row per `(gvkey, year)` (latest datadate);
+`inv` (= `ia_hxz`) is then jkp's at_gr1 at that record's datadate.
 
 Covers:
-  - hxz_load_funda          (US annual inv)
+  - hxz_load_funda          (US annual inv = at_gr1)
   - hxz_load_compustat_row  (ROW INDL/FS rule, NA record preferred, annual roe_a lag)
 """
 
@@ -20,7 +18,7 @@ from datetime import date
 import polars as pl
 import pytest
 
-from jkp.data.aux_functions import hxz_load_compustat_row, hxz_load_funda
+from jkp.data.aux_functions import _jkp_annual_acc, hxz_load_compustat_row, hxz_load_funda
 
 # Columns hxz_load_funda references, defaulted to None.
 _FLOAT_COLS = [
@@ -55,7 +53,7 @@ def _fiscal_change_rows(gvkey):
     ]
 
 
-def test_hxz_load_funda_collapses_and_recovers_inv(test_paths):
+def test_hxz_load_funda_collapses_and_takes_at_gr1(test_paths):
     pl.DataFrame(_fiscal_change_rows("001")).with_columns(
         pl.col("datadate").cast(pl.Date),
         *[pl.col(c).cast(pl.Float64) for c in _FLOAT_COLS],
@@ -65,7 +63,12 @@ def test_hxz_load_funda_collapses_and_recovers_inv(test_paths):
         consol=pl.lit("C"),
     ).write_parquet(test_paths.raw_tables_dir / "comp_funda.parquet")
 
-    out = hxz_load_funda(test_paths)
+    _write_acc(
+        test_paths.interim_dir / "acc_std_ann.parquet",
+        [("001", r["datadate"], 10.0, 1.0, r["at"]) for r in _fiscal_change_rows("001")],
+    )
+
+    out = hxz_load_funda(test_paths, _jkp_annual_acc(test_paths))
 
     keyed = out.with_columns(year=pl.col("datadate").dt.year()).select("gvkey", "year")
     assert keyed.height == keyed.unique().height  # one row per (gvkey, year)
@@ -114,7 +117,7 @@ def test_hxz_load_compustat_row_indfmt_rule(test_paths):
         pl.lit(10.0).alias(c) for c in ("be_x", "ebitda_x", "xint", "mib", "mibt", "mibn")
     ).write_parquet(test_paths.interim_dir / "acc_std_ann.parquet")
 
-    out = hxz_load_compustat_row(test_paths)
+    out = hxz_load_compustat_row(test_paths, _jkp_annual_acc(test_paths))
 
     # One record per date; a date reported only in FS (002) is kept (#329's rule).
     assert out.select("gvkey", "datadate").rows() == [("001", d), ("002", d), ("999", d)]
@@ -134,7 +137,7 @@ def _write_keys(path, rows, *, na):
 
 
 def _write_acc(path, rows):
-    """acc_std_ann from report rows (gvkey, datadate, be_x, ni_x), on its monthly grid:
+    """acc_std_ann from report rows (gvkey, datadate, be_x, ni_x[, at_x]), on its monthly grid:
     one row per gvkey-month from the first to the last report, with source and the
     values on report months only, as in production."""
     reports = pl.DataFrame(
@@ -143,11 +146,17 @@ def _write_acc(path, rows):
             "datadate": [r[1] for r in rows],
             "be_x": [r[2] for r in rows],
             "ni_x": [r[3] for r in rows],
+            "at_x": [r[4] if len(r) > 4 else 100.0 for r in rows],
         },
-        schema={"gvkey": pl.Utf8, "datadate": pl.Date, "be_x": pl.Float64, "ni_x": pl.Float64},
+        schema={
+            "gvkey": pl.Utf8,
+            "datadate": pl.Date,
+            "be_x": pl.Float64,
+            "ni_x": pl.Float64,
+            "at_x": pl.Float64,
+        },
     ).with_columns(
         source=pl.lit("GLOBAL"),
-        at_x=pl.lit(100.0),
         **{c: pl.lit(0.0) for c in ("ebitda_x", "xint", "mib", "mibt", "mibn")},
     )
     (
@@ -179,7 +188,7 @@ def test_hxz_load_compustat_row_na_record_preferred_over_global(test_paths):
         [("001", date(2019, 12, 31), 10.0, 1.0), ("001", date(2019, 11, 30), 99.0, 1.0)],
     )
 
-    out = hxz_load_compustat_row(test_paths)
+    out = hxz_load_compustat_row(test_paths, _jkp_annual_acc(test_paths))
 
     # One record for 2019: the NA one, valued from its own acc_std_ann row.
     assert out.select("gvkey", "datadate", "year", "be_a").rows() == [
@@ -200,7 +209,11 @@ def test_hxz_load_compustat_row_roe_a_uses_previous_be(test_paths):
         [("002", d, b, n) for d, b, n in zip(dates, be, ni, strict=True)],
     )
 
-    out = hxz_load_compustat_row(test_paths).filter(pl.col("gvkey") == "002").sort("datadate")
+    out = (
+        hxz_load_compustat_row(test_paths, _jkp_annual_acc(test_paths))
+        .filter(pl.col("gvkey") == "002")
+        .sort("datadate")
+    )
 
     got = out["roe_a"].to_list()
     # roe_a = ni_x / be_x 12 months earlier: null for the first record, a missing lagged
@@ -234,7 +247,7 @@ def test_hxz_load_compustat_row_roe_a_needs_report_12_months_earlier(test_paths)
     )
 
     out = (
-        hxz_load_compustat_row(test_paths)
+        hxz_load_compustat_row(test_paths, _jkp_annual_acc(test_paths))
         .filter(pl.col("gvkey") != "999")
         .sort("gvkey", "datadate")
     )
