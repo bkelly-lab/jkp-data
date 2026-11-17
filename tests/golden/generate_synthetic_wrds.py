@@ -1340,8 +1340,36 @@ def gen_acc_std_ann(funda: pl.DataFrame, g_funda: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+def gen_acc_std_qtr(fundq: pl.DataFrame) -> pl.DataFrame:
+    """Synthesize jkp's standardized quarterly accounting panel (``acc_std_qtr``) for
+    the US HXZ Roe (``_jkp_quarterly_roe``): a monthly grid per gvkey from the first
+    to the last NA quarterly report, with ``source``, quarterly book equity (be_x, by
+    jkp's identities on the quarterly items, null when <= 0) and ni_qtr (IBQ) on the
+    report months only."""
+    pstk_x = pl.coalesce("pstkrq", "pstkq")
+    seq_x = pl.coalesce("seqq", pl.col("ceqq") + pstk_x, pl.col("atq") - pl.col("ltq"))
+    be_x = seq_x - pl.coalesce(pstk_x, pl.lit(0.0))
+    reports = fundq.select(
+        "gvkey",
+        "datadate",
+        source=pl.lit("NA"),
+        be_x=pl.when(be_x > 0).then(be_x).otherwise(None),
+        ni_qtr=pl.col("ibq"),
+    ).unique(["gvkey", "datadate"], keep="first")
+    grid = (
+        reports.group_by("gvkey")
+        .agg(lo=pl.col("datadate").min(), hi=pl.col("datadate").max())
+        .with_columns(datadate=pl.date_ranges("lo", "hi", interval="1mo"))
+        .explode("datadate")
+        .select("gvkey", curcd=pl.lit("USD"), datadate=pl.col("datadate").dt.month_end())
+    )
+    return grid.join(reports, on=["gvkey", "datadate"], how="left").sort(
+        ["gvkey", "curcd", "datadate"]
+    )
+
+
 def write_synthetic_wrds(out_dir: Path, seed: int = SEED) -> None:
-    """Generate all 17 synthetic WRDS-shaped parquets into ``out_dir``.
+    """Generate all 18 synthetic WRDS-shaped parquets into ``out_dir``.
 
     Base values come from ``default_rng(seed)``; every null is drawn from a separate
     ``default_rng(seed + 1)`` so base values do not depend on the null targets.
@@ -1378,6 +1406,7 @@ def write_synthetic_wrds(out_dir: Path, seed: int = SEED) -> None:
     _write(gen_market_returns_daily(world_dsf), out_dir, "market_returns_daily")
     _write(gen_fx1(rng), out_dir, "__fx1")
     _write(gen_acc_std_ann(funda, g_funda), out_dir, "acc_std_ann")
+    _write(gen_acc_std_qtr(fundq), out_dir, "acc_std_qtr")
 
 
 def main() -> None:
