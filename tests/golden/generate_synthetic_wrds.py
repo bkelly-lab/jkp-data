@@ -1,5 +1,5 @@
 """Generate synthetic WRDS-shaped parquets used by the factor-builder
-golden tests (FF3/FF5/UMD, HXZ4, Stambaugh-Yuan mispricing).
+golden test (FF3/FF5/UMD).
 
 License compliance
 ------------------
@@ -35,14 +35,12 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
+from jkp.data.config import BE_DEFERRED_TAX_END_YEAR
+
 SEED = 42
 
-# 2000-2015 window (was 1995-2015): firms are born 1995-2004 (see
-# build_firm_registry), so at the start nearly all have full in-window history
-# for the momentum/distress warmup, while trimming the daily-fixture footprint
-# vs the original 21-year span. A later start (e.g. 2005) thins the per-country
-# ROW universe (50 firms each) below the world breakpoint gate and empties the
-# ROW mispricing factors, so 2000 is the floor that keeps ROW coverage.
+# 2000-2015 window: firms are born 1995-2004 (see build_firm_registry), so at the
+# start nearly all have full in-window history for the momentum warmup.
 DATE_START = date(2000, 1, 1)
 DATE_END = date(2015, 12, 31)
 
@@ -54,7 +52,6 @@ ID_RANGES = {
     "world_id_row_base": 9_000_000_000,
 }
 
-COUNTRIES = ["USA", "CAN", "GBR", "JPN", "DEU", "AUS"]
 CURRENCY = {"USA": "USD", "CAN": "CAD", "GBR": "GBP", "JPN": "JPY", "DEU": "EUR", "AUS": "AUD"}
 
 # Firm counts chosen so the generated composition matches the real 2000-2015 tables: CRSP-sourced
@@ -78,25 +75,16 @@ REAL_DTYPES: dict[str, dict[str, pl.DataType]] = {
         "dlyret": _D(10, 6), "dlyretx": _D(10, 6), "dlyprc": _D(13, 6), "dlycap": _D(13, 2),
         "dlyvol": _D(14, 0), "shrout": pl.Int32, "siccd": pl.Int32,
     },
-    "crsp_ccmxpf_lnkhist": {"lpermno": pl.Float64},
-    "crsp_stksecurityinfohist": {"siccd": pl.Int32},
-    "crsp_a_indexes_msp500": {
-        "sprtrn": _D(9, 6), "vwretd": _D(9, 6), "vwretx": _D(9, 6), "totval": _D(13, 2),
-    },
-    "crsp_a_indexes_acti": {"cpiind": _D(9, 1)},
     "world_msf": dict.fromkeys(
         ["common", "exch_main", "obs_main", "primary_sec", "source_crsp"], pl.Int32
     ),
     "world_dsf": dict.fromkeys(
         ["common", "primary_sec", "obs_main", "exch_main", "bidask"], pl.Int32
     ),
-    "world_data": dict.fromkeys(["common", "primary_sec", "obs_main", "exch_main"], pl.Int32),
 }
 # Columns the real tables lack; generated internally, dropped when written.
 DROP_COLS: dict[str, list[str]] = {
     "world_msf": ["me_lag1", "retx", "shrout"],
-    "world_data": ["beme", "issue", "mom", "mscore", "roe", "rsup"],
-    "comp_g_fundq": ["rdq", "niq"],
 }
 # Compustat items carry Decimal(18,4) except these (Decimal(24,12)).
 COMP_WIDE_ITEMS = {"ajex", "adjex_c", "prcc_f", "ajexq"}
@@ -222,7 +210,7 @@ def build_firm_registry(rng: np.random.Generator) -> pl.DataFrame:
     """
     rows: list[dict] = []
 
-    permno_lo, permno_hi = ID_RANGES["permno"]
+    permno_lo, _ = ID_RANGES["permno"]
     permco_lo, _ = ID_RANGES["permco"]
     gv_us_lo, _ = ID_RANGES["gvkey_us"]
     gv_row_lo, _ = ID_RANGES["gvkey_row"]
@@ -360,10 +348,7 @@ def gen_crsp_msf_v2(reg: pl.DataFrame, rng: np.random.Generator) -> pl.DataFrame
     month_ends = _month_ends(DATE_START, DATE_END)
     panel = _firm_monthly_panel(reg_us, month_ends, rng)
     # shrout per firm = (first ME) / target price, so the implied price
-    # (mthprc = me / shrout) starts in a realistic $10-$100 band. Drawing
-    # shrout independently of ME (the old approach) yielded sub-$1 prices that
-    # failed the mispricing penny-stock floor (lag_prc > 5), collapsing the
-    # synthetic universe and emptying the mispricing factor goldens.
+    # (mthprc = me / shrout) starts in a realistic $10-$100 band.
     first_me = panel.group_by("permno").agg(pl.col("me").first().alias("_me0")).sort("permno")
     target_price = rng.uniform(10.0, 100.0, size=first_me.height)
     shrout_per_firm = first_me.select(
@@ -373,7 +358,6 @@ def gen_crsp_msf_v2(reg: pl.DataFrame, rng: np.random.Generator) -> pl.DataFrame
     panel = panel.join(shrout_per_firm, on="permno")
     panel = panel.with_columns(
         mthprc=pl.col("me") / pl.col("shrout"),
-        mthprcdt=pl.col("mthcaldt"),
         mthcap=pl.col("me"),
         mthcumfacshr=pl.lit(1.0),
         mthvol=pl.col("shrout") * 0.05,
@@ -393,7 +377,6 @@ def gen_crsp_msf_v2(reg: pl.DataFrame, rng: np.random.Generator) -> pl.DataFrame
         "mthret",
         "mthretx",
         "mthprc",
-        "mthprcdt",
         "mthcap",
         "mthvol",
         "mthcumfacshr",
@@ -505,71 +488,6 @@ def gen_crsp_dsf_v2(reg: pl.DataFrame, rng: np.random.Generator, msf: pl.DataFra
         "tradingstatusflg",
     )
     return _round_to(out, {"dlyret": 6, "dlyretx": 6, "dlyprc": 6, "dlycap": 2, "dlyvol": 0})
-
-
-def gen_crsp_stksecurityinfohist(reg: pl.DataFrame) -> pl.DataFrame:
-    """One row per US firm spanning [inception, delisting or DATE_END]."""
-    rows: list[dict] = []
-    for r in reg.filter(pl.col("excntry") == "USA").iter_rows(named=True):
-        rows.append(
-            {
-                "permno": r["permno"],
-                "secinfostartdt": r["inception_eom"],
-                "secinfoenddt": r["delisting_eom"]
-                if r["delisting_eom"] is not None
-                else date(2099, 12, 31),
-                "siccd": r["sic"],
-            }
-        )
-    return pl.DataFrame(rows).with_columns(
-        pl.col("permno").cast(pl.Int64),
-        pl.col("secinfostartdt").cast(pl.Date),
-        pl.col("secinfoenddt").cast(pl.Date),
-        pl.col("siccd").cast(pl.Int64),
-    )
-
-
-def gen_crsp_a_indexes_msp500(rng: np.random.Generator) -> pl.DataFrame:
-    """Monthly S&P 500 index series. Columns: caldt, sprtrn, totval, vwretd, vwretx.
-
-    Real WRDS crsp_a_indexes.msp500 is monthly (one row per month-end), and the
-    distress calculation (``_mp_compute_distress``) joins it on
-    ``caldt.dt.month_end()`` assuming one row per eom. Emitting a daily calendar
-    here put ~22 rows per eom, fanning out that join so the downstream
-    ``unique(keep="first")`` picked a nondeterministic survivor under DuckDB's
-    parallel join order (only visible at high core counts) — making the distress
-    char and the perf-leg / SMB mispricing factors nonreproducible. One row per
-    month-end matches real WRDS and removes the fan-out.
-    """
-    months = _month_ends(DATE_START, DATE_END)
-    n = len(months)
-    sprtrn = rng.normal(0.008, 0.045, size=n)  # monthly S&P return magnitudes
-    sprtrn = np.clip(sprtrn, -0.3, 0.3)
-    totval = np.exp(np.cumsum(sprtrn) + 22.0)  # keeps totval inside Decimal(13,2)
-    vwretd = sprtrn + rng.normal(0.0, 0.0005, size=n)
-    vwretx = vwretd - 0.0001
-    df = pl.DataFrame(
-        {
-            "caldt": months,
-            "sprtrn": sprtrn.astype(np.float64),
-            "totval": totval.astype(np.float64),
-            "vwretd": vwretd.astype(np.float64),
-            "vwretx": vwretx.astype(np.float64),
-        }
-    ).with_columns(pl.col("caldt").cast(pl.Date))
-    return _round_to(df, {"sprtrn": 6, "totval": 2, "vwretd": 6, "vwretx": 6})
-
-
-def gen_crsp_a_indexes_acti(rng: np.random.Generator) -> pl.DataFrame:
-    """Annual CPI series (December rows + monthly). Columns: caldt, cpiind."""
-    # End-of-year + EoM rows; builders only use December rows.
-    month_ends = _month_ends(DATE_START, DATE_END)
-    n = len(month_ends)
-    cpi = 100.0 * np.exp(np.cumsum(rng.normal(0.002, 0.003, size=n)))
-    df = pl.DataFrame({"caldt": month_ends, "cpiind": cpi.astype(np.float64)}).with_columns(
-        pl.col("caldt").cast(pl.Date)
-    )
-    return _round_to(df, {"cpiind": 1})
 
 
 def _gen_funda(reg: pl.DataFrame, rng: np.random.Generator, is_global: bool) -> pl.DataFrame:
@@ -704,6 +622,398 @@ def gen_comp_g_funda(reg: pl.DataFrame, rng: np.random.Generator) -> pl.DataFram
     return _gen_funda(reg, rng, is_global=True)
 
 
+def gen_world_msf(
+    reg: pl.DataFrame, rng: np.random.Generator, msf_us: pl.DataFrame, nrng: np.random.Generator
+) -> pl.DataFrame:
+    """World monthly panel. US rows mirror msf_us; ROW rows generated.
+
+    Nulls of the CRSP-sourced US rows start from those of msf_us; both strata then draw the
+    remaining nulls from the real null patterns of their source.
+    """
+    month_ends = _month_ends(DATE_START, DATE_END)
+    # US rows from msf
+    reg_us = reg.filter(pl.col("excntry") == "USA").select(
+        "permno", "world_id", "gvkey", "excntry", "sic", "naics"
+    )
+    us = (
+        msf_us.join(reg_us, on="permno")
+        .rename({"mthcaldt": "eom", "mthret": "ret", "mthretx": "retx", "mthprc": "prc"})
+        .with_columns(
+            id=pl.col("world_id").cast(pl.Int64),
+            me=pl.col("mthcap"),
+            ret_exc=pl.col("ret") - 0.002,
+            common=pl.lit(1, dtype=pl.Int8),
+            primary_sec=pl.lit(1, dtype=pl.Int8),
+            obs_main=pl.lit(1, dtype=pl.Int8),
+            exch_main=pl.lit(1, dtype=pl.Int8),
+            source_crsp=pl.lit(1, dtype=pl.Int8),
+            size_grp=pl.when(pl.col("mthcap").is_not_null()).then(pl.lit("mega")),
+        )
+        .with_columns(me_lag1=pl.col("me").shift(1).over("permno"))
+        .select(
+            "id",
+            "eom",
+            "common",
+            "exch_main",
+            "excntry",
+            "gvkey",
+            "me",
+            "me_lag1",
+            "naics",
+            "obs_main",
+            "permno",
+            "prc",
+            "primary_sec",
+            "primaryexch",
+            "ret",
+            "ret_exc",
+            "retx",
+            "shrout",
+            "sic",
+            "size_grp",
+            "source_crsp",
+        )
+    )
+
+    # ROW rows
+    reg_row = reg.filter(pl.col("excntry") != "USA")
+    rows: list[dict] = []
+    for r in reg_row.iter_rows(named=True):
+        log_me = float(rng.normal(17.5, 1.5))
+        # shrout = initial ME / target price so the implied price (me / shrout)
+        # starts in a realistic $10-$100 band.
+        shrout = float(np.exp(log_me)) / float(rng.uniform(10.0, 100.0))
+        for eom in month_ends:
+            if eom < r["inception_eom"]:
+                continue
+            if r["delisting_eom"] is not None and eom > r["delisting_eom"]:
+                continue
+            ret = float(rng.normal(0.005, 0.08))
+            ret = max(min(ret, 1.0), -0.6)
+            log_me += float(np.log1p(ret))
+            me = float(np.exp(log_me))
+            rows.append(
+                {
+                    "id": r["world_id"],
+                    "eom": eom,
+                    "common": 1,
+                    "exch_main": 1,
+                    "excntry": r["excntry"],
+                    "gvkey": r["gvkey"],
+                    "me": me,
+                    "me_lag1": None,
+                    "naics": r["naics"],
+                    "obs_main": 1,
+                    "permno": None,
+                    "prc": me / shrout,
+                    "primary_sec": 1,
+                    "ret": ret,
+                    "ret_exc": ret - 0.002,
+                    "retx": ret - 0.001,
+                    "shrout": shrout,
+                    "sic": r["sic"],
+                    "size_grp": "mega",
+                    "source_crsp": 0,
+                }
+            )
+    row_df = pl.DataFrame(rows).with_columns(
+        pl.col("id").cast(pl.Int64),
+        pl.col("permno").cast(pl.Int64),
+        pl.col("sic").cast(pl.Int64),
+        pl.col("naics").cast(pl.Int64),
+        pl.col("eom").cast(pl.Date),
+        pl.col("common").cast(pl.Int8),
+        pl.col("exch_main").cast(pl.Int8),
+        pl.col("obs_main").cast(pl.Int8),
+        pl.col("primary_sec").cast(pl.Int8),
+        pl.col("source_crsp").cast(pl.Int8),
+    )
+    row_df = row_df.sort(["id", "eom"]).with_columns(me_lag1=pl.col("me").shift(1).over("id"))
+    prev_eom = pl.col("eom").shift(1).over("id")
+    # ret_lag_dif mirrors the production world_msf column (ex US: calendar months since
+    # the prior observation, null on the first row; US: 1, set below) — add_ff_buy_and_hold_weights nulls
+    # gap-spanning returns off it.
+    world = (
+        pl.concat([us, row_df], how="diagonal_relaxed")
+        .sort(["id", "eom"])
+        .with_columns(
+            ret_lag_dif=(
+                (pl.col("eom").dt.year() - prev_eom.dt.year()) * 12
+                + (pl.col("eom").dt.month() - prev_eom.dt.month())
+            ).cast(pl.Int64),
+            # one security per company in the synthetic panel
+            me_company=pl.col("me"),
+        )
+    )
+    us_rows = (world["source_crsp"] == 1).to_numpy()
+    # US rows carry the crsp_msf_v2 nulls (me, ret, prc and what is derived from them); the
+    # structural permno nulls of ex-US rows are part of the stratum-0 patterns.
+    us_given = ("permno", "me", "me_company", "prc", "ret", "ret_exc", "size_grp", "ret_lag_dif")
+    world = _apply_null_patterns(world, "world_msf", nrng, us_rows, us_given, "1")
+    world = _apply_null_patterns(world, "world_msf", nrng, ~us_rows, ("permno", "ret_lag_dif"), "0")
+    # JKP sets ret_lag_dif to 1 on every CRSP row; set after the null draws so the
+    # random stream is unchanged
+    world = world.with_columns(
+        ret_lag_dif=pl.when(pl.Series(us_rows)).then(1).otherwise(pl.col("ret_lag_dif"))
+    )
+    # permco joins after the null patterns so it leaves their draws unchanged; CRSP rows
+    # carry one, as in the real table, and ex-US rows none
+    permco = reg_us.join(reg.select("permno", "permco"), on="permno").select(
+        pl.col("world_id").cast(pl.Int64).alias("id"), pl.col("permco").cast(pl.Int64)
+    )
+    return world.join(permco, on="id", how="left", maintain_order="left").with_columns(
+        me_lag1=pl.col("me").shift(1).over("id")
+    )
+
+
+def gen_world_dsf(
+    reg: pl.DataFrame, rng: np.random.Generator, dsf_us: pl.DataFrame, nrng: np.random.Generator
+) -> pl.DataFrame:
+    """World daily panel. US rows mirror dsf_us (as in the real table, whose CRSP-sourced rows
+    are ~16%); ROW rows are generated. Builders that read ``world_dsf`` filter ``excntry``.
+    """
+    weekdays = np.array(_weekdays(DATE_START, DATE_END), dtype="datetime64[D]")
+    reg_us = reg.filter(pl.col("excntry") == "USA").select("permno", "world_id")
+    us = dsf_us.join(reg_us, on="permno").select(
+        id=pl.col("world_id").cast(pl.Int64),
+        date=pl.col("dlycaldt"),
+        excntry=pl.lit("USA"),
+        ret=pl.col("dlyret"),
+        me=pl.col("dlycap"),
+        prc=pl.col("dlyprc"),
+        tvol=pl.col("dlyvol"),
+    )
+
+    reg_row = reg.filter(pl.col("excntry") != "USA")
+    daily_rets_row = np.clip(
+        rng.normal(0.0003, 0.02, size=(reg_row.height, weekdays.size)), -0.2, 0.2
+    )
+    parts: dict[str, list[np.ndarray]] = {
+        k: [] for k in ("id", "excntry", "date", "ret", "me", "prc", "tvol")
+    }
+    for i, r in enumerate(reg_row.iter_rows(named=True)):
+        delist = r["delisting_eom"] if r["delisting_eom"] is not None else DATE_END
+        idx = np.flatnonzero(
+            (weekdays >= np.datetime64(r["inception_eom"])) & (weekdays <= np.datetime64(delist))
+        )
+        if idx.size == 0:
+            continue
+        log_me0 = float(rng.normal(17.5, 1.5))
+        # shrout = initial ME / target price → realistic $10-$100 start price
+        # (matches gen_world_msf; avoids sub-$1 prices failing lag_prc > 5).
+        shrout = float(np.exp(log_me0)) / float(rng.uniform(10.0, 100.0))
+        me = np.exp(log_me0 + np.cumsum(np.log1p(daily_rets_row[i, idx])))
+        parts["id"].append(np.full(idx.size, r["world_id"], dtype=np.int64))
+        parts["excntry"].append(np.full(idx.size, r["excntry"]))
+        parts["date"].append(weekdays[idx])
+        parts["ret"].append(daily_rets_row[i, idx])
+        parts["me"].append(me)
+        parts["prc"].append(me / shrout)
+        parts["tvol"].append(np.full(idx.size, shrout * 0.002))
+    row_df = pl.DataFrame({k: np.concatenate(v) for k, v in parts.items()})
+
+    # ret_lag_dif mirrors production world_dsf (ex US: days since the prior
+    # observation per id, null on the first row; US: 1, set below).
+    world = (
+        pl.concat([us, row_df], how="diagonal_relaxed")
+        .with_columns(
+            eom=pl.col("date").dt.month_end(),
+            common=pl.lit(1, dtype=pl.Int8),
+            primary_sec=pl.lit(1, dtype=pl.Int8),
+            obs_main=pl.lit(1, dtype=pl.Int8),
+            exch_main=pl.lit(1, dtype=pl.Int8),
+            prc_high=pl.col("prc") * 1.01,
+            prc_low=pl.col("prc") * 0.99,
+            bidask=pl.lit(0),
+            adjfct=pl.lit(1.0),
+        )
+        .sort(["id", "date"])
+        .with_columns(
+            ret_lag_dif=(pl.col("date") - pl.col("date").shift(1).over("id")).dt.total_days()
+        )
+        .select(
+            "id",
+            "date",
+            "eom",
+            "excntry",
+            "common",
+            "primary_sec",
+            "obs_main",
+            "exch_main",
+            "ret",
+            "me",
+            "prc",
+            "prc_high",
+            "prc_low",
+            "tvol",
+            "bidask",
+            "adjfct",
+            "ret_lag_dif",
+        )
+    )
+    us_rows = (world["excntry"] == "USA").to_numpy()
+    us_given = ("me", "prc", "ret", "tvol", "ret_lag_dif")
+    world = _apply_null_patterns(world, "world_dsf", nrng, us_rows, us_given, "1")
+    world = _apply_null_patterns(world, "world_dsf", nrng, ~us_rows, (), "0")
+    world = world.with_columns(
+        ret_lag_dif=pl.when(pl.Series(us_rows)).then(1).otherwise(pl.col("ret_lag_dif"))
+    )
+    # source_crsp has no nulls in the real table; added after the null draws so the
+    # random stream (and every other synthetic value) is unchanged.
+    return world.with_columns(source_crsp=pl.Series(us_rows.astype(np.int32)))
+
+
+def _write(df: pl.DataFrame, out_dir: Path, table: str) -> None:
+    """Drop columns the real table lacks, cast to the real dtypes, write ``<table>.parquet``."""
+    df = df.drop(DROP_COLS.get(table, []))
+    if table.startswith("comp_"):
+        casts: dict[str, pl.DataType] = {
+            c: pl.Decimal(24, 12) if c in COMP_WIDE_ITEMS else pl.Decimal(18, 4)
+            for c, t in df.schema.items()
+            if t == pl.Float64
+        } | {c: t for c, t in COMP_INT_COLS.items() if c in df.columns}
+    else:
+        casts = REAL_DTYPES.get(table, {})
+    df.with_columns(pl.col(c).cast(t) for c, t in casts.items()).write_parquet(
+        out_dir / f"{table}.parquet"
+    )
+
+
+def gen_acc_std_ann(funda: pl.DataFrame, g_funda: pl.DataFrame) -> pl.DataFrame:
+    """Synthesize jkp's standardized annual accounting panel (``acc_std_ann``).
+
+    The FF loaders read book equity (be_x), operating profit (ope_x), minority
+    interest (mib, mibt, mibn) from this panel via
+    ``load_jkp_annual_accounting``; asset growth comes from ``gen_achars_world``. The real
+    builder (``standardized_accounting_data``) pulls ~40 Compustat vars this synthetic
+    fixture doesn't carry, so instead we reproduce the panel's *shape and the fields
+    the loaders consume*:
+
+      * monthly-expanded grid per (gvkey, curcd) from the firm's first to last
+        fiscal report, as the real panel is (``gen_achars_world`` builds at_gr1
+        from it);
+      * ``source`` and the ``_x`` fields populated only on report months (Dec),
+        null on the fill months in between — matching production, where
+        ``load_jkp_annual_accounting`` filters ``source.is_not_null()``;
+      * ``_x`` fields computed with jkp's standardization identities.
+    """
+    raw_cols = [
+        "seq",
+        "ceq",
+        "pstk",
+        "pstkrv",
+        "pstkl",
+        "txditc",
+        "txdb",
+        "itcb",
+        "at",
+        "lt",
+        "sale",
+        "revt",
+        "cogs",
+        "xsga",
+        "xopr",
+        "xint",
+        "ebitda",
+        "oibdp",
+        "ib",
+        "mib",
+        "mibt",
+        "mibn",
+    ]
+
+    def _report_rows(df: pl.DataFrame, source: str) -> pl.DataFrame:
+        missing = [c for c in raw_cols if c not in df.columns]
+        df = df.with_columns([pl.lit(None, dtype=pl.Float64).alias(c) for c in missing])
+        pstk_x = pl.coalesce("pstkrv", "pstkl", "pstk")
+        txditc_x = pl.coalesce("txditc", pl.col("txdb") + pl.col("itcb"))
+        seq_x = pl.coalesce("seq", pl.col("ceq") + pstk_x, pl.col("at") - pl.col("lt"))
+        txditc_kept = pl.when(pl.col("datadate").dt.year() < BE_DEFERRED_TAX_END_YEAR).then(
+            pl.coalesce(txditc_x, pl.lit(0.0))
+        )
+        be_x = seq_x + txditc_kept.otherwise(0.0) - pl.coalesce(pstk_x, pl.lit(0.0))
+        opex_x = pl.coalesce("xopr", pl.col("cogs") + pl.col("xsga"))
+        ebitda_x = pl.coalesce("ebitda", "oibdp", pl.coalesce("sale", "revt") - opex_x)
+        return df.select(
+            "gvkey",
+            "datadate",
+            "curcd",
+            source=pl.lit(source),
+            be_x=pl.when(be_x > 0).then(be_x).otherwise(None),
+            seq_x=seq_x,
+            ope_x=ebitda_x - pl.coalesce(pl.col("xint"), pl.lit(0.0)),
+            mib=pl.col("mib"),
+            mibt=pl.col("mibt"),
+            mibn=pl.col("mibn"),
+            at_x=pl.col("at"),
+        )
+
+    reports = pl.concat(
+        [_report_rows(funda, "NA"), _report_rows(g_funda, "GLOBAL")], how="vertical_relaxed"
+    ).unique(["gvkey", "datadate"], keep="first")
+
+    # Monthly grid per gvkey (first->last report), month-ends; report rows land on Dec.
+    grid = (
+        reports.group_by("gvkey")
+        .agg(
+            lo=pl.col("datadate").min(),
+            hi=pl.col("datadate").max(),
+            curcd=pl.col("curcd").drop_nulls().first(),
+        )
+        .with_columns(datadate=pl.date_ranges("lo", "hi", interval="1mo"))
+        .explode("datadate")
+        .select("gvkey", "curcd", "datadate")
+    )
+    return grid.join(reports.drop("curcd"), on=["gvkey", "datadate"], how="left").sort(
+        ["gvkey", "curcd", "datadate"]
+    )
+
+
+def gen_achars_world(acc_std_ann: pl.DataFrame) -> pl.DataFrame:
+    """Synthesize the slice of jkp's annual characteristics (``achars_world``) the FF
+    loaders read: at_gr1 at each fiscal report, on its first public_date (4 months after
+    the fiscal year-end). at_gr1 follows create_acc_chars: at_x over at_x 12 grid rows
+    earlier, minus 1, when the (gvkey, curcd) panel has more than 12 rows and the lagged
+    at_x is positive.
+    """
+    lag = pl.col("at_x").shift(12).over(["gvkey", "curcd"])
+    return (
+        acc_std_ann.sort(["gvkey", "curcd", "datadate"])
+        .with_columns(n=pl.col("gvkey").cum_count().over(["gvkey", "curcd"]))
+        .with_columns(at_gr1=pl.when((pl.col("n") > 12) & (lag > 0)).then(pl.col("at_x") / lag - 1))
+        .filter(pl.col("source").is_not_null())
+        .select(
+            "source",
+            "gvkey",
+            "datadate",
+            public_date=pl.col("datadate").dt.offset_by("4mo").dt.month_end(),
+            at_gr1=pl.col("at_gr1"),
+        )
+    )
+
+
+def gen_crsp_stksecurityinfohist(reg: pl.DataFrame) -> pl.DataFrame:
+    """One row per US firm spanning [inception, delisting or DATE_END]."""
+    rows: list[dict] = []
+    for r in reg.filter(pl.col("excntry") == "USA").iter_rows(named=True):
+        rows.append(
+            {
+                "permno": r["permno"],
+                "secinfostartdt": r["inception_eom"],
+                "secinfoenddt": r["delisting_eom"]
+                if r["delisting_eom"] is not None
+                else date(2099, 12, 31),
+                "siccd": r["sic"],
+            }
+        )
+    return pl.DataFrame(rows).with_columns(
+        pl.col("permno").cast(pl.Int64),
+        pl.col("secinfostartdt").cast(pl.Date),
+        pl.col("secinfoenddt").cast(pl.Date),
+        pl.col("siccd").cast(pl.Int64),
+    )
+
+
 def _gen_fundq(reg: pl.DataFrame, rng: np.random.Generator, is_global: bool) -> pl.DataFrame:
     """Quarterly Compustat. One row per (gvkey, fiscal quarter)."""
     sub = reg.filter(pl.col("excntry").is_in(NA_COUNTRIES) != is_global)
@@ -794,10 +1104,6 @@ def gen_comp_fundq(reg: pl.DataFrame, rng: np.random.Generator) -> pl.DataFrame:
     return _gen_fundq(reg, rng, is_global=False)
 
 
-def gen_comp_g_fundq(reg: pl.DataFrame, rng: np.random.Generator) -> pl.DataFrame:
-    return _gen_fundq(reg, rng, is_global=True)
-
-
 def gen_ccm_lnkhist(reg: pl.DataFrame, nrng: np.random.Generator) -> pl.DataFrame:
     """CCM link table: one LC/P link per US firm spanning inception to delisting.
 
@@ -837,509 +1143,6 @@ def gen_ccm_lnkhist(reg: pl.DataFrame, nrng: np.random.Generator) -> pl.DataFram
     return pl.concat([links, extra])
 
 
-def gen_world_msf(
-    reg: pl.DataFrame, rng: np.random.Generator, msf_us: pl.DataFrame, nrng: np.random.Generator
-) -> pl.DataFrame:
-    """World monthly panel. US rows mirror msf_us; ROW rows generated.
-
-    Nulls of the CRSP-sourced US rows start from those of msf_us; both strata then draw the
-    remaining nulls from the real null patterns of their source.
-    """
-    month_ends = _month_ends(DATE_START, DATE_END)
-    # US rows from msf
-    reg_us = reg.filter(pl.col("excntry") == "USA").select(
-        "permno", "world_id", "gvkey", "excntry", "sic", "naics"
-    )
-    us = (
-        msf_us.join(reg_us, on="permno")
-        .rename({"mthcaldt": "eom", "mthret": "ret", "mthretx": "retx", "mthprc": "prc"})
-        .with_columns(
-            id=pl.col("world_id").cast(pl.Int64),
-            me=pl.col("mthcap"),
-            ret_exc=pl.col("ret") - 0.002,
-            common=pl.lit(1, dtype=pl.Int8),
-            primary_sec=pl.lit(1, dtype=pl.Int8),
-            obs_main=pl.lit(1, dtype=pl.Int8),
-            exch_main=pl.lit(1, dtype=pl.Int8),
-            source_crsp=pl.lit(1, dtype=pl.Int8),
-            size_grp=pl.when(pl.col("mthcap").is_not_null()).then(pl.lit("mega")),
-        )
-        .with_columns(me_lag1=pl.col("me").shift(1).over("permno"))
-        .select(
-            "id",
-            "eom",
-            "common",
-            "exch_main",
-            "excntry",
-            "gvkey",
-            "me",
-            "me_lag1",
-            "naics",
-            "obs_main",
-            "permno",
-            "prc",
-            "primary_sec",
-            "ret",
-            "ret_exc",
-            "retx",
-            "shrout",
-            "sic",
-            "size_grp",
-            "source_crsp",
-        )
-    )
-
-    # ROW rows
-    reg_row = reg.filter(pl.col("excntry") != "USA")
-    rows: list[dict] = []
-    for r in reg_row.iter_rows(named=True):
-        log_me = float(rng.normal(17.5, 1.5))
-        # shrout = initial ME / target price so the implied price (me / shrout)
-        # starts in a realistic $10-$100 band and clears the mispricing
-        # penny-stock floor (lag_prc > 5). An independent shrout draw produced
-        # sub-$1 ROW prices that emptied the world mispricing factor goldens.
-        shrout = float(np.exp(log_me)) / float(rng.uniform(10.0, 100.0))
-        for eom in month_ends:
-            if eom < r["inception_eom"]:
-                continue
-            if r["delisting_eom"] is not None and eom > r["delisting_eom"]:
-                continue
-            ret = float(rng.normal(0.005, 0.08))
-            ret = max(min(ret, 1.0), -0.6)
-            log_me += float(np.log1p(ret))
-            me = float(np.exp(log_me))
-            rows.append(
-                {
-                    "id": r["world_id"],
-                    "eom": eom,
-                    "common": 1,
-                    "exch_main": 1,
-                    "excntry": r["excntry"],
-                    "gvkey": r["gvkey"],
-                    "me": me,
-                    "me_lag1": None,
-                    "naics": r["naics"],
-                    "obs_main": 1,
-                    "permno": None,
-                    "prc": me / shrout,
-                    "primary_sec": 1,
-                    "ret": ret,
-                    "ret_exc": ret - 0.002,
-                    "retx": ret - 0.001,
-                    "shrout": shrout,
-                    "sic": r["sic"],
-                    "size_grp": "mega",
-                    "source_crsp": 0,
-                }
-            )
-    row_df = pl.DataFrame(rows).with_columns(
-        pl.col("id").cast(pl.Int64),
-        pl.col("permno").cast(pl.Int64),
-        pl.col("sic").cast(pl.Int64),
-        pl.col("naics").cast(pl.Int64),
-        pl.col("eom").cast(pl.Date),
-        pl.col("common").cast(pl.Int8),
-        pl.col("exch_main").cast(pl.Int8),
-        pl.col("obs_main").cast(pl.Int8),
-        pl.col("primary_sec").cast(pl.Int8),
-        pl.col("source_crsp").cast(pl.Int8),
-    )
-    row_df = row_df.sort(["id", "eom"]).with_columns(me_lag1=pl.col("me").shift(1).over("id"))
-    prev_eom = pl.col("eom").shift(1).over("id")
-    # ret_lag_dif mirrors the production world_msf column (calendar months since
-    # the prior observation; null on the first row) — ff_load_world_panel nulls
-    # gap-spanning returns off it.
-    world = (
-        pl.concat([us, row_df], how="diagonal_relaxed")
-        .sort(["id", "eom"])
-        .with_columns(
-            ret_lag_dif=(
-                (pl.col("eom").dt.year() - prev_eom.dt.year()) * 12
-                + (pl.col("eom").dt.month() - prev_eom.dt.month())
-            ).cast(pl.Int64),
-            # one security per company in the synthetic panel
-            me_company=pl.col("me"),
-            # GICS sub-industry (String, as in world_msf) consistent with the drawn SIC; it
-            # stays set where the null patterns hit naics and sic, so the GICS fallback runs.
-            gics=pl.when(pl.col("sic").is_between(6000, 6999))
-            .then(pl.lit("40101010"))
-            .otherwise(pl.lit("20101010")),
-        )
-    )
-    us_rows = (world["source_crsp"] == 1).to_numpy()
-    # US rows carry the crsp_msf_v2 nulls (me, ret, prc and what is derived from them); the
-    # structural permno nulls of ex-US rows are part of the stratum-0 patterns.
-    us_given = ("permno", "me", "me_company", "prc", "ret", "ret_exc", "size_grp", "ret_lag_dif")
-    world = _apply_null_patterns(world, "world_msf", nrng, us_rows, us_given, "1")
-    world = _apply_null_patterns(world, "world_msf", nrng, ~us_rows, ("permno", "ret_lag_dif"), "0")
-    return world.with_columns(me_lag1=pl.col("me").shift(1).over("id"))
-
-
-def gen_world_dsf(
-    reg: pl.DataFrame, rng: np.random.Generator, dsf_us: pl.DataFrame, nrng: np.random.Generator
-) -> pl.DataFrame:
-    """World daily panel. US rows mirror dsf_us (as in the real table, whose CRSP-sourced rows
-    are ~16%); ROW rows are generated. Builders that read ``world_dsf`` filter ``excntry``.
-    """
-    weekdays = np.array(_weekdays(DATE_START, DATE_END), dtype="datetime64[D]")
-    reg_us = reg.filter(pl.col("excntry") == "USA").select("permno", "world_id")
-    us = dsf_us.join(reg_us, on="permno").select(
-        id=pl.col("world_id").cast(pl.Int64),
-        date=pl.col("dlycaldt"),
-        excntry=pl.lit("USA"),
-        ret=pl.col("dlyret"),
-        me=pl.col("dlycap"),
-        prc=pl.col("dlyprc"),
-        tvol=pl.col("dlyvol"),
-    )
-
-    reg_row = reg.filter(pl.col("excntry") != "USA")
-    daily_rets_row = np.clip(
-        rng.normal(0.0003, 0.02, size=(reg_row.height, weekdays.size)), -0.2, 0.2
-    )
-    parts: dict[str, list[np.ndarray]] = {
-        k: [] for k in ("id", "excntry", "date", "ret", "me", "prc", "tvol")
-    }
-    for i, r in enumerate(reg_row.iter_rows(named=True)):
-        delist = r["delisting_eom"] if r["delisting_eom"] is not None else DATE_END
-        idx = np.flatnonzero(
-            (weekdays >= np.datetime64(r["inception_eom"])) & (weekdays <= np.datetime64(delist))
-        )
-        if idx.size == 0:
-            continue
-        log_me0 = float(rng.normal(17.5, 1.5))
-        # shrout = initial ME / target price → realistic $10-$100 start price
-        # (matches gen_world_msf; avoids sub-$1 prices failing lag_prc > 5).
-        shrout = float(np.exp(log_me0)) / float(rng.uniform(10.0, 100.0))
-        me = np.exp(log_me0 + np.cumsum(np.log1p(daily_rets_row[i, idx])))
-        parts["id"].append(np.full(idx.size, r["world_id"], dtype=np.int64))
-        parts["excntry"].append(np.full(idx.size, r["excntry"]))
-        parts["date"].append(weekdays[idx])
-        parts["ret"].append(daily_rets_row[i, idx])
-        parts["me"].append(me)
-        parts["prc"].append(me / shrout)
-        parts["tvol"].append(np.full(idx.size, shrout * 0.002))
-    row_df = pl.DataFrame({k: np.concatenate(v) for k, v in parts.items()})
-
-    # ret_lag_dif mirrors production world_dsf (days since the prior
-    # observation per id; null on the first row).
-    world = (
-        pl.concat([us, row_df], how="diagonal_relaxed")
-        .with_columns(
-            eom=pl.col("date").dt.month_end(),
-            common=pl.lit(1, dtype=pl.Int8),
-            primary_sec=pl.lit(1, dtype=pl.Int8),
-            obs_main=pl.lit(1, dtype=pl.Int8),
-            exch_main=pl.lit(1, dtype=pl.Int8),
-            prc_high=pl.col("prc") * 1.01,
-            prc_low=pl.col("prc") * 0.99,
-            bidask=pl.lit(0),
-            adjfct=pl.lit(1.0),
-        )
-        .sort(["id", "date"])
-        .with_columns(
-            ret_lag_dif=(pl.col("date") - pl.col("date").shift(1).over("id")).dt.total_days()
-        )
-        .select(
-            "id",
-            "date",
-            "eom",
-            "excntry",
-            "common",
-            "primary_sec",
-            "obs_main",
-            "exch_main",
-            "ret",
-            "me",
-            "prc",
-            "prc_high",
-            "prc_low",
-            "tvol",
-            "bidask",
-            "adjfct",
-            "ret_lag_dif",
-        )
-    )
-    us_rows = (world["excntry"] == "USA").to_numpy()
-    us_given = ("me", "prc", "ret", "tvol", "ret_lag_dif")
-    world = _apply_null_patterns(world, "world_dsf", nrng, us_rows, us_given, "1")
-    world = _apply_null_patterns(world, "world_dsf", nrng, ~us_rows, (), "0")
-    # source_crsp has no nulls in the real table; added after the null draws so the
-    # random stream (and every other synthetic value) is unchanged.
-    return world.with_columns(source_crsp=pl.Series(us_rows.astype(np.int32)))
-
-
-def gen_world_data(
-    reg: pl.DataFrame, rng: np.random.Generator, world_msf: pl.DataFrame, nrng: np.random.Generator
-) -> pl.DataFrame:
-    """world_data: world_msf rows + extra char columns expected by mispricing.
-
-    Mispricing world stage reads these char columns; populate with plausible
-    random values so anomalies / mispricing scores compute.
-    """
-    n = world_msf.height
-    # Market chars backing the world mispricing MOMENTUM / COMPOSITE_ISSUE /
-    # STOCK_ISSUE anomalies (and DHS NS), derived from the panel itself the
-    # same way the production pipeline defines them: ri = cumulated returns,
-    # ret_12_1 = ri(t-1)/ri(t-12) - 1, eqnpo_12m = ln(ri ratio) - ln(me ratio)
-    # (eqnpo_60m the same at the 60m horizon, backing DHS ROW IR),
-    # chcsho_12m = 12m split-adjusted share growth - 1.
-    # The panel starts in 2000, but real firms have earlier history: a window longer than the
-    # available history reaches back to the firm's first observation instead of going null.
-    world_msf = world_msf.sort(["id", "eom"]).with_columns(
-        _ri=(1 + pl.col("ret").fill_null(0.0)).cum_prod().over("id"),
-        _me=pl.col("me").forward_fill().backward_fill().over("id"),
-    )
-
-    def back(col: str, k: int) -> pl.Expr:
-        return pl.coalesce(pl.col(col).shift(k).over("id"), pl.col(col).first().over("id"))
-
-    ri_1, ri_12, ri_60 = back("_ri", 1), back("_ri", 12), back("_ri", 60)
-    me_12, me_60 = back("_me", 12), back("_me", 60)
-    world_data = (
-        world_msf.with_columns(
-            adjfct=pl.lit(1.0),
-            shares=pl.col("shrout"),
-            ret_12_1=ri_1 / ri_12 - 1,
-            eqnpo_12m=(pl.col("_ri") / ri_12).log() - (pl.col("_me") / me_12).log(),
-            eqnpo_60m=(pl.col("_ri") / ri_60).log() - (pl.col("_me") / me_60).log(),
-            beme=pl.Series("beme", rng.uniform(0.1, 3.0, size=n)),
-            dolvol=pl.col("shrout") * 0.5,
-            mom=pl.Series("mom", rng.normal(0.0, 0.2, size=n)),
-            mscore=pl.Series("mscore", rng.normal(-2.5, 1.0, size=n)),
-            roe=pl.Series("roe", rng.normal(0.05, 0.1, size=n)),
-            rsup=pl.Series("rsup", rng.normal(0.0, 0.02, size=n)),
-            issue=pl.Series("issue", rng.normal(0.0, 0.1, size=n)),
-            oaccruals_at=pl.Series("oaccruals_at", rng.normal(0.0, 0.05, size=n)),
-            at_gr1=pl.Series("at_gr1", rng.normal(0.05, 0.2, size=n)),
-            gp_at=pl.Series("gp_at", rng.uniform(0.0, 0.6, size=n)),
-            ppeinv_gr1a=pl.Series("ppeinv_gr1a", rng.normal(0.05, 0.15, size=n)),
-            noa_at=pl.Series("noa_at", rng.uniform(0.0, 1.5, size=n)),
-            o_score=pl.Series("o_score", rng.normal(-1.0, 1.5, size=n)),
-            niq_at=pl.Series("niq_at", rng.normal(0.01, 0.02, size=n)),
-        )
-        .with_columns(
-            # shares*adjfct is constant per id in the synthetic panel, so the 12m
-            # share change is 0 once 12 months of history exist (null before)
-            chcsho_12m=(pl.col("shares") * pl.col("adjfct"))
-            / pl.coalesce(
-                (pl.col("shares") * pl.col("adjfct")).shift(12).over("id"),
-                (pl.col("shares") * pl.col("adjfct")).first().over("id"),
-            )
-            - 1,
-        )
-        .select(
-            "id",
-            "permno",
-            "gvkey",
-            "excntry",
-            "eom",
-            "me",
-            "prc",
-            "ret",
-            "ret_lag_dif",
-            "adjfct",
-            "shares",
-            "common",
-            "primary_sec",
-            "obs_main",
-            "exch_main",
-            "size_grp",
-            "beme",
-            "dolvol",
-            "issue",
-            "mom",
-            "mscore",
-            "roe",
-            "rsup",
-            "oaccruals_at",
-            "at_gr1",
-            "gp_at",
-            "ppeinv_gr1a",
-            "noa_at",
-            "o_score",
-            "niq_at",
-            "ret_12_1",
-            "eqnpo_12m",
-            "eqnpo_60m",
-            "chcsho_12m",
-            "source_crsp",
-        )
-    )
-    # nulls inherited from world_msf; everything derived here has its nulls sampled
-    propagated = (
-        "permno",
-        "gvkey",
-        "me",
-        "prc",
-        "ret",
-        "ret_lag_dif",
-        "size_grp",
-    )
-    us_rows = (world_data["source_crsp"] == 1).to_numpy()
-    for stratum, mask in (("1", us_rows), ("0", ~us_rows)):
-        world_data = _apply_null_patterns(world_data, "world_data", nrng, mask, propagated, stratum)
-    return world_data.drop("source_crsp")
-
-
-def gen_market_returns(world_msf: pl.DataFrame) -> pl.DataFrame:
-    """Per-(excntry, eom) market return + lagged ME aggregate."""
-    mr = (
-        world_msf.filter(
-            (pl.col("common") == 1) & (pl.col("primary_sec") == 1) & (pl.col("obs_main") == 1)
-        )
-        .group_by(["excntry", "eom"])
-        .agg(
-            mkt_vw=(pl.col("ret") * pl.col("me_lag1")).sum() / pl.col("me_lag1").sum(),
-            me_lag1=pl.col("me_lag1").sum(),
-        )
-        .with_columns(mkt_vw_exc=pl.col("mkt_vw") - 0.002)
-        .sort(["excntry", "eom"])
-    )
-    return mr
-
-
-def gen_market_returns_daily(world_dsf: pl.DataFrame) -> pl.DataFrame:
-    """Per-(excntry, date) market daily return + lagged ME aggregate."""
-    return (
-        world_dsf.filter(
-            (pl.col("common") == 1) & (pl.col("primary_sec") == 1) & (pl.col("obs_main") == 1)
-        )
-        .group_by(["excntry", "date"])
-        .agg(
-            mkt_vw=(pl.col("ret") * pl.col("me")).sum() / pl.col("me").sum(),
-            me_lag1=pl.col("me").sum(),
-        )
-        .with_columns(mkt_vw_exc=pl.col("mkt_vw") - 0.0001)
-        .sort(["excntry", "date"])
-    )
-
-
-def gen_fx1(rng: np.random.Generator) -> pl.DataFrame:
-    """FX rates per (curcdd, datadate). End-of-month resolution sufficient
-    for annual Compustat conversion.
-
-    All currencies share fx=1.0 to sidestep a non-determinism in
-    ``ff_load_world_compustat``'s ``join_asof(by="curcd")`` over FX, which
-    surfaces when the by-group lookup ties — synthetic data triggers it
-    more often than real WRDS data. Using fx=1.0 makes BE-USD identical
-    to BE-local and stabilises the regression test.
-    """
-    del rng
-    month_ends = _month_ends(DATE_START, DATE_END)
-    rows: list[dict] = []
-    # sorted: set order follows the per-process string hash seed
-    for ccy in sorted(set(CURRENCY.values())):
-        for d in month_ends:
-            rows.append({"curcdd": ccy, "datadate": d, "fx": 1.0})
-    return pl.DataFrame(rows).with_columns(pl.col("datadate").cast(pl.Date))
-
-
-def _write(df: pl.DataFrame, out_dir: Path, table: str) -> None:
-    """Drop columns the real table lacks, cast to the real dtypes, write ``<table>.parquet``."""
-    df = df.drop(DROP_COLS.get(table, []))
-    if table.startswith("comp_"):
-        casts: dict[str, pl.DataType] = {
-            c: pl.Decimal(24, 12) if c in COMP_WIDE_ITEMS else pl.Decimal(18, 4)
-            for c, t in df.schema.items()
-            if t == pl.Float64
-        } | {c: t for c, t in COMP_INT_COLS.items() if c in df.columns}
-    else:
-        casts = REAL_DTYPES.get(table, {})
-    df.with_columns(pl.col(c).cast(t) for c, t in casts.items()).write_parquet(
-        out_dir / f"{table}.parquet"
-    )
-
-
-def gen_acc_std_ann(funda: pl.DataFrame, g_funda: pl.DataFrame) -> pl.DataFrame:
-    """Synthesize jkp's standardized annual accounting panel (``acc_std_ann``).
-
-    The ROW FF/HXZ loaders read book equity (be_x), the operating-profit inputs
-    (ebitda_x, xint), minority interest (mib, mibt, mibn), assets (at_x -> asset
-    growth) and net income (ni_x) from this panel via ``_jkp_annual_acc``. The real
-    builder (``standardized_accounting_data``) pulls ~40 Compustat vars this synthetic
-    fixture doesn't carry, so instead we reproduce the panel's *shape and the fields
-    the loaders consume*:
-
-      * monthly-expanded grid per (gvkey, curcd) from the firm's first to last
-        fiscal report (so the loader's ``at_x.shift(12)`` sees the prior-year
-        report exactly 12 rows back);
-      * ``source`` and the ``_x`` fields populated only on report months (Dec),
-        null on the fill months in between — matching production, where
-        ``_jkp_annual_acc`` filters ``source.is_not_null()``;
-      * ``_x`` fields computed with jkp's standardization identities.
-    """
-    raw_cols = [
-        "seq",
-        "ceq",
-        "pstk",
-        "pstkrv",
-        "pstkl",
-        "txditc",
-        "txdb",
-        "itcb",
-        "at",
-        "lt",
-        "sale",
-        "revt",
-        "cogs",
-        "xsga",
-        "xopr",
-        "xint",
-        "ebitda",
-        "oibdp",
-        "ib",
-        "mib",
-        "mibt",
-        "mibn",
-    ]
-
-    def _report_rows(df: pl.DataFrame, source: str) -> pl.DataFrame:
-        missing = [c for c in raw_cols if c not in df.columns]
-        df = df.with_columns([pl.lit(None, dtype=pl.Float64).alias(c) for c in missing])
-        pstk_x = pl.coalesce("pstkrv", "pstkl", "pstk")
-        txditc_x = pl.coalesce("txditc", pl.col("txdb") + pl.col("itcb"))
-        seq_x = pl.coalesce("seq", pl.col("ceq") + pstk_x, pl.col("at") - pl.col("lt"))
-        be_x = seq_x + pl.coalesce(txditc_x, pl.lit(0.0)) - pl.coalesce(pstk_x, pl.lit(0.0))
-        opex_x = pl.coalesce("xopr", pl.col("cogs") + pl.col("xsga"))
-        ebitda_x = pl.coalesce("ebitda", "oibdp", pl.coalesce("sale", "revt") - opex_x)
-        return df.select(
-            "gvkey",
-            "datadate",
-            "curcd",
-            source=pl.lit(source),
-            be_x=pl.when(be_x > 0).then(be_x).otherwise(None),
-            ope_x=ebitda_x - pl.col("xint"),
-            ebitda_x=ebitda_x,
-            xint=pl.col("xint"),
-            mib=pl.col("mib"),
-            mibt=pl.col("mibt"),
-            mibn=pl.col("mibn"),
-            at_x=pl.col("at"),
-            ni_x=pl.col("ib"),
-        )
-
-    reports = pl.concat(
-        [_report_rows(funda, "NA"), _report_rows(g_funda, "GLOBAL")], how="vertical_relaxed"
-    ).unique(["gvkey", "datadate"], keep="first")
-
-    # Monthly grid per gvkey (first->last report), month-ends; report rows land on Dec.
-    grid = (
-        reports.group_by("gvkey")
-        .agg(
-            lo=pl.col("datadate").min(),
-            hi=pl.col("datadate").max(),
-            curcd=pl.col("curcd").drop_nulls().first(),
-        )
-        .with_columns(datadate=pl.date_ranges("lo", "hi", interval="1mo"))
-        .explode("datadate")
-        .select("gvkey", "curcd", "datadate")
-    )
-    return grid.join(reports.drop("curcd"), on=["gvkey", "datadate"], how="left").sort(
-        ["gvkey", "curcd", "datadate"]
-    )
-
-
 def gen_acc_std_qtr(fundq: pl.DataFrame) -> pl.DataFrame:
     """Synthesize jkp's standardized quarterly accounting panel (``acc_std_qtr``) for
     the US HXZ Roe (``_jkp_quarterly_roe``): a monthly grid per gvkey from the first
@@ -1369,7 +1172,7 @@ def gen_acc_std_qtr(fundq: pl.DataFrame) -> pl.DataFrame:
 
 
 def write_synthetic_wrds(out_dir: Path, seed: int = SEED) -> None:
-    """Generate all 18 synthetic WRDS-shaped parquets into ``out_dir``.
+    """Generate the synthetic WRDS-shaped parquets into ``out_dir``.
 
     Base values come from ``default_rng(seed)``; every null is drawn from a separate
     ``default_rng(seed + 1)`` so base values do not depend on the null targets.
@@ -1383,30 +1186,27 @@ def write_synthetic_wrds(out_dir: Path, seed: int = SEED) -> None:
     _write(msf, out_dir, "crsp_msf_v2")
     dsf = _apply_null_patterns(gen_crsp_dsf_v2(reg, rng, msf), "crsp_dsf_v2", nrng)
     _write(dsf, out_dir, "crsp_dsf_v2")
-    _write(gen_crsp_stksecurityinfohist(reg), out_dir, "crsp_stksecurityinfohist")
-    _write(gen_crsp_a_indexes_msp500(rng), out_dir, "crsp_a_indexes_msp500")
-    _write(gen_crsp_a_indexes_acti(rng), out_dir, "crsp_a_indexes_acti")
 
     funda = _apply_null_patterns(gen_comp_funda(reg, rng), "comp_funda", nrng)
-    _write(funda, out_dir, "comp_funda")
-    fundq = _apply_null_patterns(gen_comp_fundq(reg, rng), "comp_fundq", nrng)
-    _write(fundq, out_dir, "comp_fundq")
     g_funda = _apply_null_patterns(gen_comp_g_funda(reg, rng), "comp_g_funda", nrng)
-    _write(g_funda, out_dir, "comp_g_funda")
-    g_fundq = _apply_null_patterns(gen_comp_g_fundq(reg, rng), "comp_g_fundq", nrng)
-    _write(g_fundq, out_dir, "comp_g_fundq")
-    _write(gen_ccm_lnkhist(reg, nrng), out_dir, "crsp_ccmxpf_lnkhist")
 
     world_msf = gen_world_msf(reg, rng, msf, nrng)
     _write(world_msf, out_dir, "world_msf")
     world_dsf = gen_world_dsf(reg, rng, dsf, nrng)
     _write(world_dsf, out_dir, "world_dsf")
-    _write(gen_world_data(reg, rng, world_msf, nrng), out_dir, "world_data")
-    _write(gen_market_returns(world_msf), out_dir, "market_returns")
-    _write(gen_market_returns_daily(world_dsf), out_dir, "market_returns_daily")
-    _write(gen_fx1(rng), out_dir, "__fx1")
-    _write(gen_acc_std_ann(funda, g_funda), out_dir, "acc_std_ann")
+    acc_std_ann = gen_acc_std_ann(funda, g_funda)
+    _write(acc_std_ann, out_dir, "acc_std_ann")
+    _write(gen_achars_world(acc_std_ann), out_dir, "achars_world")
+
+    # HXZ inputs, from their own streams so the FF inputs above do not depend on them.
+    hrng = np.random.default_rng(seed + 2)
+    _write(funda, out_dir, "comp_funda")
+    _write(g_funda, out_dir, "comp_g_funda")
+    fundq = gen_comp_fundq(reg, hrng)
+    _write(fundq, out_dir, "comp_fundq")
     _write(gen_acc_std_qtr(fundq), out_dir, "acc_std_qtr")
+    _write(gen_ccm_lnkhist(reg, np.random.default_rng(seed + 3)), out_dir, "crsp_ccmxpf_lnkhist")
+    _write(gen_crsp_stksecurityinfohist(reg), out_dir, "crsp_stksecurityinfohist")
 
 
 def main() -> None:

@@ -74,8 +74,8 @@ def get_fx_cad_backfill_path() -> Path:
 
 
 def get_ff_tracking_stocks_path() -> Path:
-    """Return the path to the bundled list of US tracking stocks, which FF leave out of
-    their sorts."""
+    """Return the path to the bundled list of US tracking stocks, which the HXZ firm map
+    keeps apart from their parent company."""
     return _resource_path("ff_tracking_stocks.csv")
 
 

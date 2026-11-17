@@ -53,7 +53,7 @@ def _firm_map(rows: list[tuple[int, int, bool, bool]]) -> pl.DataFrame:
 def _hxz_nyse_breaks(df, specs):
     """Test convenience: US NYSE-pool wrapper over country_breakpoints."""
     return country_breakpoints(
-        df, specs, group_keys=["date"], pool=(pl.col("exchcd") == 1) & pl.col("elig")
+        df, specs, group_keys=["date"], pool=(pl.col("exchcd") == 1) & pl.col("elig"), min_stocks=1
     )
 
 

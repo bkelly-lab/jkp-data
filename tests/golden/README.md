@@ -1,8 +1,11 @@
-# Golden-fixture tests
+# FF golden-fixture tests
 
-Two-layer protection for the factor-model builders (currently `gen_ff_data`
-and `gen_hxz_data`; the other factor models add their own golden tests as
-they land):
+This file covers the golden suite of the Fama-French factor builder
+(`gen_ff_data`): `generate_ff_golden.py`, `test_gen_ff_data_golden.py`,
+`generate_synthetic_wrds.py` and `fixtures/ff/`. The other golden tests in this
+directory have their own generators and fixtures.
+
+Two-layer protection:
 
 - **Unit tests** (`tests/unit/test_gen_*.py`) pin stage-helper contracts on
   synthetic Polars frames so the internals can be refactored freely.
@@ -31,16 +34,17 @@ reverse-engineered to the underlying source."
 
 ## What's committed
 
-- `fixtures/ff/`, `fixtures/hxz/` — golden output parquets produced by
-  `gen_ff_data` and `gen_hxz_data` against the synthetic inputs.
+- `fixtures/ff/` — golden output parquets produced by `gen_ff_data` against
+  the synthetic inputs.
 
 ## Test framing
 
 Golden tests are a **regression guard with numerical tolerance**. They
 confirm the builders reproduce a fixed output from the fixed synthetic
 input within `rtol=1e-6, atol=1e-10` (see
-`_golden_helpers.compare_factor_parquet`). Key columns (`excntry`/`eom`,
-`excntry`/`date`, `id`/`eom`) match exactly. They do NOT validate the
+`_golden_helpers.compare_factor_parquet`). Key columns (`excntry`/`eom` for
+`ff_factors_monthly.parquet`, `excntry`/`date` for `ff_factors_daily.parquet`)
+match exactly. They do NOT validate the
 factors against real-world returns.
 
 ## Workflow
@@ -49,7 +53,7 @@ factors against real-world returns.
 
 The `synthetic_wrds_dir` session fixture (`conftest.py`) calls
 `write_synthetic_wrds` once into a pytest temp directory. To inspect the
-17 parquets:
+parquets:
 
 ```bash
 uv sync --group test
@@ -59,7 +63,7 @@ uv run python -m tests.golden.generate_synthetic_wrds --out /tmp/synthetic_wrds
 The generator is deterministic (seed = 42; nulls come from a separate RNG).
 
 Nulls are sampled from `synthetic_null_patterns.json`: for each table (and, for
-`world_msf` / `world_dsf` / `world_data`, for CRSP-sourced and ex-US rows separately) the
+`world_msf` / `world_dsf`, for CRSP-sourced and ex-US rows separately) the
 share of rows with each pattern of null columns, measured on the real tables for 2000-2015.
 The file holds frequencies only, no values or identifiers; patterns seen in fewer than 100
 real rows are dropped. Firm counts (`US_EXCH_COUNTS`, `ROW_FIRMS`) are set so the
@@ -70,7 +74,6 @@ CRSP-sourced share of `world_msf` and the North America (US + Canada) share of
 
 ```bash
 uv run python -m tests.golden.generate_ff_golden
-uv run python -m tests.golden.generate_hxz_golden
 ```
 
 Commit the updated golden parquets in the same change that touches the
@@ -80,8 +83,7 @@ shifts.
 ### Run the golden tests
 
 ```bash
-uv run pytest tests/golden/test_gen_ff_data_golden.py \
-              tests/golden/test_gen_hxz_data_golden.py -v
+uv run pytest tests/golden/test_gen_ff_data_golden.py -v
 ```
 
 The `--regen-golden` flag swaps the golden parquets with the freshly-built

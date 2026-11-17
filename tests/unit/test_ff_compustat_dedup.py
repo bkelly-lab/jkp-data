@@ -1,17 +1,15 @@
 """
-Unit tests for the fiscal-year-change dedup in the FF Compustat loaders.
+Unit tests for the FF fiscal records.
 
 A firm that moves its fiscal-year-end reports two `datadate` in one calendar
-year. Before the fix, `be/op/inv` were computed over the raw datadate sequence
-and the loaders then kept the latest datadate per (gvkey/permno, year) — so the
-`inv` lag (`at.shift(1)`, gated on `fy_gap == 1`) spanned the sub-annual stub,
-nulling `inv` on the surviving row. The loaders now collapse to one row per
-(gvkey, year) at the source (latest datadate) BEFORE computing `inv`, which both
-removes the downstream `(id, eom)` fan-out and recovers the annual `inv`.
+year. select_ff_fiscal_records keeps one JKP record per (gvkey, year), the latest
+datadate, which removes the downstream `(id, eom)` fan-out. BE, OP and INV are
+JKP's values at the kept record.
 
 Covers:
-  - _ff_load_funda_global     (ROW per-source collapse)
-  - ff_load_compustat_us      (US collapse + inv recovery + BE ladder)
+  - select_ff_fiscal_records   (one record per year)
+  - link_accounting_to_securities      (every security -> gvkey through world_msf; US CRSP early links)
+  - load_jkp_annual_accounting           (FF OP definition, at_gr1 from achars_world)
 """
 
 from __future__ import annotations
@@ -21,329 +19,220 @@ from datetime import date
 import polars as pl
 
 from jkp.data.aux_functions import (
-    _ff_load_funda_global,
-    _ff_us_accounting,
-    ff_load_compustat_us,
-    ff_load_world_compustat,
+    link_accounting_to_securities,
+    load_jkp_annual_accounting,
+    select_ff_fiscal_records,
 )
 
-# Every float column either loader casts, defaulted to None so callers can
-# override only what a test needs.
-_FLOAT_COLS = [
-    "pstk",
-    "seq",
-    "ceq",
-    "lt",
-    "txditc",
-    "txdb",
-    "revt",
-    "sale",
-    "cogs",
-    "xsga",
-    "xopr",
-    "xint",
-    "ebitda",
-    "oibdp",
-    "at",
-    "pstkrv",
-    "pstkl",
-    "itcb",
-    "mib",
-    "mibt",
-    "mibn",
-]
 
-
-def _funda_row(gvkey, datadate, at_, *, indl, **over):
-    """One synthetic comp_funda row. `indl` selects NA-style (INDL/STD/D) vs
-    Global-style (INDL/HIST_STD/I) filter-passing values."""
-    row = dict.fromkeys(_FLOAT_COLS)
-    row.update(
-        gvkey=gvkey,
-        datadate=datadate,
-        curcd="USD",
-        indfmt="INDL",
-        datafmt="STD" if indl else "HIST_STD",
-        popsrc="D" if indl else "I",
-        consol="C",
-        # be = seq + txditc - ps (ps=pstk here); keep positive and finite.
-        seq=at_ * 0.5,
-        txditc=0.0,
-        pstk=0.0,
-        at=at_,
+def test_select_ff_fiscal_records_latest_record_per_year():
+    # A fiscal-year-end change gives two 2019 records; the latest (12-31) is kept.
+    # A record with no BE, OP or INV drops before the pick, so 002 keeps its March
+    # 2020 record. BE <= 0 (be_x null, seq_x reported) becomes 0; missing inputs
+    # (seq_x null) stay null.
+    jkp_acc = pl.DataFrame(
+        {
+            "gvkey": ["001"] * 4 + ["002"] * 2 + ["003", "004"],
+            "datadate": [
+                date(2018, 12, 31),
+                date(2019, 6, 30),
+                date(2019, 12, 31),
+                date(2020, 12, 31),
+                date(2020, 3, 31),
+                date(2020, 12, 31),
+                date(2020, 12, 31),
+                date(2020, 12, 31),
+            ],
+            "be_x": [1.0, 2.0, 3.0, 4.0, 5.0, None, None, None],
+            "seq_x": [1.0, 2.0, 3.0, 4.0, 5.0, None, -3.0, None],
+            "op": [None] * 7 + [0.2],
+            "at_gr1": [None] * 8,
+        },
+        schema_overrides=dict.fromkeys(["be_x", "seq_x", "op", "at_gr1"], pl.Float64),
     )
-    row.update(over)
-    return row
-
-
-def _write_funda(path, rows):
-    pl.DataFrame(rows).with_columns(
-        pl.col("datadate").cast(pl.Date),
-        *[pl.col(c).cast(pl.Float64) for c in _FLOAT_COLS],
-    ).write_parquet(path)
-
-
-# Fiscal-year-change firm: two datadate in 2019 (06-30 stub + 12-31), plus a
-# clean prior year. at grows 100 -> 120 across the *annual* boundary.
-def _fiscal_change_rows(gvkey, *, indl):
-    return [
-        _funda_row(gvkey, date(2018, 12, 31), 100.0, indl=indl),
-        _funda_row(gvkey, date(2019, 6, 30), 110.0, indl=indl),  # stub, must drop
-        _funda_row(gvkey, date(2019, 12, 31), 120.0, indl=indl),
+    out = select_ff_fiscal_records(jkp_acc)
+    assert out.select("gvkey", "year", "be").rows() == [
+        ("001", 2018, 1.0),
+        ("001", 2019, 3.0),
+        ("001", 2020, 4.0),
+        ("002", 2020, 5.0),
+        ("003", 2020, 0.0),
+        ("004", 2020, None),
     ]
 
 
 # =============================================================================
-# ROW path
+# link_accounting_to_securities links a security to its fiscal records
+# through the gvkey on the security's June row in world_msf.
 # =============================================================================
 
 
-def test_ff_load_funda_global_collapses_fiscal_change(test_paths):
-    _write_funda(
-        test_paths.raw_tables_dir / "comp_g_funda.parquet", _fiscal_change_rows("001", indl=False)
+def _comp(rows):
+    """rows: (gvkey, fiscal year, be, op, inv) with a December 31 fiscal year-end."""
+    return pl.DataFrame(
+        [(g, date(y, 12, 31), y, be, op, inv) for g, y, be, op, inv in rows],
+        schema={
+            "gvkey": pl.String,
+            "datadate": pl.Date,
+            "year": pl.Int32,
+            "be": pl.Float64,
+            "op": pl.Float64,
+            "inv": pl.Float64,
+        },
+        orient="row",
     )
 
-    out = _ff_load_funda_global(test_paths).collect()
 
-    # One row per (gvkey, year); the 2019 stub (06-30) is dropped for 12-31.
-    assert out.height == 2
-    rows_2019 = out.filter(pl.col("year") == 2019)
-    assert rows_2019.height == 1
-    assert rows_2019["datadate"].item() == date(2019, 12, 31)
-
-
-def test_ff_load_funda_global_indfmt_rule(test_paths):
-    rows = [
-        _funda_row("001", date(2018, 12, 31), 100.0, indl=False),
-        _funda_row("001", date(2018, 12, 31), 999.0, indl=False, indfmt="FS"),
-        _funda_row("002", date(2018, 12, 31), 100.0, indl=False, indfmt="FS"),
-        _funda_row("002", date(2018, 12, 31), 100.0, indl=False, indfmt="FS"),
-    ]
-    _write_funda(test_paths.raw_tables_dir / "comp_g_funda.parquet", rows)
-
-    out = _ff_load_funda_global(test_paths).collect().sort("gvkey")
-
-    # INDL wins over FS; a date reported only in FS is kept (#329's rule).
-    assert out.select("gvkey", "at").rows() == [("001", 100.0), ("002", 100.0)]
-
-
-# =============================================================================
-# US path
-# =============================================================================
-
-
-def _write_lnkhist(path, gvkey, permno):
+def _write_us_msf(test_paths, rows):
+    """rows: (permno, eom, gvkey) for US CRSP securities in world_msf."""
     pl.DataFrame(
-        {
-            "gvkey": [gvkey],
-            "lpermno": [permno],
-            "linkprim": ["P"],
-            "linktype": ["LC"],
-            "linkdt": [date(1990, 1, 1)],
-            "linkenddt": [None],
-        }
-    ).with_columns(
-        pl.col("linkdt").cast(pl.Date),
-        pl.col("linkenddt").cast(pl.Date),
-    ).write_parquet(path)
-
-
-def test_ff_load_compustat_us_collapses_and_recovers_inv(test_paths):
-    _write_funda(
-        test_paths.raw_tables_dir / "comp_funda.parquet", _fiscal_change_rows("001", indl=True)
+        rows, schema={"id": pl.Int64, "eom": pl.Date, "gvkey": pl.String}, orient="row"
+    ).with_columns(excntry=pl.lit("USA"), source_crsp=pl.lit(1)).write_parquet(
+        test_paths.interim_dir / "world_msf.parquet"
     )
-    _write_lnkhist(test_paths.raw_tables_dir / "crsp_ccmxpf_lnkhist.parquet", "001", 10001)
-
-    out = ff_load_compustat_us(test_paths, _ff_us_accounting(test_paths, True).collect(), ff5=True)
-
-    # Unique per (permno, year) — no fiscal-change fan-out.
-    keyed = out.select("permno", "year")
-    assert keyed.height == keyed.unique().height
-
-    inv_2019 = out.filter(pl.col("year") == 2019)["inv"].item()
-    assert inv_2019 is not None
-    assert abs(inv_2019 - 0.20) < 1e-9
 
 
-# =============================================================================
-# US BE ladder: SHE = coalesce(seq, ceq + pstk, at - lt)
-# (French data library / DFF 2000: "the value reported by Moody's or
-# Compustat, if it is available. If not, ... the book value of common equity
-# plus the par value of preferred stock, or the book value of assets minus
-# total liabilities (in that order)")
-# =============================================================================
+def test_ff_link_accounting_through_june_gvkey(test_paths):
+    # The June 2020 row links fiscal 2019, the June 2021 row fiscal 2020; fiscal
+    # 2018 has no June 2019 row and stays unlinked.
+    _write_us_msf(
+        test_paths,
+        [(10001, date(2020, 6, 30), "001"), (10001, date(2021, 6, 30), "001")],
+    )
+    comp = _comp([("001", y, 50.0 + y - 2018, 0.1, 0.2) for y in (2018, 2019, 2020)])
+    out = link_accounting_to_securities(test_paths, comp)
+    assert out.select("id", "year", "be").rows() == [(10001, 2019, 51.0), (10001, 2020, 52.0)]
 
 
-class TestUsBeLadder:
-    @staticmethod
-    def _be(test_paths, **over):
-        """BE from a single 2019 funda row with the given overrides.
-
-        _funda_row defaults: seq = at/2, pstk = 0, txditc = 0 (and the
-        FASB-109 gate zeroes txditc for years >= 1993 anyway), so
-        ps = coalesce(pstkrv, pstkl, pstk, 0) = pstk.
-        """
-        row = _funda_row("001", date(2019, 12, 31), 100.0, indl=True, **over)
-        _write_funda(test_paths.raw_tables_dir / "comp_funda.parquet", [row])
-        _write_lnkhist(test_paths.raw_tables_dir / "crsp_ccmxpf_lnkhist.parquet", "001", 10001)
-        out = ff_load_compustat_us(
-            test_paths, _ff_us_accounting(test_paths, True).collect(), ff5=True
-        )
-        assert out.height == 1
-        return out
-
-    def test_ceq_pstk_rung(self, test_paths):
-        # she = ceq + pstk = 45; be = she - ps = she - pstk = ceq = 40.
-        out = self._be(test_paths, seq=None, ceq=40.0, pstk=5.0, lt=30.0)
-        assert abs(out["be"][0] - 40.0) < 1e-12
-
-    def test_at_lt_rung(self, test_paths):
-        out = self._be(test_paths, seq=None, ceq=None, pstk=None, lt=30.0)
-        assert abs(out["be"][0] - 70.0) < 1e-12  # at(100) - lt(30)
-
-    def test_null_pstk_falls_to_at_lt(self, test_paths):
-        # SAS sum semantics: ceq + null pstk -> null rung -> at - lt, not ceq.
-        out = self._be(test_paths, seq=None, ceq=40.0, pstk=None, lt=30.0)
-        assert abs(out["be"][0] - 70.0) < 1e-12
-
-    def test_all_rungs_null_be_null(self, test_paths):
-        out = self._be(test_paths, seq=None, ceq=None, pstk=None, at=None, lt=None)
-        assert out["be"][0] is None
-
-    def test_negative_ladder_be_nulled(self, test_paths):
-        out = self._be(test_paths, seq=None, ceq=None, pstk=None, lt=170.0)
-        assert out["be"][0] is None  # at(100) - lt(170) < 0
-
-    def test_seq_dominates(self, test_paths):
-        out = self._be(test_paths, seq=50.0, ceq=40.0, lt=30.0)
-        assert abs(out["be"][0] - 50.0) < 1e-12
-
-    def test_op_computed_on_ladder_be(self, test_paths):
-        # be = at - lt = 70; op = (revt - cogs) / be = 15 / 70.
-        out = self._be(test_paths, seq=None, ceq=None, pstk=None, lt=30.0, revt=20.0, cogs=5.0)
-        assert abs(out["op"][0] - 15.0 / 70.0) < 1e-12
-
-    def test_op_denominator_uses_total_minority_interest(self, test_paths):
-        # be = seq = 50; mibt (total) wins over mib (redeemable only)
-        out = self._be(test_paths, revt=20.0, cogs=5.0, mib=2.0, mibn=8.0, mibt=10.0)
-        assert abs(out["op"][0] - 15.0 / 60.0) < 1e-12
-
-    def test_op_denominator_sums_parts_when_mibt_missing(self, test_paths):
-        out = self._be(test_paths, revt=20.0, cogs=5.0, mib=2.0, mibn=8.0)
-        assert abs(out["op"][0] - 15.0 / 60.0) < 1e-12
-        # no minority-interest fields at all -> denominator is BE alone
-        out = self._be(test_paths, revt=20.0, cogs=5.0)
-        assert abs(out["op"][0] - 15.0 / 50.0) < 1e-12
-
-
-# =============================================================================
-# CCM backfill rescue (FF_CCM_BACKDATE_*): June 1963-66 formations may use
-# fiscal rows that predate the permno's first link window (Compustat added
-# ~200 small firms/yr around 1964-66 and backfilled fy1962-64; CCM stamps
-# linkdt at coverage start, so the standard window filter rejects exactly
-# the rows French's portfolios include).
-# =============================================================================
-
-
-def _write_lnkhist_rows(path, rows):
-    """rows: list of (gvkey, permno, linkdt) — P/LC links, open-ended."""
+def test_ff_link_accounting_ex_us_security_links_through_june_gvkey(test_paths):
+    # A source_crsp 0 security links through its June-row gvkey like a CRSP one, but
+    # gets no early link: its June 1963 row has no gvkey, so fiscal 1962 stays unlinked.
     pl.DataFrame(
-        {
-            "gvkey": [r[0] for r in rows],
-            "lpermno": [r[1] for r in rows],
-            "linkprim": ["P"] * len(rows),
-            "linktype": ["LC"] * len(rows),
-            "linkdt": [r[2] for r in rows],
-            "linkenddt": [None] * len(rows),
-        }
-    ).with_columns(
-        pl.col("linkdt").cast(pl.Date),
-        pl.col("linkenddt").cast(pl.Date),
-    ).write_parquet(path)
+        [
+            (20001, date(2020, 6, 30), "001"),
+            (20002, date(1963, 6, 30), None),
+            (20002, date(1965, 1, 31), "002"),
+        ],
+        schema={"id": pl.Int64, "eom": pl.Date, "gvkey": pl.String},
+        orient="row",
+    ).with_columns(excntry=pl.lit("GBR"), source_crsp=pl.lit(0)).write_parquet(
+        test_paths.interim_dir / "world_msf.parquet"
+    )
+    comp = _comp([("001", 2019, 50.0, 0.1, 0.2), ("002", 1962, 70.0, None, None)])
+    out = link_accounting_to_securities(test_paths, comp)
+    assert out.select("id", "year", "gvkey", "be").rows() == [(20001, 2019, "001", 50.0)]
 
 
-class TestCcmBackdateRescue:
+def test_ff_link_accounting_june_row_without_gvkey(test_paths):
+    # Outside the early-link years, a June row without a gvkey links nothing.
+    _write_us_msf(
+        test_paths,
+        [(10001, date(2020, 6, 30), None), (10001, date(2020, 7, 31), "001")],
+    )
+    assert (
+        link_accounting_to_securities(test_paths, _comp([("001", 2019, 50.0, None, None)])).height
+        == 0
+    )
+
+
+def test_ff_link_accounting_record_without_jkp_values_dropped(test_paths):
+    # JKP has no be_x, ope_x or at_gr1 for the record, so it leaves the fiscal
+    # records and the US sorts.
+    _write_acc_std_ann(
+        test_paths.interim_dir / "acc_std_ann.parquet", [("001", None, None, None, None, None)]
+    )
+    _write_achars_world(test_paths.interim_dir / "achars_world.parquet", [])
+    _write_us_msf(test_paths, [(10001, date(2020, 6, 30), "001")])
+    comp = select_ff_fiscal_records(load_jkp_annual_accounting(test_paths))
+    assert link_accounting_to_securities(test_paths, comp).height == 0
+
+
+class TestEarlyLinks:
+    """June 1963-66 formations (FF_CCM_BACKDATE_*): Compustat backfilled fy1962-64
+    statements for firms whose gvkey link starts years later."""
+
     @staticmethod
-    def _run(test_paths, funda_rows, lnk_rows):
-        _write_funda(test_paths.raw_tables_dir / "comp_funda.parquet", funda_rows)
-        _write_lnkhist_rows(test_paths.raw_tables_dir / "crsp_ccmxpf_lnkhist.parquet", lnk_rows)
-        return ff_load_compustat_us(
-            test_paths, _ff_us_accounting(test_paths, True).collect(), ff5=True
+    def _run(test_paths, fiscal_year, gvkey, msf_rows):
+        _write_us_msf(test_paths, msf_rows)
+        return link_accounting_to_securities(
+            test_paths, _comp([(gvkey, fiscal_year, 50.0, None, None)])
         )
 
-    def test_backfilled_year_rescued(self, test_paths):
-        # fy1962 -> jun_end 1963-06-30, inside [1963, 1966]; link starts
-        # 1965-01-01 (permno's first, within 5y of the formation).
+    def test_backfilled_year_linked(self, test_paths):
+        # fy1962 feeds June 1963; the permno's first gvkey starts January 1965.
         out = self._run(
             test_paths,
-            [_funda_row("001", date(1962, 12, 31), 100.0, indl=True)],
-            [("001", 10001, date(1965, 1, 1))],
+            1962,
+            "001",
+            [(10001, date(1963, 6, 30), None), (10001, date(1965, 1, 31), "001")],
         )
-        assert out.filter((pl.col("permno") == 10001) & (pl.col("year") == 1962)).height == 1
+        assert out.select("id", "year", "gvkey").rows() == [(10001, 1962, "001")]
 
-    def test_no_rescue_after_gate(self, test_paths):
-        # fy1970 -> jun_end 1971-06-30 > THROUGH: standard window only.
+    def test_no_early_link_after_gate(self, test_paths):
+        # fy1970 feeds June 1971, after FF_CCM_BACKDATE_THROUGH.
         out = self._run(
             test_paths,
-            [_funda_row("001", date(1970, 12, 31), 100.0, indl=True)],
-            [("001", 10001, date(1973, 1, 1))],
+            1970,
+            "001",
+            [(10001, date(1971, 6, 30), None), (10001, date(1973, 1, 31), "001")],
         )
         assert out.height == 0
 
-    def test_no_rescue_before_gate(self, test_paths):
-        # fy1960 -> jun_end 1961-06-30 < FROM.
+    def test_no_early_link_before_gate(self, test_paths):
+        # fy1960 feeds June 1961, before FF_CCM_BACKDATE_FROM.
         out = self._run(
             test_paths,
-            [_funda_row("001", date(1960, 12, 31), 100.0, indl=True)],
-            [("001", 10001, date(1963, 1, 1))],
+            1960,
+            "001",
+            [(10001, date(1961, 6, 30), None), (10001, date(1963, 1, 31), "001")],
         )
         assert out.height == 0
 
     def test_distance_cap(self, test_paths):
-        # Link 1990 claiming fy1962: > MAX_YEARS after the formation.
+        # A first gvkey in 1990 is more than FF_CCM_BACKDATE_MAX_YEARS after June 1963.
         out = self._run(
             test_paths,
-            [_funda_row("001", date(1962, 12, 31), 100.0, indl=True)],
-            [("001", 10001, date(1990, 1, 1))],
+            1962,
+            "001",
+            [(10001, date(1963, 6, 30), None), (10001, date(1990, 1, 31), "001")],
         )
         assert out.height == 0
 
-    def test_first_link_guard(self, test_paths):
-        # permno's first link belongs to another gvkey (1955): the 1965 link
-        # is not first -> no rescue (recycled-permno protection).
+    def test_first_gvkey_before_formation_not_used(self, test_paths):
+        # The permno's first gvkey (001, 1955-60) predates the formation: an ended
+        # link, not a late one, so gvkey 002's record from 1965 on is not linked.
         out = self._run(
             test_paths,
-            [_funda_row("002", date(1962, 12, 31), 100.0, indl=True)],
-            [("001", 10001, date(1955, 1, 1)), ("002", 10001, date(1965, 1, 1))],
-        )
-        assert out.height == 0
-
-    def test_in_window_beats_backdated(self, test_paths):
-        # Two gvkeys with fy1962 rows for one permno: gvkey 001 in-window
-        # (first link, 1955), gvkey 002 backdated. Dedup keeps the in-window
-        # match. (002 also fails the first-link guard; the sort-priority is
-        # belt-and-braces.)
-        out = self._run(
-            test_paths,
+            1962,
+            "002",
             [
-                _funda_row("001", date(1962, 12, 31), 100.0, indl=True),
-                _funda_row("002", date(1962, 12, 31), 200.0, indl=True),
+                (10001, date(1955, 1, 31), "001"),
+                (10001, date(1963, 6, 30), None),
+                (10001, date(1965, 1, 31), "002"),
             ],
-            [("001", 10001, date(1955, 1, 1)), ("002", 10001, date(1965, 1, 1))],
         )
-        rows = out.filter((pl.col("permno") == 10001) & (pl.col("year") == 1962))
-        assert rows.height == 1
-        assert rows["gvkey"][0] == "001"
+        assert out.height == 0
+
+    def test_june_gvkey_wins(self, test_paths):
+        # The June row has a gvkey: it links, and no early link is looked for.
+        _write_us_msf(
+            test_paths,
+            [(10001, date(1963, 6, 30), "001"), (10001, date(1965, 1, 31), "002")],
+        )
+        comp = _comp([("001", 1962, 50.0, None, None), ("002", 1962, 70.0, None, None)])
+        out = link_accounting_to_securities(test_paths, comp)
+        assert out.select("id", "year", "gvkey").rows() == [(10001, 1962, "001")]
 
 
 # =============================================================================
-# ROW FF OP: (ebitda_x - coalesce(xint, 0)) / (be_x + coalesce(mibt, mib + mibn))
-# from jkp's standardized panel (acc_std_ann), mirroring the US construction.
+# JKP's annual accounting for the FF loaders (load_jkp_annual_accounting):
+# op = ope_x / (be_x + coalesce(mibt, mib + mibn)), at_gr1 from achars_world.
 # =============================================================================
 
 
 def _write_acc_std_ann(path, rows):
-    """rows: (gvkey, be_x, ebitda_x, xint, mib, mibt, mibn) on a 2019-12-31 report row."""
+    """rows: (gvkey, be_x, ope_x, mib, mibt, mibn) on a 2019-12-31 report row;
+    seq_x = be_x."""
     pl.DataFrame(
         {
             "gvkey": [r[0] for r in rows],
@@ -351,43 +240,69 @@ def _write_acc_std_ann(path, rows):
             "datadate": [date(2019, 12, 31)] * len(rows),
             "source": ["GLOBAL"] * len(rows),
             "be_x": [r[1] for r in rows],
-            "ebitda_x": [r[2] for r in rows],
-            "xint": [r[3] for r in rows],
-            "mib": [r[4] for r in rows],
-            "mibt": [r[5] for r in rows],
-            "mibn": [r[6] for r in rows],
-            "at_x": [100.0] * len(rows),
-            "ni_x": [1.0] * len(rows),
+            "seq_x": [r[1] for r in rows],
+            "ope_x": [r[2] for r in rows],
+            "mib": [r[3] for r in rows],
+            "mibt": [r[4] for r in rows],
+            "mibn": [r[5] for r in rows],
         },
         schema_overrides=dict.fromkeys(
-            ["be_x", "ebitda_x", "xint", "mib", "mibt", "mibn"], pl.Float64
+            ["be_x", "seq_x", "ope_x", "mib", "mibt", "mibn"], pl.Float64
         ),
     ).write_parquet(path)
 
 
-def test_ff_load_world_compustat_op_definition(test_paths):
-    gvkeys = ["101", "102", "103", "104", "105"]
-    _write_funda(
-        test_paths.raw_tables_dir / "comp_g_funda.parquet",
-        [_funda_row(g, date(2019, 12, 31), 100.0, indl=False) for g in gvkeys],
-    )
-    _write_funda(
-        test_paths.raw_tables_dir / "comp_funda.parquet",
-        [_funda_row("999", date(2019, 12, 31), 100.0, indl=True)],
-    )
+def _write_achars_world(path, rows):
+    """rows: (gvkey, datadate, public_date, at_gr1)."""
+    pl.DataFrame(
+        rows,
+        schema={
+            "gvkey": pl.String,
+            "datadate": pl.Date,
+            "public_date": pl.Date,
+            "at_gr1": pl.Float64,
+        },
+        orient="row",
+    ).write_parquet(path)
+
+
+def test_select_ff_fiscal_records_op_definition(test_paths):
     _write_acc_std_ann(
         test_paths.interim_dir / "acc_std_ann.parquet",
         [
-            ("101", 50.0, 15.0, None, None, None, None),  # xint missing -> 0
-            ("102", 50.0, 15.0, 5.0, 2.0, 10.0, 8.0),  # mibt wins
-            ("103", 50.0, 15.0, 5.0, 2.0, None, 8.0),  # mib + mibn
-            ("104", 50.0, 15.0, 5.0, None, None, None),  # no minority interest
-            ("105", -5.0, 15.0, 5.0, None, None, None),  # non-positive BE -> null
+            ("101", 50.0, None, None, None, None),  # ope_x missing -> null
+            ("102", 50.0, 10.0, 2.0, 10.0, 8.0),  # mibt wins
+            ("103", 50.0, 10.0, 2.0, None, 8.0),  # mib + mibn
+            ("104", 50.0, 10.0, None, None, None),  # no minority interest
+            ("105", None, 10.0, None, None, None),  # BE <= 0 (be_x null upstream) -> null
         ],
     )
-    op = dict(ff_load_world_compustat(test_paths).select("gvkey", "op").iter_rows())
-    assert abs(op["101"] - 15.0 / 50.0) < 1e-12
+    _write_achars_world(test_paths.interim_dir / "achars_world.parquet", [])
+    op = dict(
+        select_ff_fiscal_records(load_jkp_annual_accounting(test_paths))
+        .select("gvkey", "op")
+        .iter_rows()
+    )
+    assert op.get("101") is None
     assert abs(op["102"] - 10.0 / 60.0) < 1e-12
     assert abs(op["103"] - 10.0 / 60.0) < 1e-12
     assert abs(op["104"] - 10.0 / 50.0) < 1e-12
     assert op.get("105") is None
+
+
+def test_jkp_annual_acc_at_gr1_at_first_public_date(test_paths):
+    _write_acc_std_ann(
+        test_paths.interim_dir / "acc_std_ann.parquet",
+        [("101", 50.0, 10.0, None, None, None), ("102", 50.0, 10.0, None, None, None)],
+    )
+    fy = date(2019, 12, 31)
+    _write_achars_world(
+        test_paths.interim_dir / "achars_world.parquet",
+        [
+            ("101", fy, date(2020, 5, 31), 0.9),  # later month of the same record
+            ("101", fy, date(2020, 4, 30), 0.1),
+        ],
+    )
+    out = load_jkp_annual_accounting(test_paths).sort("gvkey")
+    # The first public_date's value; a record missing from achars_world gets null.
+    assert out.select("gvkey", "at_gr1").rows() == [("101", 0.1), ("102", None)]

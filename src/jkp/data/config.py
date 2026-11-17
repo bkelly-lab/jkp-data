@@ -248,73 +248,49 @@ ROLLING_DAILY_SPECS: list[tuple[str, int, list[str]]] = [
 # FF factor pipeline (gen_ff_data)
 # ============================================================================
 
-# ISO-3 code for the United States; sentinel for excntry-branched filters in
-# the unified FF pipeline (US-strict NYSE breakpoint pool, US-bypassed
-# min-stocks gates).
+# ISO-3 code for the United States; load_ff_universe uses it to keep the US out of
+# the main-sample branch, which covers the other countries.
 US_EXCNTRY = "USA"
 
-# Ex-US minimums of the factor builders (FF and HXZ): min firms per
-# (excntry, formation date) for breakpoints, and per (excntry, date, bucket) for
-# the VW legs. US bypassed.
+# Minimums of the factor builders: min firms per (excntry, formation date) for
+# breakpoints, and per (excntry, date, bucket) for the VW legs. FF applies them in
+# every country, HXZ outside the US.
 FACTOR_MIN_STOCKS_BP = 10
 FACTOR_MIN_STOCKS_PF = 3
 
-# CRSP -99.0 missing-return sentinel: treat as 0 return when compounding the
-# UMD prior-(2-12) signal, per FF convention.
-FF_MISSING_RET_CODE = -99.0
-FF_MISSING_RET_TOL = 1e-6
+# The June sorts of the FF builder (ff_sort_definitions keys): B/M, OP, INV.
+FF_JUNE_SORTS = ["bm", "op", "inv"]
 
-# UMD signal window lengths (trading days for daily, calendar months for monthly).
+# UMD signal window, in periods before the holding period t: the signal compounds the
+# returns from t-250 to t-21 (daily, trading days) and t-12 to t-2 (monthly). The daily
+# constants are the offsets of the opening price and the last return; the monthly ones
+# are one less (compute_ff_momentum_signal adds 1).
 FF_UMD_DAILY_SKIP = 21
 FF_UMD_DAILY_LOOKBACK = 251
 FF_UMD_MONTHLY_LOOKBACK = 12
 FF_UMD_MONTHLY_SKIP = 1
 
-# Non-US UMD halt tolerance: min rows in the momentum window (monthly t-12..t-2 =
-# 11 months; daily t-250..t-21 = 230 trading days). Compustat Global records a
-# halt as missing rows, not French's -99.0. Endpoints stay strict; US needs all.
-FF_UMD_ROW_MIN_MONTHS = 6
-FF_UMD_ROW_MIN_DAYS = 115
+# UMD minimum rows a stock needs in its momentum window (monthly t-12..t-2, daily
+# t-250..t-21), instead of a row in every period; a trading halt shows up as missing rows.
+FF_UMD_MIN_MONTHS = 6
+FF_UMD_MIN_DAYS = 115
 
-# DFF (Davis-Fama-French) hand-collected Moody's BE splice into the US FF path.
-# When True, union DFF BE (permno-keyed, bundled resource) with Compustat BE;
-# DFF fills (permno, formation year) cells Compustat lacks, extending SMB/HML
-# back to 1926-07 (and UMD to ~1927-01 via the longer CRSP panel). Per DFF
-# (2000) the two BE sets are disjoint by construction: "we collect book common
-# equity (BE) from 1925 to 1996 for all NYSE industrial firms that do not have
-# BE data on Compustat."
-FF_USE_DFF_BE = True
+# Longest gap a daily FF return may span (ret_lag_dif, calendar days); a longer
+# return is nulled. A monthly return may span one month.
+FF_RET_MAX_GAP_DAYS = 5
+# First year of book equity in the Davis-Fama-French Moody's file (load_dff_be).
+DFF_BE_FIRST_YEAR = 1926
 
-# Strict DFF (2000) replication gate: "beginning in 1954 we merge the
-# hand-collected data ... with the Compustat data". True drops Compustat BE
-# from formations before June FF_DFF_MERGE_YEAR prior to the union (pre-1954
-# Compustat rows are backfill French never used). Default False: union
-# whatever Compustat exists.
-FF_DFF_GATE_COMPUSTAT_PRE1954 = False
-FF_DFF_MERGE_YEAR = 1954
-
-# On a (permno, year) collision the BE value is coalesced DFF-first
-# (be = coalesce(dff.be, comp.be)) while the Compustat row keeps its
-# accounting fields: most collisions are Compustat rows with NULL BE (early
-# balance-sheet fields absent from the current vintage), and where both are
-# non-null the sources agree (median |log ratio| ~ 0).
-
-# CCM link types accepted by the factor builders, the same set the accounting
+# CCM link types accepted by the HXZ builder, the same set the accounting
 # stage uses (LC, LU, LS); LN/LX/LD links and non-L types are dropped.
 CCM_LINKTYPES = ["LC", "LU", "LS"]
 
-# CCM link-window backdating rescue for the early-1960s Compustat expansion.
-# Compustat added ~200 (mostly small) NYSE/AMEX firms per year around 1964-66
-# and backfilled their fy1962-64 statements; CCM stamps linkdt at coverage
-# start, so those fiscal years sit BEFORE the link window and the standard
-# linkdt <= June(t) filter rejects them. French uses them (his ME x OP
-# portfolio counts exceed ours by ~200/yr in 1963-65 and match from 1966;
-# diagnosed 2026-06: 208/206/192 of the misses are window-only failures with
-# a valid L*/P-C link and a fy(t-1) funda row, median linkdt 2.6y after the
-# formation). Rescue: for June formations in [FROM, THROUGH], accept a link
-# whose linkdt is after the formation when it is the permno's first link and
-# starts within FF_CCM_BACKDATE_MAX_YEARS of the formation (kills recycled-
-# permno misattribution, e.g. a 2001 link claiming a 1963 row).
+# Early-link rule (link_accounting_to_securities): for June formations in
+# [FROM, THROUGH], a US CRSP security whose June row has no gvkey takes the permno's
+# first gvkey when it starts after the formation and within FF_CCM_BACKDATE_MAX_YEARS
+# of it (the cap stops a recycled permno from claiming an old record). Reason:
+# Compustat backfilled the statements of firms added in the mid-1960s for years
+# before their CCM link begins.
 FF_CCM_BACKDATE_FROM = 1963
 FF_CCM_BACKDATE_THROUGH = 1966
 FF_CCM_BACKDATE_MAX_YEARS = 5
