@@ -126,20 +126,25 @@ class TestHxzLoadPanel:
         assert out["me_lag1"].to_list() == [None, 10.0, None, None]
 
     def test_monthly_us_me_needs_a_last_trading_day_price(self, test_paths):
-        """February's price is from an earlier day: its ME and March's lag are null."""
+        """Security 1's February price is from an earlier day and security 2 has no
+        price date: their February ME (and 1's March lag) are null. The ex-US
+        security 101 keeps its ME."""
         _write_panel_inputs(
             test_paths,
             [
                 {"id": 1, "eom": _JAN, "me": 10.0, **self._NYSE},
                 {"id": 1, "eom": _FEB, "me": 20.0, "mthprcdt": date(2020, 2, 27), **self._NYSE},
                 {"id": 1, "eom": date(2020, 3, 31), "me": 30.0, **self._NYSE},
+                {"id": 2, "eom": _FEB, "me": 7.0, "mthprcdt": None, **self._NYSE},
+                {"id": 101, "eom": _FEB, "me": 5.0, "excntry": "GBR", "source_crsp": 0,
+                 "size_grp": "large"},
             ],
-        )
+        )  # fmt: skip
 
         out = hxz_load_panel(test_paths, "monthly").sort("id", "date")
 
-        assert out["me"].to_list() == [10.0, None, 30.0]
-        assert out["me_lag1"].to_list() == [None, 10.0, None]
+        assert out["me"].to_list() == [10.0, None, 30.0, None, 5.0]
+        assert out["me_lag1"].to_list() == [None, 10.0, None, None, None]
 
     def test_monthly_ret_is_null_when_it_spans_a_gap(self, test_paths):
         _write_panel_inputs(

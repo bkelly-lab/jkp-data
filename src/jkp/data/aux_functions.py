@@ -11152,15 +11152,21 @@ def hxz_load_panel(
     lag_ok = pl.lit(True)
     if freq == "monthly":
         lag_ok = _hxz_ym("date") - _hxz_ym("date").shift(1).over("sec") == 1
-        last_day = pl.scan_parquet(paths.raw_tables_dir / "crsp_msf_v2.parquet").select(
-            sec=pl.col("permno").cast(pl.Int64),
-            date=pl.col("mthcaldt").cast(pl.Date).dt.month_end(),
-            last_day=pl.col("mthprcdt").cast(pl.Date) == pl.col("mthcaldt").cast(pl.Date),
+        not_last_day = (
+            pl.scan_parquet(paths.raw_tables_dir / "crsp_msf_v2.parquet")
+            .filter(
+                (pl.col("mthprcdt").cast(pl.Date) != pl.col("mthcaldt").cast(pl.Date))
+                | pl.col("mthprcdt").is_null()
+            )
+            .select(
+                excntry=pl.lit(US_EXCNTRY),
+                sec=pl.col("permno").cast(pl.Int64),
+                date=pl.col("mthcaldt").cast(pl.Date).dt.month_end(),
+                stale=pl.lit(True),
+            )
         )
-        lf = lf.join(last_day, on=["sec", "date"], how="left").with_columns(
-            me=pl.when(
-                (pl.col("excntry") != US_EXCNTRY) | pl.col("last_day").fill_null(False)
-            ).then(pl.col("me"))
+        lf = lf.join(not_last_day, on=["excntry", "sec", "date"], how="left").with_columns(
+            me=pl.when(pl.col("stale").is_null()).then(pl.col("me"))
         )
     panel = lf.sort("sec", "date").select(
         "excntry",
@@ -11356,8 +11362,8 @@ def hxz_annual_characteristics(paths: DataPaths) -> pl.DataFrame:
         2) A CRSP security's I/A also needs a world_msf row at the previous fiscal
            year-end: a lag from before the security traded, such as a pre-IPO year,
            is no lag. This is a stricter version of the FF link, which needs the
-           security only at June and the record's own fiscal year-end; as there, the
-           gvkey may differ (a SPAC that becomes the operating company).
+           security at June (or, as a fallback, at the record's own fiscal year-end);
+           as there, the gvkey may differ (a SPAC that becomes the operating company).
         3) A CRSP class without its own record takes its permco's
            (_hxz_us_class_fill).
     Output:
@@ -11368,7 +11374,6 @@ def hxz_annual_characteristics(paths: DataPaths) -> pl.DataFrame:
         .select(
             pl.col("id").cast(pl.Int64),
             "eom",
-            gvkey=pl.col("gvkey").cast(pl.Utf8),
             firm=pl.when(pl.col("source_crsp") == 1).then(pl.col("permco")).cast(pl.Int64),
         )
         .collect()
@@ -11499,12 +11504,7 @@ def _hxz_classify_size_ia(
     # median also counts NYSE stocks without BE, including BE <= 0 (be_x null).
     us = size_ia_form.filter(pl.col("excntry") == US_EXCNTRY)
     nyse = pl.col("bp_pool")
-    size_pool = (
-        nyse
-        & ~pl.col("is_fin")
-        & (pl.col("be_a").is_null() | (pl.col("be_a") > 0))
-        & (pl.col("me") > 0)
-    )
+    size_pool = nyse & ~pl.col("is_fin") & (pl.col("me") > 0)
     us_breaks = country_breakpoints(
         us, specs[:1], group_keys=["date"], pool=size_pool, min_stocks=1
     ).join(
@@ -11685,8 +11685,8 @@ def gen_hxz_data(
           like the company's linked class. Hou, Xue and Zhang don't say how they
           link classes to Compustat; this fill is our choice. Returns come from
           JKP's world_msf/world_dsf, so they include CRSP's delisting return (-30%
-          where a bad delisting has none). ME is JKP's me, so unlike HXZ a price
-          not from the month's last trading day still gives an ME. A missing June
+          where a bad delisting has none). ME is JKP's me; monthly in the US, as in
+          HXZ, a price not from the month's last trading day gives no ME. A missing June
           ME leaves the stock out of the size and I/A sorts from July to June, and
           a missing ME at the end of month t-1 leaves it out of month t's
           returns.
