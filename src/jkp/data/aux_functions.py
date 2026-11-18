@@ -11118,41 +11118,6 @@ def _jkp_annual_roe(paths: DataPaths) -> pl.DataFrame:
     )
 
 
-def hxz_attach_siccd(paths: DataPaths, lf: pl.LazyFrame, date_col: str) -> pl.LazyFrame:
-    """Event-time join with stksecurityinfohist on permno where
-    secinfostartdt ≤ `date_col` ≤ secinfoenddt (null enddt = open-ended);
-    adds siccd + is_fin. When no window covers `date_col` (e.g. the delisting
-    month), the last SIC known by then is used; a permno with no window starting
-    by `date_col` keeps its panel row with null siccd/is_fin."""
-    sec = (
-        pl.scan_parquet(paths.raw_tables_dir / "crsp_stksecurityinfohist.parquet")
-        .select(pl.col("permno").cast(pl.Int64), "secinfostartdt", "secinfoenddt", "siccd")
-        .unique()
-    )
-    started = pl.col("secinfostartdt").is_not_null() & (
-        pl.col("secinfostartdt") <= pl.col(date_col)
-    )
-    in_window = started & (
-        pl.col("secinfoenddt").is_null() | (pl.col("secinfoenddt") >= pl.col(date_col))
-    )
-    # Tie-break: in-window rows first, then windows that started by date_col (the
-    # last known SIC), then newest secinfostartdt (latest re-classification), then
-    # siccd ASC for determinism.
-    return (
-        lf.join(sec, on="permno", how="left")
-        .with_columns(_in_win=in_window, _started=started)
-        .sort(
-            ["permno", date_col, "_in_win", "_started", "secinfostartdt", "siccd"],
-            descending=[False, False, True, True, True, False],
-            nulls_last=True,
-        )
-        .unique(subset=["permno", date_col], keep="first", maintain_order=True)
-        .with_columns(siccd=pl.when(pl.col("_started")).then(pl.col("siccd")).otherwise(None))
-        .with_columns(is_fin=pl.col("siccd").is_between(6000, 6999))
-        .drop("secinfostartdt", "secinfoenddt", "_in_win", "_started")
-    )
-
-
 def hxz_load_panel(
     paths: DataPaths, freq: Literal["monthly", "daily"], date_start: date | None = None
 ) -> pl.DataFrame:
@@ -11170,10 +11135,10 @@ def hxz_load_panel(
            month, null when it has no row there; daily, its previous row's ME. Ex US
            a row without ME leaves the panel.
         4) Monthly only, industry, which decides sort eligibility (the daily factors
-           take their portfolios from the monthly sorts). US: is_fin is SIC
-           6000-6999 on JKP's world_msf sic, else on CRSP's siccd (hxz_attach_siccd).
-           Elsewhere the first classification present: NAICS sector 52 or 53, else
-           SIC 6000-6999, else GICS sector 40 or 60; with none, non-financial.
+           take their portfolios from the monthly sorts), from JKP's world_msf. US:
+           is_fin is SIC 6000-6999. Elsewhere the first classification present: NAICS
+           sector 52 or 53, else SIC 6000-6999, else GICS sector 40 or 60. With no
+           code, non-financial.
     Output:
         Eager [excntry, id, date, ret, me, me_lag1, bp_pool], plus is_fin monthly.
     """
@@ -11203,22 +11168,19 @@ def hxz_load_panel(
         on=["id", "date"],
         how="left",
     )
-    us = pl.col("excntry") == US_EXCNTRY
-    us_rows = (
-        hxz_attach_siccd(paths, panel.filter(us).rename({"id": "permno"}), "date")
-        .rename({"permno": "id"})
-        .with_columns(is_fin=pl.coalesce(pl.col("sic").is_between(6000, 6999), "is_fin"))
-    )
-    other = panel.filter(~us).with_columns(
-        is_fin=pl.when(pl.col("naics").is_not_null())
+    is_fin = (
+        pl.when(pl.col("excntry") == US_EXCNTRY)
+        .then(pl.col("sic").is_between(6000, 6999))
+        .when(pl.col("naics").is_not_null())
         .then(pl.col("naics").cast(pl.Utf8).str.slice(0, 2).is_in(["52", "53"]))
         .when(pl.col("sic").is_not_null())
         .then(pl.col("sic").is_between(6000, 6999))
         .otherwise(pl.col("gics").cast(pl.Utf8).str.slice(0, 2).is_in(["40", "60"]))
         .fill_null(False)
     )
-    cols = ["excntry", "id", "date", "ret", "me", "me_lag1", "bp_pool", "is_fin"]
-    return pl.concat([us_rows.select(cols), other.select(cols)]).collect()
+    return panel.select(
+        "excntry", "id", "date", "ret", "me", "me_lag1", "bp_pool", is_fin=is_fin
+    ).collect()
 
 
 def hxz_load_fundq(paths: DataPaths) -> pl.DataFrame:

@@ -1,7 +1,7 @@
 """
 Unit tests for HXZ q-factor builder helpers in aux_functions.py.
 
-Covers Stage 1 (hxz_load_panel, hxz_attach_siccd), Stage 2
+Covers Stage 1 (hxz_load_panel), Stage 2
 (_jkp_quarterly_roe), the characteristic tables (hxz_annual_characteristics,
 hxz_roe_by_month, _hxz_us_class_fill), Stage 4 (_hxz_nyse_breaks, _hxz_country_breaks,
 _hxz_classify_size_ia, _hxz_classify_roe, hxz_classify_portfolios), Stage 5
@@ -26,7 +26,6 @@ from jkp.data.aux_functions import (
     _jkp_quarterly_roe,
     country_breakpoints,
     hxz_annual_characteristics,
-    hxz_attach_siccd,
     hxz_classify_portfolios,
     hxz_compute_factors,
     hxz_load_fundq,
@@ -71,179 +70,6 @@ def _hxz_country_breaks(df, specs):
 # ---------------------------------------------------------------------------
 
 
-class TestHxzAttachSiccd:
-    """Tests for hxz_attach_siccd: event-time SIC join and is_fin flag."""
-
-    def _write_sec_hist(self, test_paths, rows: list[dict]) -> None:
-        sec = pl.DataFrame(rows).with_columns(
-            pl.col("secinfostartdt", "secinfoenddt").cast(pl.Date)
-        )
-        p = test_paths.raw_tables_dir / "crsp_stksecurityinfohist.parquet"
-        sec.write_parquet(p)
-
-    def test_basic_join(self, test_paths):
-        """SIC is attached for matching date range."""
-        self._write_sec_hist(
-            test_paths,
-            [
-                {
-                    "permno": 1,
-                    "secinfostartdt": date(2000, 1, 1),
-                    "secinfoenddt": date(2025, 12, 31),
-                    "siccd": 3310,
-                }
-            ],
-        )
-        df = pl.DataFrame({"permno": [1], "obs_date": [date(2020, 6, 30)]}).lazy()
-        result = hxz_attach_siccd(test_paths, df, "obs_date").collect()
-        assert result["siccd"][0] == 3310
-        assert result["is_fin"][0] is False
-
-    def test_is_fin_flagged_for_sic_6000_to_6999(self, test_paths):
-        """is_fin=True for siccd in [6000, 6999]."""
-        self._write_sec_hist(
-            test_paths,
-            [
-                {
-                    "permno": 1,
-                    "secinfostartdt": date(2000, 1, 1),
-                    "secinfoenddt": date(2025, 12, 31),
-                    "siccd": 6200,
-                }
-            ],
-        )
-        df = pl.DataFrame({"permno": [1], "obs_date": [date(2020, 6, 30)]}).lazy()
-        result = hxz_attach_siccd(test_paths, df, "obs_date").collect()
-        assert result["is_fin"][0] is True
-
-    def test_is_fin_boundary_6000(self, test_paths):
-        """is_fin=True at the lower boundary siccd=6000."""
-        self._write_sec_hist(
-            test_paths,
-            [
-                {
-                    "permno": 1,
-                    "secinfostartdt": date(2000, 1, 1),
-                    "secinfoenddt": date(2025, 12, 31),
-                    "siccd": 6000,
-                }
-            ],
-        )
-        df = pl.DataFrame({"permno": [1], "obs_date": [date(2020, 6, 30)]}).lazy()
-        result = hxz_attach_siccd(test_paths, df, "obs_date").collect()
-        assert result["is_fin"][0] is True
-
-    def test_is_fin_boundary_6999(self, test_paths):
-        """is_fin=True at the upper boundary siccd=6999."""
-        self._write_sec_hist(
-            test_paths,
-            [
-                {
-                    "permno": 1,
-                    "secinfostartdt": date(2000, 1, 1),
-                    "secinfoenddt": date(2025, 12, 31),
-                    "siccd": 6999,
-                }
-            ],
-        )
-        df = pl.DataFrame({"permno": [1], "obs_date": [date(2020, 6, 30)]}).lazy()
-        result = hxz_attach_siccd(test_paths, df, "obs_date").collect()
-        assert result["is_fin"][0] is True
-
-    def test_date_outside_window_keeps_row_with_null_siccd(self, test_paths):
-        """When obs_date is before secinfostartdt (no covering window), the
-        panel row is kept with null siccd/is_fin rather than being dropped."""
-        self._write_sec_hist(
-            test_paths,
-            [
-                {
-                    "permno": 1,
-                    "secinfostartdt": date(2010, 1, 1),
-                    "secinfoenddt": date(2025, 12, 31),
-                    "siccd": 3310,
-                }
-            ],
-        )
-        df = pl.DataFrame({"permno": [1], "obs_date": [date(2005, 6, 30)]}).lazy()
-        result = hxz_attach_siccd(test_paths, df, "obs_date").collect()
-        assert len(result) == 1
-        assert result["siccd"][0] is None
-        assert result["is_fin"][0] is None
-
-    def test_overlapping_windows_picks_latest_start(self, test_paths):
-        """Tie-break: most recent secinfostartdt wins when two windows overlap."""
-        self._write_sec_hist(
-            test_paths,
-            [
-                {
-                    "permno": 1,
-                    "secinfostartdt": date(2000, 1, 1),
-                    "secinfoenddt": date(2025, 12, 31),
-                    "siccd": 3310,
-                },
-                {
-                    "permno": 1,
-                    "secinfostartdt": date(2015, 6, 1),
-                    "secinfoenddt": date(2025, 12, 31),
-                    "siccd": 6200,
-                },
-            ],
-        )
-        df = pl.DataFrame({"permno": [1], "obs_date": [date(2020, 6, 30)]}).lazy()
-        result = hxz_attach_siccd(test_paths, df, "obs_date").collect()
-        # 2015-06-01 > 2000-01-01, so siccd=6200 should win
-        assert result["siccd"][0] == 6200
-
-    def test_after_last_window_uses_last_known_siccd(self, test_paths):
-        """No window covers the date (e.g. the delisting month): the SIC of the
-        latest window that started by then is used; later windows are ignored."""
-        self._write_sec_hist(
-            test_paths,
-            [
-                {
-                    "permno": 1,
-                    "secinfostartdt": date(2000, 1, 1),
-                    "secinfoenddt": date(2009, 12, 31),
-                    "siccd": 6200,
-                },
-                {
-                    "permno": 1,
-                    "secinfostartdt": date(2010, 1, 1),
-                    "secinfoenddt": date(2020, 5, 31),
-                    "siccd": 3310,
-                },
-                {
-                    "permno": 1,
-                    "secinfostartdt": date(2021, 1, 1),
-                    "secinfoenddt": None,
-                    "siccd": 6000,
-                },
-            ],
-        )
-        df = pl.DataFrame({"permno": [1], "obs_date": [date(2020, 6, 30)]}).lazy()
-        result = hxz_attach_siccd(test_paths, df, "obs_date").collect()
-        assert result["siccd"][0] == 3310
-        assert result["is_fin"][0] is False
-
-    def test_drops_secinfostartdt_secinfoenddt_columns(self, test_paths):
-        """Output should not contain secinfostartdt or secinfoenddt."""
-        self._write_sec_hist(
-            test_paths,
-            [
-                {
-                    "permno": 1,
-                    "secinfostartdt": date(2000, 1, 1),
-                    "secinfoenddt": date(2025, 12, 31),
-                    "siccd": 3310,
-                }
-            ],
-        )
-        df = pl.DataFrame({"permno": [1], "obs_date": [date(2020, 6, 30)]}).lazy()
-        result = hxz_attach_siccd(test_paths, df, "obs_date").collect()
-        assert "secinfostartdt" not in result.columns
-        assert "secinfoenddt" not in result.columns
-
-
 # ---------------------------------------------------------------------------
 # Stage 2 helpers
 # ---------------------------------------------------------------------------
@@ -252,16 +78,9 @@ class TestHxzAttachSiccd:
 _JAN, _FEB, _APR = date(2020, 1, 31), date(2020, 2, 29), date(2020, 4, 30)
 
 
-def _write_panel_inputs(
-    test_paths,
-    rows: list[dict],
-    siccd: dict[int, int] | None = None,
-    starts: dict[int, date] | None = None,
-) -> None:
+def _write_panel_inputs(test_paths, rows: list[dict]) -> None:
     """Monthly world_msf and raw CIZ files for hxz_load_panel. `rows` are
-    _write_world_msf rows that may also give sic, naics and gics; `siccd` maps a US
-    permno to its CRSP siccd, which also gets a security-info window from 2000 (or from
-    `starts[permno]`)."""
+    _write_world_msf rows that may also give sic, naics and gics."""
     industry = ("sic", "naics", "gics")
     _write_world_msf(test_paths, [{k: v for k, v in r.items() if k not in industry} for r in rows])
     path = test_paths.interim_dir / "world_msf.parquet"
@@ -271,31 +90,15 @@ def _write_panel_inputs(
         schema={"id": pl.Int64, "eom": pl.Date, "sic": pl.Int64, "naics": pl.Utf8, "gics": pl.Utf8},
     )
     pl.read_parquet(path).join(extra, on=["id", "eom"], how="left").write_parquet(path)
-    siccd = siccd or {}
     us = [r for r in rows if r.get("excntry", US_EXCNTRY) == US_EXCNTRY]
     pl.DataFrame(
         {
             "permno": [r["id"] for r in us],
             "mthcaldt": [r["eom"] for r in us],
             "usincflg": ["Y"] * len(us),
-            "siccd": [siccd.get(r["id"]) for r in us],
         },
-        schema={"permno": pl.Int64, "mthcaldt": pl.Date, "usincflg": pl.Utf8, "siccd": pl.Int64},
+        schema={"permno": pl.Int64, "mthcaldt": pl.Date, "usincflg": pl.Utf8},
     ).write_parquet(test_paths.raw_tables_dir / "crsp_msf_v2.parquet")
-    pl.DataFrame(
-        {
-            "permno": list(siccd),
-            "secinfostartdt": [(starts or {}).get(p, date(2000, 1, 1)) for p in siccd],
-            "secinfoenddt": [None] * len(siccd),
-            "siccd": list(siccd.values()),
-        },
-        schema={
-            "permno": pl.Int64,
-            "secinfostartdt": pl.Date,
-            "secinfoenddt": pl.Date,
-            "siccd": pl.Int64,
-        },
-    ).write_parquet(test_paths.raw_tables_dir / "crsp_stksecurityinfohist.parquet")
 
 
 class TestHxzLoadPanel:
@@ -374,25 +177,22 @@ class TestHxzLoadPanel:
 
         assert out.sort("date")["date"].to_list() == [_FEB, _APR]
 
-    def test_us_is_fin_from_world_sic_then_crsp_siccd(self, test_paths):
-        """world_msf sic decides when present, else the CIZ siccd; with neither, null."""
-        us = [{"eom": _JAN, **self._NYSE}]
+    def test_us_is_fin_from_world_sic(self, test_paths):
+        """US: SIC 6000-6999 on world_msf sic; no sic is non-financial; NAICS is ignored."""
+        us = {"eom": _JAN, **self._NYSE}
         _write_panel_inputs(
             test_paths,
             [
-                {"id": 1, "sic": 6020, **us[0]},  # sic financial, siccd not
-                {"id": 2, "sic": 3000, **us[0]},  # sic wins over a financial siccd
-                {"id": 3, **us[0]},  # siccd financial
-                {"id": 4, **us[0]},  # no industry at all
-                {"id": 5, **us[0]},  # siccd financial, but no secinfo window started yet
+                {"id": 1, "sic": 6020, **us},
+                {"id": 2, "sic": 3000, **us},
+                {"id": 3, **us},  # no industry at all
+                {"id": 4, "sic": 3000, "naics": "522110", **us},  # US uses SIC only
             ],
-            siccd={1: 3000, 2: 6020, 3: 6020, 5: 6020},
-            starts={5: date(2020, 2, 1)},
         )
 
         out = hxz_load_panel(test_paths, "monthly").sort("id")
 
-        assert out["is_fin"].to_list() == [True, False, True, None, None]
+        assert out["is_fin"].to_list() == [True, False, False, False]
 
     def test_ex_us_is_fin_naics_then_sic_then_gics(self, test_paths):
         gbr = {"excntry": "GBR", "source_crsp": 0, "eom": _JAN, "size_grp": "small"}
