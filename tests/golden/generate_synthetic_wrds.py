@@ -1144,7 +1144,15 @@ def write_synthetic_wrds(out_dir: Path, seed: int = SEED) -> None:
     nrng = np.random.default_rng(seed + 1)
     reg = build_firm_registry(rng)
 
-    msf = _apply_null_patterns(gen_crsp_msf_v2(reg, rng), "crsp_msf_v2", nrng)
+    msf = _apply_null_patterns(gen_crsp_msf_v2(reg, rng), "crsp_msf_v2", nrng).with_columns(
+        # Added after the null draws so they stay as before. Null without a price; every
+        # 40th firm-month prices before the month's last day.
+        mthprcdt=pl.when(pl.col("mthprc").is_null())
+        .then(None)
+        .when((pl.col("permno") + pl.col("mthcaldt").dt.month()) % 40 == 0)
+        .then(pl.col("mthcaldt").dt.offset_by("-3d"))
+        .otherwise(pl.col("mthcaldt"))
+    )
     _write(msf, out_dir, "crsp_msf_v2")
     dsf = _apply_null_patterns(gen_crsp_dsf_v2(reg, rng, msf), "crsp_dsf_v2", nrng)
     _write(dsf, out_dir, "crsp_dsf_v2")

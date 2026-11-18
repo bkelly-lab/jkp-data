@@ -95,9 +95,10 @@ def _write_panel_inputs(test_paths, rows: list[dict]) -> None:
         {
             "permno": [r["id"] for r in us],
             "mthcaldt": [r["eom"] for r in us],
+            "mthprcdt": [r.get("mthprcdt", r["eom"]) for r in us],
             "usincflg": ["Y"] * len(us),
         },
-        schema={"permno": pl.Int64, "mthcaldt": pl.Date, "usincflg": pl.Utf8},
+        schema={"permno": pl.Int64, "mthcaldt": pl.Date, "mthprcdt": pl.Date, "usincflg": pl.Utf8},
     ).write_parquet(test_paths.raw_tables_dir / "crsp_msf_v2.parquet")
 
 
@@ -123,6 +124,22 @@ class TestHxzLoadPanel:
 
         assert out["id"].to_list() == [1, 1, 1, 2]
         assert out["me_lag1"].to_list() == [None, 10.0, None, None]
+
+    def test_monthly_us_me_needs_a_last_trading_day_price(self, test_paths):
+        """February's price is from an earlier day: its ME and March's lag are null."""
+        _write_panel_inputs(
+            test_paths,
+            [
+                {"id": 1, "eom": _JAN, "me": 10.0, **self._NYSE},
+                {"id": 1, "eom": _FEB, "me": 20.0, "mthprcdt": date(2020, 2, 27), **self._NYSE},
+                {"id": 1, "eom": date(2020, 3, 31), "me": 30.0, **self._NYSE},
+            ],
+        )
+
+        out = hxz_load_panel(test_paths, "monthly").sort("id", "date")
+
+        assert out["me"].to_list() == [10.0, None, 30.0]
+        assert out["me_lag1"].to_list() == [None, 10.0, None]
 
     def test_monthly_ret_is_null_when_it_spans_a_gap(self, test_paths):
         _write_panel_inputs(
@@ -1354,9 +1371,9 @@ class TestHxzCharacteristicTables:
 
         # GBR: annual roe_a from 6 to 18 months after the fiscal year-end; latest year wins
         assert [at(10, 2019, 5), at(10, 2019, 6), at(10, 2020, 6)] == [[], [0.2], [0.3]]
-        # US Compustat: month after rdq to six months after the quarter end
+        # US Compustat: month after rdq to seven months after the quarter end
         assert [at(200001, 2019, m) for m in (10, 11)] == [[], [0.1]]
-        assert [at(200001, 2020, m) for m in (3, 4)] == [[0.1], []]
+        assert [at(200001, 2020, m) for m in (4, 5)] == [[0.1], []]
         # US CRSP: the world_msf gvkey of the month (g30); class 31, without one,
         # takes its permco's Roe
         assert at(30, 2019, 11) == [0.2]
@@ -1366,7 +1383,7 @@ class TestHxzCharacteristicTables:
             .equals(roe.filter(pl.col("id") == 30).drop("id"))
         )
         # No sample start: a 1966 Roe exists; a quarter without rdq is never used
-        assert [at(40, 1966, m) for m in (2, 3, 6, 7)] == [[], [0.1], [0.1], []]
+        assert [at(40, 1966, m) for m in (2, 3, 7, 8)] == [[], [0.1], [0.1], []]
 
 
 class TestHxzUsClassFill:

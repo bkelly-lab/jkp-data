@@ -302,8 +302,10 @@ HXZ_US_START = date(1972, 1, 1)
 HXZ_ROW_START = date(1967, 1, 1)
 
 # US quarterly Roe is usable from the month after its announcement (rdq) to this
-# many months after the fiscal quarter end.
-HXZ_US_ROE_MAX_LAG_MONTHS = 6
+# many months after the fiscal quarter end. HXZ require the quarter end within six
+# months before formation, which is the end of the month before the holding month,
+# so a quarter ending in month m serves holding months up to m + 7.
+HXZ_US_ROE_MAX_LAG_MONTHS = 7
 
 # Ex-US annual Roe is usable from MIN to MAX months after the fiscal year end.
 HXZ_ROW_ROE_MIN_LAG_MONTHS = 6

@@ -11130,7 +11130,9 @@ def hxz_load_panel(
         small, large or mega elsewhere.
     Steps:
         1) load_ff_universe from date_start; id = the security (sec).
-        2) A return spanning a gap (ret_lag_dif beyond _ff_max_gap) is null.
+        2) A return spanning a gap (ret_lag_dif beyond _ff_max_gap) is null. Monthly
+           US: ME is null unless CRSP's price is from the month's last trading day
+           (mthprcdt = mthcaldt), as HXZ set such a price to missing.
         3) me_lag1, the weight: monthly, the security's ME in the previous calendar
            month, null when it has no row there; daily, its previous row's ME. Ex US
            a row without ME leaves the panel.
@@ -11150,6 +11152,16 @@ def hxz_load_panel(
     lag_ok = pl.lit(True)
     if freq == "monthly":
         lag_ok = _hxz_ym("date") - _hxz_ym("date").shift(1).over("sec") == 1
+        last_day = pl.scan_parquet(paths.raw_tables_dir / "crsp_msf_v2.parquet").select(
+            sec=pl.col("permno").cast(pl.Int64),
+            date=pl.col("mthcaldt").cast(pl.Date).dt.month_end(),
+            last_day=pl.col("mthprcdt").cast(pl.Date) == pl.col("mthcaldt").cast(pl.Date),
+        )
+        lf = lf.join(last_day, on=["sec", "date"], how="left").with_columns(
+            me=pl.when(
+                (pl.col("excntry") != US_EXCNTRY) | pl.col("last_day").fill_null(False)
+            ).then(pl.col("me"))
+        )
     panel = lf.sort("sec", "date").select(
         "excntry",
         "date",
@@ -11264,8 +11276,8 @@ def hxz_compute_factors(
 
 def _hxz_us_roe_windows(fq: pl.DataFrame) -> pl.DataFrame:
     """Availability window of each quarterly Roe as year-month ints (year*12 +
-    month): from the month after the announcement (rdq) to six months after the
-    fiscal quarter end (HXZ_US_ROE_MAX_LAG_MONTHS). Quarters announced on or
+    month): from the month after the announcement (rdq) to
+    HXZ_US_ROE_MAX_LAG_MONTHS after the fiscal quarter end. Quarters announced on or
     before datadate are dropped."""
     return fq.filter(pl.col("rdq").is_null() | (pl.col("rdq") > pl.col("datadate"))).with_columns(
         formation_min_ym=pl.when(pl.col("rdq").is_not_null())
@@ -11698,7 +11710,7 @@ def gen_hxz_data(
           month.
         - US Roe is jkp's quarterly niq_be (IBQ over jkp's quarterly be_x of 3
           months earlier) with Hou, Xue and Zhang's timing: from the month after
-          the announcement (rdq) to six months after the quarter end.
+          the announcement (rdq) to HXZ_US_ROE_MAX_LAG_MONTHS after the quarter end.
         - Two fiscal calendars can report the same quarter end; one_row_per_date
           keeps the established one's announcement date, as the accounting stage
           does.
