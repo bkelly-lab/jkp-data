@@ -1337,16 +1337,16 @@ class TestHxzCharacteristicTables:
 
     def test_row_roe_runs_18_months_from_its_announcement(self, test_paths):
         """Without a newer report, an announced ex-US Roe lasts 18 months after the
-        announcement (g11: March 2019 -> September 2020); an announcement more than
-        18 months after the fiscal year-end gives no Roe (g12: August 2020)."""
+        announcement (g11: March 2019 -> April 2019 to September 2020); an undated one
+        counts as announced 5 months after the fiscal year-end (g13: June 2019 to
+        November 2020); an announcement more than 18 months after the fiscal year-end
+        gives no Roe (g12: August 2020)."""
         lo, hi = date(2017, 12, 1), date(2021, 6, 1)
-        self._write_msf(
-            test_paths, [("GBR", 11, "g11", 0, None, lo, hi), ("GBR", 12, "g12", 0, None, lo, hi)]
-        )
+        self._write_msf(test_paths, [("GBR", i, f"g{i}", 0, None, lo, hi) for i in (11, 12, 13)])
         d17, d18 = date(2017, 12, 31), date(2018, 12, 31)
         self._write_accounting(
             test_paths,
-            [(g, d, 1.0, ni) for g in ("g11", "g12") for d, ni in ((d17, 0.0), (d18, 0.2))],
+            [(g, d, 1.0, ni) for g in ("g11", "g12", "g13") for d, ni in ((d17, 0.0), (d18, 0.2))],
             [],
         )
         pl.DataFrame(
@@ -1363,8 +1363,12 @@ class TestHxzCharacteristicTables:
 
         roe = hxz_roe_by_month(test_paths, fundq_us)
 
-        months = roe.filter(pl.col("id") == 11)["ym"]
-        assert (months.min(), months.max()) == (2019 * 12 + 4, 2020 * 12 + 9)
+        def span(i: int) -> tuple[int, int]:
+            months = roe.filter(pl.col("id") == i)["ym"]
+            return (months.min(), months.max())
+
+        assert span(11) == (2019 * 12 + 4, 2020 * 12 + 9)
+        assert span(13) == (2019 * 12 + 6, 2020 * 12 + 11)
         assert roe.filter(pl.col("id") == 12).is_empty()
 
     def test_annual_table(self, test_paths):

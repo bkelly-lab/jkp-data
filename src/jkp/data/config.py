@@ -309,9 +309,10 @@ HXZ_US_ROE_MAX_LAG_MONTHS = 7
 
 # Ex-US annual Roe is usable from the month after its announcement (announcement_dates)
 # to MAX months after the announcement; an announcement more than MAX months after the
-# fiscal year end gives no Roe. A report without an announcement date is usable from
-# FALLBACK to MAX months after the fiscal year end: our choice, by which about 90% of
-# the dated reports have been announced.
+# fiscal year end gives no Roe. A report without an announcement date counts as
+# announced the month before FALLBACK months after the fiscal year end, so it is usable
+# from FALLBACK months on: our choice, by which about 90% of the dated reports have
+# been announced.
 HXZ_ROW_ROE_FALLBACK_LAG_MONTHS = 6
 HXZ_ROW_ROE_MAX_LAG_MONTHS = 18
 
