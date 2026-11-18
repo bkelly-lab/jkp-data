@@ -34,7 +34,7 @@ def _write_acc(path, rows):
         },
     ).with_columns(
         source=pl.lit("GLOBAL"),
-        **{c: pl.lit(0.0) for c in ("ebitda_x", "xint", "mib", "mibt", "mibn")},
+        **{c: pl.lit(0.0) for c in ("ope_x", "mib", "mibt", "mibn")},
     )
     (
         reports.group_by("gvkey")

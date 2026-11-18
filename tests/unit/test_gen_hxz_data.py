@@ -39,6 +39,7 @@ from jkp.data.config import (
     US_EXCNTRY,
 )
 from tests.unit.test_gen_ff_data import _write_world_dsf, _write_world_msf
+from tests.unit.test_hxz_annual_roe import _write_acc
 
 
 def _firms(rows: list[tuple[int, int, int]]) -> pl.DataFrame:
@@ -1441,7 +1442,27 @@ class TestHxzCharacteristicTables:
             )
         pl.concat(frames).write_parquet(test_paths.interim_dir / "world_msf.parquet")
 
-    def _inputs(self, test_paths) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+    @staticmethod
+    def _write_accounting(test_paths, rows: list[tuple[str, date, float, float]], at_gr1) -> None:
+        """acc_std_ann reports (gvkey, datadate, be_x, ni_x) on its monthly grid, and
+        achars_world at_gr1 per (gvkey, datadate)."""
+        _write_acc(test_paths.interim_dir / "acc_std_ann.parquet", rows)
+        pl.DataFrame(
+            {
+                "gvkey": [g for g, _, _ in at_gr1],
+                "datadate": [d for _, d, _ in at_gr1],
+                "public_date": [d for _, d, _ in at_gr1],
+                "at_gr1": [v for _, _, v in at_gr1],
+            },
+            schema={
+                "gvkey": pl.Utf8,
+                "datadate": pl.Date,
+                "public_date": pl.Date,
+                "at_gr1": pl.Float64,
+            },
+        ).write_parquet(test_paths.interim_dir / "achars_world.parquet")
+
+    def _inputs(self, test_paths) -> pl.DataFrame:
         lo, hi = date(2017, 12, 1), date(2020, 6, 1)
         self._write_msf(
             test_paths,
@@ -1453,14 +1474,18 @@ class TestHxzCharacteristicTables:
                 ("USA", 40, "g40", 1, 40, date(1965, 12, 1), date(1966, 12, 1)),
             ],
         )
-        funda_us = pl.DataFrame(
-            {
-                "gvkey": ["g20", "g30", "g30"],
-                "datadate": [date(2018, 12, 31), date(2017, 12, 31), date(2018, 12, 31)],
-                "inv": [0.05, None, 0.07],
-                "at": [1.0, 100.0, 107.0],
-                "be_a": [1.0, 1.0, 1.0],
-            }
+        d17, d18, d19 = date(2017, 12, 31), date(2018, 12, 31), date(2019, 12, 31)
+        self._write_accounting(
+            test_paths,
+            [
+                ("g10", d17, 1.0, 0.0),
+                ("g10", d18, 1.0, 0.2),
+                ("g10", d19, 1.0, 0.3),
+                ("g20", d18, 1.0, 0.0),
+                ("g30", d17, 1.0, 0.0),
+                ("g30", d18, 1.0, 0.0),
+            ],
+            [("g10", d18, 0.1), ("g10", d19, 0.4), ("g20", d18, 0.05), ("g30", d18, 0.07)],
         )
         fundq_us = pl.DataFrame(
             {
@@ -1482,25 +1507,16 @@ class TestHxzCharacteristicTables:
                 "roe": [0.1, 0.5, 0.2, 0.1, 0.5],
             }
         )
-        funda_row = pl.DataFrame(
-            {
-                "gvkey": ["g10", "g10"],
-                "year": [2018, 2019],
-                "datadate": [date(2018, 12, 31), date(2019, 12, 31)],
-                "inv": [0.1, 0.4],
-                "be_a": [1.0, 1.0],
-                "roe_a": [0.2, 0.3],
-            }
-        )
-        return funda_us, fundq_us, funda_row
+        return fundq_us
 
     def test_annual_table(self, test_paths):
         """Fiscal year y-1 applies to port_year y through the June-y gvkey; the
         class 31 without one takes its permco's record."""
-        funda_us, _, funda_row = self._inputs(test_paths)
-        out = hxz_annual_characteristics(test_paths, funda_us, funda_row)
+        self._inputs(test_paths)
+        out = hxz_annual_characteristics(test_paths)
         assert out.columns == ["id", "port_year", "inv", "be_a"]
         assert out.rows() == [
+            (10, 2018, None, 1.0),
             (10, 2019, 0.1, 1.0),
             (10, 2020, 0.4, 1.0),
             (30, 2018, None, 1.0),
@@ -1514,17 +1530,14 @@ class TestHxzCharacteristicTables:
         """US I/A (at_gr1) needs the link at the previous fiscal year-end: g30 links
         to permno 30 from June 2000, so the 1999 report is no lag and fiscal 2000 has
         no I/A."""
-        _, _, funda_row = self._inputs(test_paths)
         self._write_msf(test_paths, [("USA", 30, "g30", 1, 30, date(2000, 6, 1), date(2002, 6, 1))])
-        funda_us = pl.DataFrame(
-            {
-                "gvkey": ["g30"] * 3,
-                "datadate": [date(1999, 12, 31), date(2000, 12, 31), date(2001, 12, 31)],
-                "inv": [None, 0.5, 1.0],
-                "be_a": [1.0, 1.0, 1.0],
-            }
+        d99, d00, d01 = date(1999, 12, 31), date(2000, 12, 31), date(2001, 12, 31)
+        self._write_accounting(
+            test_paths,
+            [("g30", d, 1.0, 0.0) for d in (d99, d00, d01)],
+            [("g30", d00, 0.5), ("g30", d01, 1.0)],
         )
-        out = hxz_annual_characteristics(test_paths, funda_us, funda_row)
+        out = hxz_annual_characteristics(test_paths)
         assert out.filter(pl.col("id") == 30).select("port_year", "inv").rows() == [
             (2000, None),
             (2001, None),
@@ -1532,8 +1545,8 @@ class TestHxzCharacteristicTables:
         ]
 
     def test_roe_table(self, test_paths):
-        funda_us, fundq_us, funda_row = self._inputs(test_paths)
-        roe = hxz_roe_by_month(test_paths, fundq_us, funda_row)
+        fundq_us = self._inputs(test_paths)
+        roe = hxz_roe_by_month(test_paths, fundq_us)
         assert roe.columns == ["id", "ym", "roe"]
 
         def at(i: int, y: int, m: int) -> list[float]:
