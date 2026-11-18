@@ -1171,7 +1171,7 @@ def write_synthetic_wrds(out_dir: Path, seed: int = SEED) -> None:
     # HXZ inputs, from their own streams so the FF inputs above do not depend on them.
     hrng = np.random.default_rng(seed + 2)
     fundq = gen_comp_fundq(reg, hrng)
-    _write(fundq, out_dir, "comp_fundq")
+    _write(fundq.with_columns(rp=pl.lit("Q")), out_dir, "comp_fundq")
     _write(gen_acc_std_qtr(fundq), out_dir, "acc_std_qtr")
     _write(gen_crsp_stksecurityinfohist(reg), out_dir, "crsp_stksecurityinfohist")
 

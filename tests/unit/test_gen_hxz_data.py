@@ -25,6 +25,7 @@ from jkp.data.aux_functions import (
     _hxz_us_class_fill,
     _jkp_quarterly_roe,
     country_breakpoints,
+    create_announcement_dates_table,
     hxz_annual_characteristics,
     hxz_classify_portfolios,
     hxz_compute_factors,
@@ -297,6 +298,7 @@ class TestHxzLoadFundq:
             "datafmt": "STD",
             "popsrc": "D",
             "consol": "C",
+            "rp": "Q",
         }
         schema = {
             "gvkey": pl.Utf8,
@@ -309,10 +311,12 @@ class TestHxzLoadFundq:
             "datafmt": pl.Utf8,
             "popsrc": pl.Utf8,
             "consol": pl.Utf8,
+            "rp": pl.Utf8,
         }
         pl.DataFrame([base | r for r in rows], schema=schema).write_parquet(
             test_paths.raw_tables_dir / "comp_fundq.parquet"
         )
+        create_announcement_dates_table(test_paths)
 
     def test_dedup_screens_and_sort(self, test_paths):
         self._write(
@@ -340,7 +344,7 @@ class TestHxzLoadFundq:
 
         assert out.columns == ["gvkey", "datadate", "fyr", "fyearq", "fqtr", "rdq", "n"]
         assert out.select("gvkey", "fyearq", "fqtr", "datadate", "rdq", "n").rows() == [
-            ("g0", 2019, 4, date(2020, 3, 31), date(2020, 5, 1), 9),
+            ("g0", 2019, 4, date(2020, 3, 31), date(2020, 5, 1), 4),
             ("g1", 2020, 1, date(2020, 4, 30), date(2020, 4, 1), 1),
             ("g2", 2020, 1, date(2020, 6, 30), date(2020, 9, 1), 3),
         ]

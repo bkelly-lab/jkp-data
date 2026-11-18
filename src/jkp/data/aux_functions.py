@@ -11199,18 +11199,137 @@ def hxz_load_panel(
     ).collect()
 
 
+def _dhs_ibes_id_link(
+    ibes: pl.LazyFrame, sec: pl.LazyFrame, ibes_key: pl.Expr, comp_key: pl.Expr
+) -> pl.LazyFrame:
+    """IBES ticker -> gvkey through one identifier: IBES rows keyed by `ibes_key`
+    joined to security-master rows keyed by `comp_key`; per ticker the gvkey with
+    the most matching IBES rows wins, then the lowest gvkey. Returns [ticker, gvkey]."""
+    keys = sec.filter(comp_key.is_not_null()).select(comp_key.alias("k"), "gvkey").unique()
+    return (
+        ibes.filter(pl.col("cusip").is_not_null())
+        .select("ticker", ibes_key.alias("k"))
+        .join(keys, on="k", how="inner")
+        .group_by("ticker", "gvkey")
+        .agg(n=pl.len())
+        .sort(["ticker", "n", "gvkey"], descending=[False, True, False])
+        .unique(subset=["ticker"], keep="first", maintain_order=True)
+        .select("ticker", "gvkey")
+    )
+
+
+def _dhs_ibes_gvkey_link(ibes: pl.LazyFrame, raw_dir: Path) -> pl.LazyFrame:
+    """IBES ticker -> gvkey, one gvkey per ticker, by identifier precedence:
+    SEDOL, then CUSIP, then Compustat ibtic. The IBES cusip field holds either a
+    2-letter country code plus the first 6 SEDOL characters (matched to sedol[:6])
+    or an 8-character CUSIP (matched to cusip[:8]); both Compustat security masters
+    (global and North America) are searched. ibtic (lowest gvkey per ticker) fills
+    only tickers neither identifier links. Returns [ticker, gvkey]."""
+    sec = pl.concat(
+        [
+            pl.scan_parquet(raw_dir / f).select("gvkey", "ibtic", "sedol", "cusip")
+            for f in ("comp_g_security.parquet", "comp_security.parquet")
+        ]
+    ).with_columns(pl.col("gvkey").cast(pl.Utf8))
+    sedol_form = pl.col("cusip").str.contains(r"^[A-Z]{2}[0-9A-Z]{6}$")
+    by_sedol = _dhs_ibes_id_link(
+        ibes.filter(sedol_form),
+        sec,
+        pl.col("cusip").str.slice(2, 6),
+        pl.col("sedol").str.slice(0, 6),
+    )
+    by_cusip = _dhs_ibes_id_link(
+        ibes.filter(~sedol_form), sec, pl.col("cusip"), pl.col("cusip").str.slice(0, 8)
+    )
+    by_ibtic = (
+        sec.filter(pl.col("ibtic").is_not_null() & pl.col("gvkey").is_not_null())
+        .select(pl.col("ibtic").alias("ticker"), "gvkey")
+        .unique()
+        .sort(["ticker", "gvkey"])
+        .unique(subset=["ticker"], keep="first", maintain_order=True)
+    )
+    link = by_sedol
+    for nxt in (by_cusip, by_ibtic):
+        link = pl.concat([link, nxt.join(link, on="ticker", how="anti")])
+    return link
+
+
+@measure_time
+def create_announcement_dates_table(paths: DataPaths) -> None:
+    """
+    Description:
+        Earnings announcement dates as the sources report them, in one table for every
+        consumer. Raw facts only: no date is chosen across sources and no frequency is
+        derived; consumers apply their own rules.
+    Steps:
+        1) Compustat North America quarterly reports (comp_fundq, standard NA filter):
+           every report, in raw order, with its fiscal year and quarter, fiscal year-end
+           month (fyr), rdq as reported (null when Compustat has none) and its
+           reporting periodicity rp.
+        2) IBES international actuals (ibes_actu_epsint, when the file exists): usfirm == 0
+           rows with QTR, SAN or ANN periodicity, linked to gvkey by SEDOL, then CUSIP,
+           then ibtic (_dhs_ibes_gvkey_link). Rows repeated across measures (EPS, FFO,
+           ...) collapse to one.
+    Output:
+        interim/announcement_dates.parquet: [source ("comp_na" | "ibes"), gvkey,
+        datadate (Compustat datadate | IBES pends), fyearq, fqtr, fyr (Compustat
+        only), rdq
+        (Compustat rdq | IBES anndats), periodicity (Compustat rp | IBES pdicity)].
+    """
+    parts = [
+        pl.scan_parquet(paths.raw_tables_dir / "comp_fundq.parquet")
+        .filter(_compustat_na_filter())
+        .select(
+            source=pl.lit("comp_na"),
+            gvkey=pl.col("gvkey").cast(pl.Utf8),
+            datadate=pl.col("datadate").cast(pl.Date),
+            fyearq=pl.col("fyearq").cast(pl.Int64),
+            fqtr=pl.col("fqtr").cast(pl.Int64),
+            fyr=pl.col("fyr").cast(pl.Int64),
+            rdq=pl.col("rdq").cast(pl.Date),
+            periodicity=pl.col("rp").cast(pl.Utf8),
+        )
+    ]
+    ibes_path = paths.raw_tables_dir / "ibes_actu_epsint.parquet"
+    if ibes_path.exists():
+        # the link votes over these rows, so it sees the same rows the table keeps
+        ibes = pl.scan_parquet(ibes_path).filter(
+            (pl.col("usfirm") == 0)
+            & pl.col("pdicity").is_in(["QTR", "SAN", "ANN"])
+            & pl.col("ticker").is_not_null()
+            & pl.col("anndats").is_not_null()
+            & pl.col("pends").is_not_null()
+        )
+        parts.append(
+            ibes.join(_dhs_ibes_gvkey_link(ibes, paths.raw_tables_dir), on="ticker", how="inner")
+            .select(
+                source=pl.lit("ibes"),
+                gvkey="gvkey",
+                datadate=pl.col("pends").cast(pl.Date),
+                fyearq=pl.lit(None, pl.Int64),
+                fqtr=pl.lit(None, pl.Int64),
+                fyr=pl.lit(None, pl.Int64),
+                rdq=pl.col("anndats").cast(pl.Date),
+                periodicity=pl.col("pdicity").cast(pl.Utf8),
+            )
+            .unique()
+            .sort(["gvkey", "datadate", "rdq", "periodicity"])
+        )
+    pl.concat(parts).sink_parquet(paths.interim_dir / "announcement_dates.parquet")
+
+
 def hxz_load_fundq(paths: DataPaths) -> pl.DataFrame:
-    """US fiscal quarters and their announcement dates (rdq). One row per (gvkey, fyearq,
-    fqtr); rows without a fiscal quarter are dropped. fyr and the raw row number n are
-    kept for one_row_per_date.
+    """US fiscal quarters and their announcement dates (rdq), from the Compustat rows
+    of announcement_dates (create_announcement_dates_table). One row per (gvkey,
+    fyearq, fqtr); rows without a fiscal quarter are dropped. fyr and the row number
+    n are kept for one_row_per_date.
 
     Output: Eager [gvkey, datadate, fyr, fyearq, fqtr, rdq, n].
     """
     return (
-        pl.scan_parquet(paths.raw_tables_dir / "comp_fundq.parquet")
+        pl.scan_parquet(paths.interim_dir / "announcement_dates.parquet")
+        .filter((pl.col("source") == "comp_na") & pl.col("fqtr").is_not_null())
         .with_row_index("n")
-        .filter(_compustat_na_filter() & pl.col("fqtr").is_not_null())
-        .with_columns(pl.col("datadate").cast(pl.Date), pl.col("rdq").cast(pl.Date))
         # One row per (gvkey, fiscal quarter): FYE changes can file the same
         # (fyearq, fqtr) under two datadate. Keep the latest datadate, then rdq,
         # then the first filing.
@@ -11715,7 +11834,8 @@ def gen_hxz_data(
           keeps the established one's announcement date, as the accounting stage
           does.
     Steps:
-        1) US fiscal quarters with their rdq, one row per quarter end, and jkp's
+        1) Announcement dates (create_announcement_dates_table); US fiscal quarters
+           with their rdq, one row per quarter end, and jkp's
            niq_be at that quarter end.
         2) The I/A and Roe tables; write the
            characteristics: every world_msf security-month joined on its
@@ -11733,6 +11853,7 @@ def gen_hxz_data(
         pl.lit(HXZ_US_START)
     ).otherwise(pl.lit(HXZ_ROW_START))
 
+    create_announcement_dates_table(paths)
     fundq_us = (
         hxz_load_fundq(paths)
         .lazy()
