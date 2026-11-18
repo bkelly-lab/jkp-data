@@ -1344,9 +1344,9 @@ class TestHxzCharacteristicTables:
         ]
 
     def test_us_ia_lag_after_link(self, test_paths):
-        """US I/A (at_gr1) needs the link at the previous fiscal year-end: g30 links
-        to permno 30 from June 2000, so the 1999 report is no lag and fiscal 2000 has
-        no I/A."""
+        """US I/A (at_gr1) needs the security at the previous fiscal year-end: permno
+        30 trades from June 2000, so the 1999 report is no lag and fiscal 2000 has no
+        I/A."""
         self._write_msf(test_paths, [("USA", 30, "g30", 1, 30, date(2000, 6, 1), date(2002, 6, 1))])
         d99, d00, d01 = date(1999, 12, 31), date(2000, 12, 31), date(2001, 12, 31)
         self._write_accounting(
@@ -1358,6 +1358,30 @@ class TestHxzCharacteristicTables:
         assert out.filter(pl.col("id") == 30).select("port_year", "inv").rows() == [
             (2000, None),
             (2001, None),
+            (2002, 1.0),
+        ]
+
+    def test_us_ia_lag_across_gvkey_change(self, test_paths):
+        """The security, not the gvkey, must exist at the previous fiscal year-end:
+        permno 30 trades as SPAC gS until May 2000 and as g30 from June 2000, so
+        fiscal 2000 keeps its I/A."""
+        self._write_msf(
+            test_paths,
+            [
+                ("USA", 30, "gS", 1, 30, date(1999, 6, 1), date(2000, 5, 1)),
+                ("USA", 30, "g30", 1, 30, date(2000, 6, 1), date(2002, 6, 1)),
+            ],
+        )
+        d99, d00, d01 = date(1999, 12, 31), date(2000, 12, 31), date(2001, 12, 31)
+        self._write_accounting(
+            test_paths,
+            [("g30", d, 1.0, 0.0) for d in (d99, d00, d01)],
+            [("g30", d00, 0.5), ("g30", d01, 1.0)],
+        )
+        out = hxz_annual_characteristics(test_paths)
+        assert out.filter(pl.col("id") == 30).select("port_year", "inv").rows() == [
+            (2000, None),
+            (2001, 0.5),
             (2002, 1.0),
         ]
 

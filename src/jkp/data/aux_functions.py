@@ -11353,9 +11353,11 @@ def hxz_annual_characteristics(paths: DataPaths) -> pl.DataFrame:
         (link_accounting_to_securities), without the DFF splice.
     Steps:
         1) Fiscal records linked to securities.
-        2) A CRSP security's I/A also needs its world_msf row at the previous fiscal
-           year-end to carry the same gvkey: a lag from before the firm's CRSP link,
-           such as a pre-IPO year, is no lag.
+        2) A CRSP security's I/A also needs a world_msf row at the previous fiscal
+           year-end: a lag from before the security traded, such as a pre-IPO year,
+           is no lag. This is a stricter version of the FF link, which needs the
+           security only at June and the record's own fiscal year-end; as there, the
+           gvkey may differ (a SPAC that becomes the operating company).
         3) A CRSP class without its own record takes its permco's
            (_hxz_us_class_fill).
     Output:
@@ -11382,12 +11384,12 @@ def hxz_annual_characteristics(paths: DataPaths) -> pl.DataFrame:
             port_year=pl.col("year") + 1,
             eom=pl.col("datadate").dt.offset_by("-1y").dt.month_end(),
         )
-        .join(months.select("id", "eom", prior_gvkey="gvkey"), on=["id", "eom"], how="left")
+        .join(months.select("id", "eom", prior_row=pl.lit(True)), on=["id", "eom"], how="left")
         .join(classes.select("id", "port_year", crsp="firm"), on=["id", "port_year"], how="left")
         .select(
             "id",
             "port_year",
-            inv=pl.when(pl.col("crsp").is_null() | (pl.col("prior_gvkey") == pl.col("gvkey"))).then(
+            inv=pl.when(pl.col("crsp").is_null() | pl.col("prior_row").fill_null(False)).then(
                 pl.col("inv")
             ),
             be_a=pl.col("be"),
