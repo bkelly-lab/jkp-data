@@ -1396,14 +1396,27 @@ class TestHxzCharacteristicTables:
 
     def test_roe_table(self, test_paths):
         fundq_us = self._inputs(test_paths)
+        # g10's FY2018 is announced in March 2019 (and again later, under another
+        # periodicity: the earliest counts); its FY2019 has no announcement date.
+        pl.DataFrame(
+            {
+                "source": ["ibes", "ibes"],
+                "gvkey": ["g10", "g10"],
+                "datadate": [date(2018, 12, 31), date(2018, 12, 31)],
+                "rdq": [date(2019, 3, 15), date(2019, 4, 2)],
+            }
+        ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
         roe = hxz_roe_by_month(test_paths, fundq_us)
         assert roe.columns == ["id", "ym", "roe"]
 
         def at(i: int, y: int, m: int) -> list[float]:
             return roe.filter((pl.col("id") == i) & (pl.col("ym") == y * 12 + m))["roe"].to_list()
 
-        # GBR: annual roe_a from 6 to 18 months after the fiscal year-end; latest year wins
-        assert [at(10, 2019, 5), at(10, 2019, 6), at(10, 2020, 6)] == [[], [0.2], [0.3]]
+        # GBR: annual roe_a from the month after its announcement (FY2018: March 2019),
+        # or 6 months after the fiscal year-end without one (FY2019), to 18 months
+        # after it; the latest year wins
+        assert [at(10, 2019, m) for m in (3, 4)] == [[], [0.2]]
+        assert [at(10, 2020, m) for m in (5, 6)] == [[0.2], [0.3]]
         # US Compustat: month after rdq to seven months after the quarter end
         assert [at(200001, 2019, m) for m in (10, 11)] == [[], [0.1]]
         assert [at(200001, 2020, m) for m in (4, 5)] == [[0.1], []]

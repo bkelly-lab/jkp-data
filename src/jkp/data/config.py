@@ -307,8 +307,11 @@ HXZ_ROW_START = date(1967, 1, 1)
 # so a quarter ending in month m serves holding months up to m + 7.
 HXZ_US_ROE_MAX_LAG_MONTHS = 7
 
-# Ex-US annual Roe is usable from MIN to MAX months after the fiscal year end.
-HXZ_ROW_ROE_MIN_LAG_MONTHS = 6
+# Ex-US annual Roe is usable from the month after its announcement (announcement_dates)
+# to MAX months after the fiscal year end. A report without an announcement date
+# starts FALLBACK months after the fiscal year end: our choice, by which about 90% of
+# the dated reports have been announced.
+HXZ_ROW_ROE_FALLBACK_LAG_MONTHS = 6
 HXZ_ROW_ROE_MAX_LAG_MONTHS = 18
 
 # Floor on the standard deviation of raw USD `ret` over a rolling window. At or
