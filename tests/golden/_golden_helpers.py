@@ -8,7 +8,8 @@ Synthetic input layout (generated into a temp dir by ``generate_synthetic_wrds``
   crsp_msf_v2.parquet, crsp_dsf_v2.parquet         -> raw_tables_dir
   world_msf.parquet, world_dsf.parquet,
   acc_std_ann.parquet, achars_world.parquet        -> interim_dir
-  HXZ only: comp_fundq, crsp_stksecurityinfohist -> raw_tables_dir
+  HXZ only: comp_funda, comp_g_funda, comp_fundq,
+  crsp_stksecurityinfohist                         -> raw_tables_dir
   acc_std_qtr.parquet                              -> interim_dir
 """
 
@@ -31,6 +32,8 @@ if TYPE_CHECKING:
 RAW_FILES: tuple[str, ...] = (
     "crsp_msf_v2.parquet",
     "crsp_dsf_v2.parquet",
+    "comp_funda.parquet",
+    "comp_g_funda.parquet",
     "comp_fundq.parquet",
     "crsp_stksecurityinfohist.parquet",
 )

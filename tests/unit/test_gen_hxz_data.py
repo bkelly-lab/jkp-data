@@ -1,7 +1,7 @@
 """
 Unit tests for HXZ q-factor builder helpers in aux_functions.py.
 
-Covers Stage 1 (_hxz_add_me_lag1_ym, hxz_attach_siccd), Stage 2
+Covers Stage 1 (hxz_load_panel, hxz_attach_siccd), Stage 2
 (_jkp_quarterly_roe), the characteristic tables (hxz_annual_characteristics,
 hxz_roe_by_month, _hxz_us_class_fill), Stage 4 (_hxz_nyse_breaks, _hxz_country_breaks,
 _hxz_classify_size_ia, _hxz_classify_roe, hxz_classify_portfolios), Stage 5
@@ -19,9 +19,7 @@ import numpy as np
 import polars as pl
 import pytest
 
-from jkp.data import aux_functions as af
 from jkp.data.aux_functions import (
-    _hxz_add_me_lag1_ym,
     _hxz_classify_roe,
     _hxz_classify_size_ia,
     _hxz_us_class_fill,
@@ -31,16 +29,16 @@ from jkp.data.aux_functions import (
     hxz_attach_siccd,
     hxz_classify_portfolios,
     hxz_compute_factors,
-    hxz_load_crsp,
     hxz_load_fundq,
-    hxz_load_panel_row,
-    hxz_load_returns,
+    hxz_load_panel,
     hxz_roe_by_month,
     one_row_per_date,
 )
 from jkp.data.config import (
     FACTOR_MIN_STOCKS_BP,
+    US_EXCNTRY,
 )
+from tests.unit.test_gen_ff_data import _write_world_dsf, _write_world_msf
 
 
 def _firms(rows: list[tuple[int, int, int]]) -> pl.DataFrame:
@@ -52,7 +50,7 @@ def _firms(rows: list[tuple[int, int, int]]) -> pl.DataFrame:
 def _hxz_nyse_breaks(df, specs):
     """Test convenience: US NYSE-pool wrapper over country_breakpoints."""
     return country_breakpoints(
-        df, specs, group_keys=["date"], pool=(pl.col("exchcd") == 1) & pl.col("elig"), min_stocks=1
+        df, specs, group_keys=["date"], pool=pl.col("bp_pool") & pl.col("elig"), min_stocks=1
     )
 
 
@@ -62,7 +60,7 @@ def _hxz_country_breaks(df, specs):
         df,
         specs,
         group_keys=["excntry", "date"],
-        pool=pl.col("elig") & pl.col("size_grp").is_in(["small", "large", "mega"]),
+        pool=pl.col("elig") & pl.col("bp_pool"),
         min_stocks=FACTOR_MIN_STOCKS_BP,
     )
 
@@ -70,118 +68,6 @@ def _hxz_country_breaks(df, specs):
 # ---------------------------------------------------------------------------
 # Stage 1 helpers
 # ---------------------------------------------------------------------------
-
-
-class TestHxzAddMeLag1Ym:
-    """Tests for _hxz_add_me_lag1_ym (gap-robust monthly lag + daily shift)."""
-
-    def test_monthly_lag_normal(self):
-        """me_lag1 should equal the me value from the prior calendar month."""
-        df = pl.DataFrame(
-            {
-                "id": [1, 1, 1],
-                "date": [date(2020, 1, 31), date(2020, 2, 29), date(2020, 3, 31)],
-                "me": [100.0, 200.0, 300.0],
-            }
-        )
-        result = _hxz_add_me_lag1_ym(df, key="id", freq="monthly")
-        assert "me_lag1" in result.columns
-        vals = result.sort("date")["me_lag1"].to_list()
-        assert vals[0] is None
-        assert vals[1] == pytest.approx(100.0)
-        assert vals[2] == pytest.approx(200.0)
-
-    def test_monthly_lag_two_stocks(self):
-        """Lag should be computed independently for each id."""
-        df = pl.DataFrame(
-            {
-                "id": [1, 1, 2, 2],
-                "date": [
-                    date(2020, 1, 31),
-                    date(2020, 2, 29),
-                    date(2020, 1, 31),
-                    date(2020, 2, 29),
-                ],
-                "me": [10.0, 20.0, 30.0, 40.0],
-            }
-        )
-        result = _hxz_add_me_lag1_ym(df, key="id", freq="monthly").sort(["id", "date"])
-        me_lag1 = result["me_lag1"].to_list()
-        assert me_lag1[0] is None  # id=1, Jan
-        assert me_lag1[1] == pytest.approx(10.0)  # id=1, Feb
-        assert me_lag1[2] is None  # id=2, Jan
-        assert me_lag1[3] == pytest.approx(30.0)  # id=2, Feb
-
-    def test_monthly_lag_gap_skips_month(self):
-        """If February is missing, March lag should still be January value (YM join)."""
-        df = pl.DataFrame(
-            {
-                "id": [1, 1],
-                "date": [date(2020, 1, 31), date(2020, 3, 31)],
-                "me": [50.0, 90.0],
-            }
-        )
-        result = _hxz_add_me_lag1_ym(df, key="id", freq="monthly").sort("date")
-        # Mar's prev_ym = 202002; no row with ym=202002, so join misses → null
-        assert result["me_lag1"][1] is None
-
-    def test_monthly_lag_non_month_end_dates(self):
-        """CIZ mthcaldt is last TRADING day; lag should still resolve via YM int."""
-        df = pl.DataFrame(
-            {
-                "id": [1, 1],
-                # Jan has two dates in the same month; only the last should be
-                # used as the lag source for Feb
-                "date": [date(2020, 1, 15), date(2020, 1, 30)],
-                "me": [10.0, 99.0],
-            }
-        )
-        # Add a Feb row to check the lag
-        df2 = pl.DataFrame(
-            {
-                "id": [1],
-                "date": [date(2020, 2, 28)],
-                "me": [200.0],
-            }
-        )
-        full = pl.concat([df, df2])
-        result = _hxz_add_me_lag1_ym(full, key="id", freq="monthly").sort("date")
-        # Jan 15 and Jan 30 are in the same YM=202001; last() is 99.0
-        # Feb 28's prev_ym = 202001 → me_lag1 = 99.0
-        feb_row = result.filter(pl.col("date") == date(2020, 2, 28))
-        assert feb_row["me_lag1"][0] == pytest.approx(99.0)
-
-    def test_daily_lag_uses_shift(self):
-        """Daily freq should attach shift(1) within id group."""
-        df = pl.DataFrame(
-            {
-                "id": [1, 1, 1],
-                "date": [date(2020, 1, 1), date(2020, 1, 2), date(2020, 1, 3)],
-                "me": [10.0, 20.0, 30.0],
-            }
-        )
-        result = _hxz_add_me_lag1_ym(df, key="id", freq="daily").sort("date")
-        assert result["me_lag1"][0] is None
-        assert result["me_lag1"][1] == pytest.approx(10.0)
-        assert result["me_lag1"][2] == pytest.approx(20.0)
-
-    def test_daily_lag_two_ids(self):
-        """Daily lag is per-id; no cross-contamination."""
-        df = pl.DataFrame(
-            {
-                "id": [1, 2, 1, 2],
-                "date": [date(2020, 1, 1), date(2020, 1, 1), date(2020, 1, 2), date(2020, 1, 2)],
-                "me": [5.0, 50.0, 15.0, 150.0],
-            }
-        )
-        result = _hxz_add_me_lag1_ym(df, key="id", freq="daily").sort(["id", "date"])
-        # id=1: lag=[null, 5.0]; id=2: lag=[null, 50.0]
-        me_lag1 = result["me_lag1"].to_list()
-        nones = [v for v in me_lag1 if v is None]
-        assert len(nones) == 2
-        nonnull = [v for v in me_lag1 if v is not None]
-        assert 5.0 in nonnull
-        assert 50.0 in nonnull
 
 
 class TestHxzAttachSiccd:
@@ -362,272 +248,214 @@ class TestHxzAttachSiccd:
 # ---------------------------------------------------------------------------
 
 
-class TestHxzLoadCrsp:
-    """Tests for hxz_load_crsp: ME and returns from the world files."""
+_JAN, _FEB, _APR = date(2020, 1, 31), date(2020, 2, 29), date(2020, 4, 30)
 
-    def test_me_from_world_msf_whatever_the_price_date(self, test_paths):
+
+def _write_panel_inputs(
+    test_paths,
+    rows: list[dict],
+    siccd: dict[int, int] | None = None,
+    starts: dict[int, date] | None = None,
+) -> None:
+    """Monthly world_msf and raw CIZ files for hxz_load_panel. `rows` are
+    _write_world_msf rows that may also give sic, naics and gics; `siccd` maps a US
+    permno to its CRSP siccd, which also gets a security-info window from 2000 (or from
+    `starts[permno]`)."""
+    industry = ("sic", "naics", "gics")
+    _write_world_msf(test_paths, [{k: v for k, v in r.items() if k not in industry} for r in rows])
+    path = test_paths.interim_dir / "world_msf.parquet"
+    extra = pl.DataFrame(
+        {"id": [r["id"] for r in rows], "eom": [r["eom"] for r in rows]}
+        | {c: [r.get(c) for r in rows] for c in industry},
+        schema={"id": pl.Int64, "eom": pl.Date, "sic": pl.Int64, "naics": pl.Utf8, "gics": pl.Utf8},
+    )
+    pl.read_parquet(path).join(extra, on=["id", "eom"], how="left").write_parquet(path)
+    siccd = siccd or {}
+    us = [r for r in rows if r.get("excntry", US_EXCNTRY) == US_EXCNTRY]
+    pl.DataFrame(
+        {
+            "permno": [r["id"] for r in us],
+            "mthcaldt": [r["eom"] for r in us],
+            "usincflg": ["Y"] * len(us),
+            "siccd": [siccd.get(r["id"]) for r in us],
+        },
+        schema={"permno": pl.Int64, "mthcaldt": pl.Date, "usincflg": pl.Utf8, "siccd": pl.Int64},
+    ).write_parquet(test_paths.raw_tables_dir / "crsp_msf_v2.parquet")
+    pl.DataFrame(
+        {
+            "permno": list(siccd),
+            "secinfostartdt": [(starts or {}).get(p, date(2000, 1, 1)) for p in siccd],
+            "secinfoenddt": [None] * len(siccd),
+            "siccd": list(siccd.values()),
+        },
+        schema={
+            "permno": pl.Int64,
+            "secinfostartdt": pl.Date,
+            "secinfoenddt": pl.Date,
+            "siccd": pl.Int64,
+        },
+    ).write_parquet(test_paths.raw_tables_dir / "crsp_stksecurityinfohist.parquet")
+
+
+class TestHxzLoadPanel:
+    """hxz_load_panel: lagged ME, gap-nulled returns, universe filters and is_fin."""
+
+    _NYSE = {"primaryexch": "N"}
+
+    def test_monthly_me_lag1_needs_the_previous_calendar_month(self, test_paths):
+        """Feb sees January's ME, April (no March row) has no lag, and security 2 does
+        not borrow security 1's ME."""
+        _write_panel_inputs(
+            test_paths,
+            [
+                {"id": 1, "eom": _JAN, "me": 10.0, **self._NYSE},
+                {"id": 1, "eom": _FEB, "me": 20.0, **self._NYSE},
+                {"id": 1, "eom": _APR, "me": 40.0, **self._NYSE},
+                {"id": 2, "eom": _JAN, "me": 7.0, **self._NYSE},
+            ],
+        )
+
+        out = hxz_load_panel(test_paths, "monthly").sort("id", "date")
+
+        assert out["id"].to_list() == [1, 1, 1, 2]
+        assert out["me_lag1"].to_list() == [None, 10.0, None, None]
+
+    def test_monthly_ret_is_null_when_it_spans_a_gap(self, test_paths):
+        _write_panel_inputs(
+            test_paths,
+            [
+                {"id": 1, "eom": _JAN, "ret": 0.01, **self._NYSE},
+                {"id": 1, "eom": _APR, "ret": 0.03, "ret_lag_dif": 3, **self._NYSE},
+                {"id": 101, "eom": _APR, "ret": 0.05, "ret_lag_dif": 2, "excntry": "GBR",
+                 "source_crsp": 0, "size_grp": "large"},
+            ],
+        )  # fmt: skip
+
+        out = hxz_load_panel(test_paths, "monthly").sort("id", "date")
+
+        assert out["ret"].to_list() == [0.01, None, None]
+
+    def test_us_universe_filters_and_ex_us_needs_me(self, test_paths):
+        """US rows must be common, US-incorporated and on N/A/Q (an NYSE row without
+        ME stays); an ex US row without ME leaves the panel. bp_pool follows the FF
+        universe: NYSE in the US, size_grp small, large or mega elsewhere."""
+        gbr = {"excntry": "GBR", "source_crsp": 0, "eom": _JAN}
+        _write_panel_inputs(
+            test_paths,
+            [
+                {"id": 1, "eom": _JAN, **self._NYSE},
+                {"id": 2, "eom": _JAN, "primaryexch": "Q"},
+                {"id": 3, "eom": _JAN, "common": 0, **self._NYSE},
+                {"id": 4, "eom": _JAN, "primaryexch": "X"},
+                {"id": 5, "eom": _JAN, "me": None, **self._NYSE},
+                {"id": 101, "size_grp": "mega", **gbr},
+                {"id": 102, "size_grp": "micro", **gbr},
+                {"id": 103, "size_grp": "small", "me": None, **gbr},
+            ],
+        )
+
+        out = hxz_load_panel(test_paths, "monthly").sort("id")
+
+        assert out["id"].to_list() == [1, 2, 5, 101, 102]
+        assert out["bp_pool"].to_list() == [True, False, True, True, False]
+
+    def test_date_start(self, test_paths):
+        _write_panel_inputs(
+            test_paths,
+            [
+                {"id": 1, "eom": _JAN, **self._NYSE},
+                {"id": 1, "eom": _FEB, **self._NYSE},
+                {"id": 1, "eom": _APR, **self._NYSE},
+            ],
+        )
+
+        out = hxz_load_panel(test_paths, "monthly", date_start=date(2020, 2, 1))
+
+        assert out.sort("date")["date"].to_list() == [_FEB, _APR]
+
+    def test_us_is_fin_from_world_sic_then_crsp_siccd(self, test_paths):
+        """world_msf sic decides when present, else the CIZ siccd; with neither, null."""
+        us = [{"eom": _JAN, **self._NYSE}]
+        _write_panel_inputs(
+            test_paths,
+            [
+                {"id": 1, "sic": 6020, **us[0]},  # sic financial, siccd not
+                {"id": 2, "sic": 3000, **us[0]},  # sic wins over a financial siccd
+                {"id": 3, **us[0]},  # siccd financial
+                {"id": 4, **us[0]},  # no industry at all
+                {"id": 5, **us[0]},  # siccd financial, but no secinfo window started yet
+            ],
+            siccd={1: 3000, 2: 6020, 3: 6020, 5: 6020},
+            starts={5: date(2020, 2, 1)},
+        )
+
+        out = hxz_load_panel(test_paths, "monthly").sort("id")
+
+        assert out["is_fin"].to_list() == [True, False, True, None, None]
+
+    def test_ex_us_is_fin_naics_then_sic_then_gics(self, test_paths):
+        gbr = {"excntry": "GBR", "source_crsp": 0, "eom": _JAN, "size_grp": "small"}
+        _write_panel_inputs(
+            test_paths,
+            [
+                {"id": 1, "naics": "522110", **gbr},
+                {"id": 2, "naics": "531210", **gbr},
+                {"id": 3, "sic": 6500, **gbr},  # naics null: SIC fallback
+                {"id": 4, **gbr},  # no industry at all
+                {"id": 5, "naics": "331110", "sic": 6500, **gbr},  # NAICS wins
+                {"id": 7, "gics": "40101010", **gbr},  # GICS Financials
+                {"id": 8, "gics": "60101010", **gbr},  # GICS Real Estate
+                {"id": 9, "gics": "45102010", **gbr},  # GICS IT
+                {"id": 10, "sic": 3310, "gics": "40101010", **gbr},  # SIC wins over GICS
+            ],
+        )
+
+        out = hxz_load_panel(test_paths, "monthly").sort("id")
+
+        assert out["is_fin"].to_list() == [True, True, True, False, False, True, True, False, False]
+
+    def test_daily_me_lag1_is_previous_row_and_has_no_industry(self, test_paths):
+        d = [date(2020, 6, 1), date(2020, 6, 2), date(2020, 6, 3)]
         eom = date(2020, 6, 30)
-        n = 2
         pl.DataFrame(
             {
-                "permno": [1, 2],
-                "permco": [1, 2],
-                "mthcaldt": [eom, eom],
-                "mthprcdt": [eom, date(2020, 6, 26)],
-                "mthret": [0.01, 0.02],
-                "mthretx": [0.01, 0.02],
-                "mthprc": [10.0, 20.0],
-                "shrout": [1000.0, 1000.0],
-                "primaryexch": ["N"] * n,
-                "sharetype": ["NS"] * n,
-                "securitytype": ["EQTY"] * n,
-                "securitysubtype": ["COM"] * n,
-                "usincflg": ["Y"] * n,
-                "issuertype": ["CORP"] * n,
-            }
-        ).write_parquet(test_paths.raw_tables_dir / "crsp_msf_v2.parquet")
-        pl.DataFrame(
-            {
-                "permno": [1, 2],
-                "secinfostartdt": [date(2000, 1, 1)] * n,
-                "secinfoenddt": [None] * n,
-                "siccd": [3000, 3000],
-            },
-            schema_overrides={"secinfoenddt": pl.Date},
-        ).write_parquet(test_paths.raw_tables_dir / "crsp_stksecurityinfohist.parquet")
-        pl.DataFrame(
-            {
-                "id": [1, 2],
-                "eom": [eom, eom],
-                "source_crsp": [1, 1],
-                "common": [1, 1],
-                "ret": [0.01, 0.02],
-                "me": [11.0, 25.0],
-                "sic": [3000, 3000],
-            }
-        ).write_parquet(test_paths.interim_dir / "world_msf.parquet")
-
-        out = hxz_load_crsp(test_paths, "monthly").sort("permno")
-
-        # ME is JKP's me, also for permno 2 whose price is from June 26.
-        assert out["me"].to_list() == [11.0, 25.0]
-        assert out["ret"].to_list() == [0.01, 0.02]
-
-    def test_universe_is_jkp_common_us_incorporated_on_naq(self, test_paths):
-        """A row enters when world_msf has it as a CRSP common share (common == 1)
-        and CIZ has the company US-incorporated on N, A or Q; NYSE is exchcd 1."""
-        eom = date(2020, 6, 30)
-        n = 5
-        pl.DataFrame(
-            {
-                "permno": [1, 2, 3, 4, 5],
-                "permco": [1, 2, 3, 4, 5],
-                "mthcaldt": [eom] * n,
-                "mthretx": [0.01] * n,
-                "mthprc": [10.0] * n,
-                "shrout": [1000.0] * n,
-                "primaryexch": ["N", "Q", "N", "N", "X"],
-                "usincflg": ["Y", "Y", "Y", "N", "Y"],
-            }
-        ).write_parquet(test_paths.raw_tables_dir / "crsp_msf_v2.parquet")
-        pl.DataFrame(
-            {
-                "permno": [1],
-                "secinfostartdt": [date(2000, 1, 1)],
-                "secinfoenddt": [None],
-                "siccd": [3000],
-            },
-            schema_overrides={"secinfoenddt": pl.Date},
-        ).write_parquet(test_paths.raw_tables_dir / "crsp_stksecurityinfohist.parquet")
-        pl.DataFrame(
-            {
-                "id": [1, 2, 3, 4, 5],
-                "eom": [eom] * n,
-                "source_crsp": [1] * n,
-                "common": [1, 1, 0, 1, 1],
-                "ret": [0.01] * n,
-                "me": [1.0] * n,
-                "sic": [3000] * n,
-            }
-        ).write_parquet(test_paths.interim_dir / "world_msf.parquet")
-
-        out = hxz_load_crsp(test_paths, "monthly").sort("permno")
-
-        # 3 is not common, 4 not US-incorporated, 5 not on N/A/Q
-        assert out.select("permno", "exchcd").rows() == [(1, 1), (2, 3)]
-
-    def test_monthly_ret_from_world_msf_at_month_end(self, test_paths):
-        n = 2
-        last_trading_day = date(2020, 6, 29)
-        pl.DataFrame(
-            {
-                "permno": [1, 2],
-                "permco": [1, 2],
-                "mthcaldt": [last_trading_day] * n,
-                "mthprcdt": [last_trading_day] * n,
-                "mthret": [0.01] * n,
-                "mthretx": [0.01] * n,
-                "mthprc": [10.0, 20.0],
-                "shrout": [1000.0] * n,
-                "primaryexch": ["N"] * n,
-                "sharetype": ["NS"] * n,
-                "securitytype": ["EQTY"] * n,
-                "securitysubtype": ["COM"] * n,
-                "usincflg": ["Y"] * n,
-                "issuertype": ["CORP"] * n,
-            }
-        ).write_parquet(test_paths.raw_tables_dir / "crsp_msf_v2.parquet")
-        pl.DataFrame(
-            {
-                "permno": [1, 2],
-                "secinfostartdt": [date(2000, 1, 1)] * n,
-                "secinfoenddt": [None] * n,
-                "siccd": [3000] * n,
-            },
-            schema_overrides={"secinfoenddt": pl.Date},
-        ).write_parquet(test_paths.raw_tables_dir / "crsp_stksecurityinfohist.parquet")
-        pl.DataFrame(
-            {
-                "id": [1, 2],
-                "eom": [date(2020, 6, 30)] * n,
-                "source_crsp": [1, 0],
-                "common": [1, 1],
-                "ret": [-0.29, 0.5],
-                "me": [10.0, 20.0],
-                "sic": [3000] * n,
-            }
-        ).write_parquet(test_paths.interim_dir / "world_msf.parquet")
-
-        out = hxz_load_crsp(test_paths, "monthly").sort("permno")
-
-        # mthcaldt (June 29) matches world_msf's month-end row. id 2 is a Compustat
-        # row there, so permno 2 gets no return. The join adds no rows.
-        assert out["permno"].to_list() == [1, 2]
-        assert out["date"].to_list() == [last_trading_day] * n
-        assert out["ret"].to_list() == [-0.29, None]
-
-    def test_daily_ret_from_world_dsf(self, test_paths):
-        n = 2
-        pl.DataFrame(
-            {
-                "permno": [1, 2],
-                "permco": [1, 2],
-                "dlycaldt": [date(2020, 6, 30)] * n,
-                "dlyret": [0.01] * n,
-                "dlyretx": [0.01] * n,
-                "dlyprc": [10.0, 8.0],
-                "shrout": [1000.0] * n,
-                "primaryexch": ["N"] * n,
-                "sharetype": ["NS"] * n,
-                "securitytype": ["EQTY"] * n,
-                "securitysubtype": ["COM"] * n,
-                "usincflg": ["Y"] * n,
-                "issuertype": ["CORP"] * n,
+                "permno": [1, 1, 1, 2],
+                "dlycaldt": [*d, d[0]],
+                "usincflg": ["Y"] * 4,
+                "primaryexch": ["N"] * 4,
+                "permco": [1, 1, 1, 2],
             }
         ).write_parquet(test_paths.raw_tables_dir / "crsp_dsf_v2.parquet")
-        pl.DataFrame(
-            {
-                "id": [1, 2],
-                "date": [date(2020, 6, 30)] * n,
-                "source_crsp": [1, 0],
-                "common": [1, 1],
-                "ret": [-0.29, 0.5],
-                "me": [10.0, 8.0],
-            }
-        ).write_parquet(test_paths.interim_dir / "world_dsf.parquet")
+        gbr = {"excntry": "GBR", "source_crsp": 0, "eom": eom}
+        _write_world_dsf(
+            test_paths,
+            [
+                {"id": 1, "date": d[0], "me": 10.0, "eom": eom},
+                {"id": 1, "date": d[1], "me": 11.0, "eom": eom, "ret_lag_dif": 9},
+                {"id": 1, "date": d[2], "me": 12.0, "eom": eom},
+                {"id": 2, "date": d[0], "me": 7.0, "eom": eom},
+                {"id": 101, "date": d[0], "me": 5.0, **gbr},
+                {"id": 101, "date": d[1], "me": 6.0, **gbr},
+                {"id": 102, "date": d[1], "me": None, **gbr},
+            ],
+        )
+        _write_world_msf(
+            test_paths,
+            [
+                {"id": i, "eom": date(2020, 5, 31), "excntry": "GBR", "source_crsp": 0}
+                for i in (101, 102)
+            ],
+        )
 
-        out = hxz_load_crsp(test_paths, "daily").sort("permno")
+        out = hxz_load_panel(test_paths, "daily").sort("id", "date")
 
-        assert out["permno"].to_list() == [1, 2]
-        assert out["ret"].to_list() == [-0.29, None]
-
-
-class TestHxzLoadCrspPrices:
-    """hxz_load_crsp: the industry columns by frequency."""
-
-    _UNIVERSE = {
-        "sharetype": "NS",
-        "securitytype": "EQTY",
-        "securitysubtype": "COM",
-        "usincflg": "Y",
-        "issuertype": "CORP",
-        "primaryexch": "N",
-    }
-
-    def test_is_fin_from_world_msf_sic_then_crsp_siccd(self, test_paths):
-        """is_fin reads JKP's world_msf sic (Compustat first) and falls back to CRSP siccd."""
-        eom = date(2020, 6, 30)
-        n = 3
-        pl.DataFrame(
-            {
-                "permno": [1, 2, 3],
-                "permco": [1, 2, 3],
-                "mthcaldt": [eom] * n,
-                "mthprcdt": [eom] * n,
-                "mthret": [0.01] * n,
-                "mthretx": [0.01] * n,
-                "mthprc": [10.0] * n,
-                "shrout": [1000.0] * n,
-                **{k: [v] * n for k, v in self._UNIVERSE.items()},
-            }
-        ).write_parquet(test_paths.raw_tables_dir / "crsp_msf_v2.parquet")
-        pl.DataFrame(
-            {
-                "permno": [1, 2, 3],
-                "secinfostartdt": [date(2000, 1, 1)] * n,
-                "secinfoenddt": [None] * n,
-                "siccd": [3000, 6020, 6020],
-            },
-            schema_overrides={"secinfoenddt": pl.Date},
-        ).write_parquet(test_paths.raw_tables_dir / "crsp_stksecurityinfohist.parquet")
-        pl.DataFrame(
-            {
-                "id": [1, 2, 3],
-                "eom": [eom] * n,
-                "source_crsp": [1] * n,
-                "common": [1] * n,
-                "ret": [0.01] * n,
-                "me": [10.0] * n,
-                "sic": [6020, 3000, None],
-            }
-        ).write_parquet(test_paths.interim_dir / "world_msf.parquet")
-
-        out = hxz_load_crsp(test_paths, "monthly").sort("permno")
-
-        assert out["is_fin"].to_list() == [True, False, True]
-
-    def test_daily_has_me_without_industry_columns(self, test_paths):
-        """Daily ME is world_dsf me, and no stksecurityinfohist is read (none written)."""
-        n = 2
-        pl.DataFrame(
-            {
-                "permno": [1, 1],
-                "permco": [1, 1],
-                "dlycaldt": [date(2020, 6, 29), date(2020, 6, 30)],
-                "dlyret": [0.01, 0.02],
-                "dlyretx": [0.01, 0.02],
-                "dlyprc": [10.0, -12.0],
-                "shrout": [1000.0, 1000.0],
-                **{k: [v] * n for k, v in self._UNIVERSE.items()},
-            }
-        ).write_parquet(test_paths.raw_tables_dir / "crsp_dsf_v2.parquet")
-        pl.DataFrame(
-            {
-                "id": [1, 1],
-                "date": [date(2020, 6, 29), date(2020, 6, 30)],
-                "source_crsp": [1, 1],
-                "common": [1, 1],
-                "ret": [0.01, 0.02],
-                "me": [10.0, 12.0],
-            }
-        ).write_parquet(test_paths.interim_dir / "world_dsf.parquet")
-
-        out = hxz_load_crsp(test_paths, "daily").sort("date")
-
-        assert out.columns == [
-            "permno", "permco", "date", "ret", "retx", "prc", "shrout", "me", "exchcd",
-        ]  # fmt: skip
-        assert out["me"].to_list() == [10.0, 12.0]
+        assert out.columns == ["excntry", "date", "me", "bp_pool", "id", "ret", "me_lag1"]
+        assert out.filter(pl.col("id") == 1)["me_lag1"].to_list() == [None, 10.0, 11.0]
+        assert out.filter(pl.col("id") == 2)["me_lag1"].to_list() == [None]
+        assert out.filter(pl.col("id") == 101)["me_lag1"].to_list() == [None, 5.0]
+        assert 102 not in out["id"].to_list()  # ex US without ME
+        # a return over more than FF_RET_MAX_GAP_DAYS days is null
+        assert out.filter(pl.col("id") == 1)["ret"].to_list() == [0.01, None, 0.01]
 
 
 class TestHxzLoadFundq:
@@ -732,225 +560,6 @@ class TestJkpQuarterlyRoe:
         ]
 
 
-class TestHxzLoadPanelRow:
-    """hxz_load_panel_row: gvkey screen, (id, eom) industry dedup and is_fin (monthly only)."""
-
-    _SCHEMA = {
-        "excntry": pl.Utf8,
-        "id": pl.Int64,
-        "gvkey": pl.Utf8,
-        "eom": pl.Date,
-        "ret": pl.Float64,
-        "me": pl.Float64,
-        "size_grp": pl.Utf8,
-        "common": pl.Int64,
-        "obs_main": pl.Int64,
-        "primary_sec": pl.Int64,
-        "exch_main": pl.Int64,
-        "ret_lag_dif": pl.Int64,
-        "naics": pl.Utf8,
-        "sic": pl.Int64,
-        "gics": pl.Utf8,
-    }
-
-    @classmethod
-    def _write_msf(cls, test_paths, rows: list[dict]) -> None:
-        """world_msf rows that pass the ROW universe unless overridden."""
-        base = {
-            "excntry": "GBR",
-            "id": 1,
-            "gvkey": "g1",
-            "eom": date(2020, 6, 30),
-            "ret": 0.01,
-            "me": 10.0,
-            "size_grp": "small",
-            "common": 1,
-            "obs_main": 1,
-            "primary_sec": 1,
-            "exch_main": 1,
-            "ret_lag_dif": 1,
-            "naics": None,
-            "sic": None,
-            "gics": None,
-        }
-        pl.DataFrame([base | r for r in rows], schema=cls._SCHEMA).write_parquet(
-            test_paths.interim_dir / "world_msf.parquet"
-        )
-
-    def test_monthly_is_fin_rule_and_null_gvkey_dropped(self, test_paths):
-        self._write_msf(
-            test_paths,
-            [
-                {"id": 1, "gvkey": "g1", "naics": "522110"},
-                {"id": 2, "gvkey": "g2", "naics": "531210"},
-                {"id": 3, "gvkey": "g3", "sic": 6500},  # naics null: SIC fallback
-                {"id": 4, "gvkey": "g4"},  # no industry at all
-                {"id": 5, "gvkey": "g5", "naics": "331110", "sic": 6500},  # NAICS wins
-                {"id": 6, "gvkey": None, "naics": "522110"},
-                {"id": 7, "gvkey": "g7", "gics": "40101010"},  # GICS fallback: Financials
-                {"id": 8, "gvkey": "g8", "gics": "60101010"},  # GICS fallback: Real Estate
-                {"id": 9, "gvkey": "g9", "gics": "45102010"},  # GICS fallback: IT
-                {"id": 10, "gvkey": "g10", "sic": 3310, "gics": "40101010"},  # SIC wins
-            ],
-        )
-
-        out = hxz_load_panel_row(test_paths, "monthly").sort("id")
-
-        assert out.columns == [
-            "excntry", "id", "gvkey", "date", "ret", "me", "size_grp", "naics", "sic", "gics",
-            "is_fin",
-        ]  # fmt: skip
-        assert out["id"].to_list() == [1, 2, 3, 4, 5, 7, 8, 9, 10]
-        assert out["is_fin"].to_list() == [True, True, True, False, False, True, True, False, False]
-
-    def test_monthly_duplicate_industry_rows_do_not_multiply_panel_rows(self, test_paths):
-        # Each id has a kept row plus a twin outside the universe (obs_main 0) that carries
-        # the winning industry: non-null naics, then larger naics, then larger sic.
-        self._write_msf(
-            test_paths,
-            [
-                {"id": 11, "sic": 2000},
-                {"id": 11, "obs_main": 0, "naics": "52", "sic": 100},
-                {"id": 12, "naics": "33", "sic": 1000},
-                {"id": 12, "obs_main": 0, "naics": "52", "sic": 5},
-                {"id": 13, "sic": 2000},
-                {"id": 13, "obs_main": 0, "sic": 6500},
-            ],
-        )
-
-        out = hxz_load_panel_row(test_paths, "monthly").sort("id")
-
-        assert out["id"].to_list() == [11, 12, 13]
-        assert out["naics"].to_list() == ["52", "52", None]
-        assert out["sic"].to_list() == [100, 5, 6500]
-        assert out["is_fin"].to_list() == [True, True, True]
-
-    def test_daily_has_no_industry_columns_and_drops_null_gvkey(self, test_paths):
-        # Daily gvkey and size_grp come from the month's world_msf row.
-        self._write_msf(
-            test_paths,
-            [
-                {"id": 1, "gvkey": "g1", "naics": "52", "sic": 6000},
-                {"id": 2, "gvkey": None, "naics": "52", "sic": 6000},
-            ],
-        )
-        dates = [date(2020, 6, 29), date(2020, 6, 30)]
-        pl.DataFrame(
-            {
-                "excntry": ["GBR"] * 4,
-                "id": [1, 1, 2, 2],
-                "eom": [date(2020, 6, 30)] * 4,
-                "date": dates * 2,
-                "ret": [0.01] * 4,
-                "me": [10.0] * 4,
-                "ret_lag_dif": [1] * 4,
-                "common": [1] * 4,
-                "obs_main": [1] * 4,
-                "primary_sec": [1] * 4,
-                "exch_main": [1] * 4,
-            }
-        ).write_parquet(test_paths.interim_dir / "world_dsf.parquet")
-
-        out = hxz_load_panel_row(test_paths, "daily").sort("date")
-
-        assert out.columns == ["excntry", "id", "gvkey", "date", "ret", "me", "size_grp"]
-        assert out["id"].to_list() == [1, 1]
-        assert out["date"].to_list() == dates
-
-
-class TestHxzLoadReturns:
-    """hxz_load_returns: US + ROW concatenation, me_lag1 and date_start. The two loaders are
-    replaced by small frames."""
-
-    @staticmethod
-    def _patch(monkeypatch, us: pl.DataFrame, row: pl.DataFrame) -> None:
-        def fake_crsp(paths, freq, date_start=None):
-            return us if date_start is None else us.filter(pl.col("date") >= date_start)
-
-        monkeypatch.setattr(af, "hxz_load_crsp", fake_crsp)
-        monkeypatch.setattr(af, "hxz_load_panel_row", lambda paths, freq: row)
-
-    @staticmethod
-    def _monthly_frames() -> tuple[pl.DataFrame, pl.DataFrame]:
-        us = pl.DataFrame(
-            {
-                "permno": [1, 1, 1, 2],
-                "date": [
-                    date(2020, 1, 31),
-                    date(2020, 2, 29),
-                    date(2020, 4, 30),
-                    date(2020, 1, 31),
-                ],
-                "ret": [0.01, 0.02, 0.03, 0.04],
-                "me": [10.0, 20.0, 40.0, 7.0],
-            }
-        )
-        row = pl.DataFrame(
-            {
-                "excntry": ["GBR", "GBR"],
-                "id": [10, 10],
-                "gvkey": ["g10", "g10"],
-                "date": [date(2020, 1, 31), date(2020, 2, 29)],
-                "ret": [0.05, 0.06],
-                "me": [5.0, 6.0],
-            }
-        )
-        return us, row
-
-    def test_monthly_us_keys_and_me_lag1_by_calendar_month(self, test_paths, monkeypatch):
-        self._patch(monkeypatch, *self._monthly_frames())
-
-        out = hxz_load_returns(test_paths, "monthly").sort("excntry", "id", "date")
-
-        us = out.filter(pl.col("excntry") == "USA")
-        assert (us["id"] == us["permno"]).all()
-        assert us["id"].to_list() == [1, 1, 1, 2]
-        # Feb sees January's ME; April has no March row; first rows have no lag.
-        assert us["me_lag1"].to_list() == [None, 10.0, None, None]
-        gbr = out.filter(pl.col("excntry") == "GBR")
-        assert gbr["id"].to_list() == [10, 10]
-        assert gbr["me_lag1"].to_list() == [None, 5.0]
-
-    def test_date_start_filters_us_and_row(self, test_paths, monkeypatch):
-        self._patch(monkeypatch, *self._monthly_frames())
-
-        out = hxz_load_returns(test_paths, "monthly", date_start=date(2020, 2, 1))
-
-        assert out.sort("excntry", "id", "date").select("excntry", "id", "date").rows() == [
-            ("GBR", 10, date(2020, 2, 29)),
-            ("USA", 1, date(2020, 2, 29)),
-            ("USA", 1, date(2020, 4, 30)),
-        ]
-
-    def test_daily_me_lag1_is_previous_row(self, test_paths, monkeypatch):
-        days = [date(2020, 1, 2), date(2020, 1, 3), date(2020, 1, 6)]
-        us = pl.DataFrame(
-            {
-                "permno": [1, 1, 1, 2],
-                "date": [*days, days[0]],
-                "ret": [0.01] * 4,
-                "me": [10.0, 11.0, 12.0, 7.0],
-            }
-        )
-        row = pl.DataFrame(
-            {
-                "excntry": ["GBR"] * 2,
-                "id": [10, 10],
-                "gvkey": ["g10"] * 2,
-                "date": days[:2],
-                "ret": [0.01] * 2,
-                "me": [5.0, 6.0],
-            }
-        )
-        self._patch(monkeypatch, us, row)
-
-        out = hxz_load_returns(test_paths, "daily").sort("excntry", "id", "date")
-
-        assert out.filter(pl.col("id") == 1)["me_lag1"].to_list() == [None, 10.0, 11.0]
-        assert out.filter(pl.col("id") == 2)["me_lag1"].to_list() == [None]  # not 1's last ME
-        assert out.filter(pl.col("id") == 10)["me_lag1"].to_list() == [None, 5.0]
-
-
 # ---------------------------------------------------------------------------
 # Stage 4 helpers
 # ---------------------------------------------------------------------------
@@ -966,25 +575,43 @@ class TestHxzNyseBreaks:
         )
 
     def test_nyse_only_filter(self):
-        """Only exchcd==1 stocks contribute to breakpoints."""
+        """Only bp_pool (NYSE) stocks contribute to breakpoints."""
         df = self._make_panel(
             [
-                {"date": date(2020, 6, 30), "exchcd": 1, "elig": True, "me": 100.0, "inv": 0.1},
-                {"date": date(2020, 6, 30), "exchcd": 2, "elig": True, "me": 999.0, "inv": 0.9},
-                {"date": date(2020, 6, 30), "exchcd": 3, "elig": True, "me": 888.0, "inv": 0.8},
+                {"date": date(2020, 6, 30), "bp_pool": True, "elig": True, "me": 100.0, "inv": 0.1},
+                {
+                    "date": date(2020, 6, 30),
+                    "bp_pool": False,
+                    "elig": True,
+                    "me": 999.0,
+                    "inv": 0.9,
+                },
+                {
+                    "date": date(2020, 6, 30),
+                    "bp_pool": False,
+                    "elig": True,
+                    "me": 888.0,
+                    "inv": 0.8,
+                },
             ]
         )
         specs = [("me", 0.5, "sizemedn")]
         result = _hxz_nyse_breaks(df, specs)
-        # Only exchcd==1 stock has me=100, median = 100
+        # Only the bp_pool stock has me=100, median = 100
         assert result["sizemedn"][0] == pytest.approx(100.0)
 
     def test_elig_filter(self):
         """Non-eligible stocks (elig=False) are excluded from breakpoints."""
         df = self._make_panel(
             [
-                {"date": date(2020, 6, 30), "exchcd": 1, "elig": True, "me": 100.0, "inv": 0.2},
-                {"date": date(2020, 6, 30), "exchcd": 1, "elig": False, "me": 999.0, "inv": 0.9},
+                {"date": date(2020, 6, 30), "bp_pool": True, "elig": True, "me": 100.0, "inv": 0.2},
+                {
+                    "date": date(2020, 6, 30),
+                    "bp_pool": True,
+                    "elig": False,
+                    "me": 999.0,
+                    "inv": 0.9,
+                },
             ]
         )
         specs = [("me", 0.5, "sizemedn")]
@@ -995,7 +622,7 @@ class TestHxzNyseBreaks:
         """30th and 70th percentile breaks are correct for simple sequence."""
         # 10 stocks with me = 1,2,...,10 → Q30=3, Q70=7 (QUANTILE_DISC)
         rows = [
-            {"date": date(2020, 6, 30), "exchcd": 1, "elig": True, "me": float(i), "inv": 0.1}
+            {"date": date(2020, 6, 30), "bp_pool": True, "elig": True, "me": float(i), "inv": 0.1}
             for i in range(1, 11)
         ]
         df = self._make_panel(rows)
@@ -1007,10 +634,16 @@ class TestHxzNyseBreaks:
     def test_per_date_grouping(self):
         """Breakpoints computed separately for each date."""
         rows = [
-            {"date": date(2020, 6, 30), "exchcd": 1, "elig": True, "me": float(i), "inv": 0.1}
+            {"date": date(2020, 6, 30), "bp_pool": True, "elig": True, "me": float(i), "inv": 0.1}
             for i in range(1, 5)
         ] + [
-            {"date": date(2020, 7, 31), "exchcd": 1, "elig": True, "me": float(i * 10), "inv": 0.1}
+            {
+                "date": date(2020, 7, 31),
+                "bp_pool": True,
+                "elig": True,
+                "me": float(i * 10),
+                "inv": 0.1,
+            }
             for i in range(1, 5)
         ]
         df = self._make_panel(rows)
@@ -1039,7 +672,7 @@ class TestHxzCountryBreaks:
                 "excntry": "GBR",
                 "date": date(2020, 6, 30),
                 "elig": True,
-                "size_grp": "large",
+                "bp_pool": True,
                 "me": float(i),
                 "inv": 0.1,
             }
@@ -1057,7 +690,7 @@ class TestHxzCountryBreaks:
                 "excntry": "GBR",
                 "date": date(2020, 6, 30),
                 "elig": True,
-                "size_grp": "large",
+                "bp_pool": True,
                 "me": float(i),
                 "inv": 0.1,
             }
@@ -1075,7 +708,7 @@ class TestHxzCountryBreaks:
                 "excntry": "GBR",
                 "date": date(2020, 6, 30),
                 "elig": True,
-                "size_grp": "large",
+                "bp_pool": True,
                 "me": float(i),
                 "inv": 0.1,
             }
@@ -1085,7 +718,7 @@ class TestHxzCountryBreaks:
                 "excntry": "GBR",
                 "date": date(2020, 6, 30),
                 "elig": False,
-                "size_grp": "large",
+                "bp_pool": True,
                 "me": 999.0,
                 "inv": 0.9,
             }
@@ -1097,13 +730,13 @@ class TestHxzCountryBreaks:
         assert len(result) == 1
 
     def test_size_grp_filter(self):
-        """Only size_grp in {small, large, mega} contribute."""
+        """Only bp_pool (size_grp small, large or mega) stocks contribute."""
         rows = [
             {
                 "excntry": "GBR",
                 "date": date(2020, 6, 30),
                 "elig": True,
-                "size_grp": "micro",
+                "bp_pool": False,
                 "me": float(i),
                 "inv": 0.1,
             }
@@ -1122,7 +755,7 @@ class TestHxzCountryBreaks:
                 "excntry": "GBR",
                 "date": date(2020, 6, 30),
                 "elig": True,
-                "size_grp": "large",
+                "bp_pool": True,
                 "me": float(i),
                 "inv": 0.1,
             }
@@ -1133,7 +766,7 @@ class TestHxzCountryBreaks:
                 "excntry": "DEU",
                 "date": date(2020, 6, 30),
                 "elig": True,
-                "size_grp": "large",
+                "bp_pool": True,
                 "me": float(i * 100),
                 "inv": 0.2,
             }
@@ -1156,17 +789,14 @@ class TestHxzClassifySizeIa:
             pl.col("me", "inv", "be_a").cast(pl.Float64),
         )
         # _hxz_classify_size_ia splits on excntry; the ROW slice (empty for
-        # pure-US frames) still selects ["excntry","id","gvkey",...] and calls
-        # _hxz_country_breaks which references size_grp — add both null columns.
-        if "size_grp" not in df.columns:
-            df = df.with_columns(pl.lit(None, dtype=pl.Utf8).alias("size_grp"))
+        # pure-US frames) still selects ["excntry","id","gvkey",...] — add a null gvkey.
         if "gvkey" not in df.columns:
             df = df.with_columns(pl.lit(None, dtype=pl.Utf8).alias("gvkey"))
         return df
 
     def test_us_sizeport_assignment(self):
         """US: stock at/below NYSE median gets sizeport=1, above gets sizeport=2."""
-        # 4 NYSE stocks, me=[10,20,30,40], median=20; exchcd=1
+        # 4 NYSE stocks, me=[10,20,30,40], median=20; bp_pool
         # 2 non-NYSE stocks also present for NYSE filter test
         rows = [
             {
@@ -1174,7 +804,7 @@ class TestHxzClassifySizeIa:
                 "id": i,
                 "permno": i,
                 "date": date(2020, 6, 30),
-                "exchcd": 1,
+                "bp_pool": True,
                 "elig": True,
                 "me": float(i * 10),
                 "inv": 0.1,
@@ -1201,7 +831,7 @@ class TestHxzClassifySizeIa:
                 "id": i,
                 "permno": i,
                 "date": date(2020, 6, 30),
-                "exchcd": 1,
+                "bp_pool": True,
                 "elig": be is not None and be > 0 and not fin,
                 "me": me,
                 "inv": 0.1,
@@ -1230,7 +860,7 @@ class TestHxzClassifySizeIa:
                 "id": i,
                 "permno": i,
                 "date": date(2020, 6, 30),
-                "exchcd": 1,
+                "bp_pool": True,
                 "elig": True,
                 "me": 100.0,
                 "inv": round(i * 0.1, 1),
@@ -1256,7 +886,7 @@ class TestHxzClassifySizeIa:
                 "id": 1,
                 "permno": 1,
                 "date": date(2020, 6, 30),
-                "exchcd": 1,
+                "bp_pool": True,
                 "elig": False,
                 "me": 100.0,
                 "inv": 0.2,
@@ -1270,7 +900,7 @@ class TestHxzClassifySizeIa:
                 "id": i,
                 "permno": i,
                 "date": date(2020, 6, 30),
-                "exchcd": 1,
+                "bp_pool": True,
                 "elig": True,
                 "me": float(i * 10),
                 "inv": round(i * 0.1, 1),
@@ -1294,21 +924,17 @@ class TestHxzClassifySizeIa:
                 "gvkey": str(i),
                 "date": date(2020, 6, 30),
                 "elig": True,
-                "size_grp": "large",
+                "bp_pool": True,
                 "me": float(i * 10),
                 "inv": round(i * 0.1, 1),
                 "be_a": 100.0,
                 "is_fin": False,
-                # exchcd required even for ROW frames because US slice (empty)
-                # passes through _hxz_nyse_breaks which references exchcd
-                "exchcd": None,
             }
             for i in range(1, 5)  # only 4 stocks, below gate
         ]
         df = pl.DataFrame(rows).with_columns(
             pl.col("date").cast(pl.Date),
             pl.col("me", "inv", "be_a").cast(pl.Float64),
-            pl.col("exchcd").cast(pl.Int64),
         )
         # US slice (empty) selects ["excntry","id","permno",...] — add null permno
         df = df.with_columns(pl.lit(None, dtype=pl.Int64).alias("permno"))
@@ -1324,7 +950,7 @@ class TestHxzClassifySizeIa:
                 "id": i,
                 "permno": i,
                 "date": date(2020, 6, 30),
-                "exchcd": 1,
+                "bp_pool": True,
                 "elig": True,
                 "me": float(i * 10),
                 "inv": round(i * 0.1, 1),
@@ -1343,23 +969,19 @@ class TestHxzClassifyRoe:
     """Tests for _hxz_classify_roe: monthly ROE sort."""
 
     def _make_us_roe(self, n_stocks=10, base_date=date(2020, 1, 31)):
-        # size_grp required: _hxz_classify_roe splits by excntry; empty ROW
-        # slice still runs _hxz_country_breaks which references size_grp.
         return pl.DataFrame(
             {
                 "excntry": ["USA"] * n_stocks,
                 "id": list(range(1, n_stocks + 1)),
                 "permno": list(range(1, n_stocks + 1)),
                 "date": [base_date] * n_stocks,
-                "exchcd": [1] * n_stocks,
+                "bp_pool": [True] * n_stocks,
                 "is_fin": [False] * n_stocks,
                 "roe": [round(i * 0.1, 1) for i in range(1, n_stocks + 1)],
-                "size_grp": [None] * n_stocks,
             }
         ).with_columns(
             pl.col("date").cast(pl.Date),
             pl.col("roe").cast(pl.Float64),
-            pl.col("size_grp").cast(pl.Utf8),
         )
 
     def test_us_roeport_assignment(self):
@@ -1398,22 +1020,18 @@ class TestHxzClassifyRoe:
 
     def test_row_below_gate_gets_null_roeport(self):
         """ROW with fewer than FACTOR_MIN_STOCKS_BP eligible stocks → null roeport."""
-        # exchcd required: _hxz_classify_roe splits by excntry; empty US slice
-        # still runs _hxz_nyse_breaks which references exchcd.
         df = pl.DataFrame(
             {
                 "excntry": ["DEU"] * 5,
                 "id": list(range(1, 6)),
                 "date": [date(2020, 1, 31)] * 5,
                 "is_fin": [False] * 5,
-                "size_grp": ["large"] * 5,
+                "bp_pool": [True] * 5,
                 "roe": [0.1, 0.2, 0.3, 0.4, 0.5],
-                "exchcd": [None] * 5,
             }
         ).with_columns(
             pl.col("date").cast(pl.Date),
             pl.col("roe").cast(pl.Float64),
-            pl.col("exchcd").cast(pl.Int64),
         )
         result = _hxz_classify_roe(df)
         assert result["roeport"].is_null().all()
@@ -1754,10 +1372,8 @@ class TestHxzClassifyPortfolios:
                 "me": [100.0] * n,
                 "me_lag1": [90.0] * n,
                 "is_fin": [is_fin] * n,
-                "exchcd": [1] * n,
-                "size_grp": [None] * n,
-            },
-            schema_overrides={"size_grp": pl.Utf8},
+                "bp_pool": [True] * n,
+            }
         )
 
     def _annual(self) -> pl.DataFrame:
