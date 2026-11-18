@@ -3,6 +3,10 @@ This change log keeps track of changes to the underlying data set. In brackets, 
 
 This repository ports the original SAS pipeline ([ReplicationCrisis](https://github.com/bkelly-lab/ReplicationCrisis)) to Python using Polars. Entries up to and including 05-03-2025 are from the original change log.
 
+## DD-MM-YYYY
+__Changes__:
+- New column `csho_gr1` in `accounting_data/annual.parquet`: the fiscal-year change in split-adjusted shares outstanding, `csho × ajex` for North America and `cshoi × ajexi` for Compustat Global, divided by the same of the previous report minus 1 ([#361](https://github.com/bkelly-lab/jkp-data/pull/361)). For foreign firms with US listings, mostly ADRs, the two databases count shares in different units (ADR units in North America, home-market shares in Global), so the change is computed within each database before the two are combined. It requires the previous report from the same database to have a fiscal year exactly one lower and both share counts to be positive. Like every other column, it comes from the report that is kept (Global when both databases have it), so in a year a firm moves from North America to Global the value is missing unless Global also has the previous year: of 462 such years, 11 have a value; of 82 moves from Global to North America, 54 do. The rule is our choice. 1,297,318 of the 1,591,800 annual reports have a value (796,078 of 1,010,030 Global, 501,240 of 581,770 North America). `accounting_data/quarterly.parquet` gets the column too, always missing, like the other annual-only items such as `emp`. No other column or row changes.
+
 ## 30-11-2026
 __Changes__:
 - New characteristic `acc_at`: balance-sheet accruals over the average of total assets now and 12 months earlier. It uses the new helper `acc_x` = yearly change in `cowc_x` + yearly change in `txp` - `dp`, the accruals of Sloan (1996) that Stambaugh and Yuan use.
