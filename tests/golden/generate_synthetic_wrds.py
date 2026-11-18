@@ -948,8 +948,6 @@ def gen_acc_std_ann(funda: pl.DataFrame, g_funda: pl.DataFrame) -> pl.DataFrame:
             mibn=pl.col("mibn"),
             at_x=pl.col("at"),
             ni_x=pl.col("ib"),
-            ebitda_x=ebitda_x,
-            xint=pl.col("xint"),
         )
 
     reports = pl.concat(
@@ -1165,8 +1163,6 @@ def write_synthetic_wrds(out_dir: Path, seed: int = SEED) -> None:
 
     # HXZ inputs, from their own streams so the FF inputs above do not depend on them.
     hrng = np.random.default_rng(seed + 2)
-    _write(funda, out_dir, "comp_funda")
-    _write(g_funda, out_dir, "comp_g_funda")
     fundq = gen_comp_fundq(reg, hrng)
     _write(fundq, out_dir, "comp_fundq")
     _write(gen_acc_std_qtr(fundq), out_dir, "acc_std_qtr")
