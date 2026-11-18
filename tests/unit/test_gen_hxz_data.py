@@ -1335,6 +1335,38 @@ class TestHxzCharacteristicTables:
         )
         return fundq_us
 
+    def test_row_roe_runs_18_months_from_its_announcement(self, test_paths):
+        """Without a newer report, an announced ex-US Roe lasts 18 months after the
+        announcement (g11: March 2019 -> September 2020); an announcement more than
+        18 months after the fiscal year-end gives no Roe (g12: August 2020)."""
+        lo, hi = date(2017, 12, 1), date(2021, 6, 1)
+        self._write_msf(
+            test_paths, [("GBR", 11, "g11", 0, None, lo, hi), ("GBR", 12, "g12", 0, None, lo, hi)]
+        )
+        d17, d18 = date(2017, 12, 31), date(2018, 12, 31)
+        self._write_accounting(
+            test_paths,
+            [(g, d, 1.0, ni) for g in ("g11", "g12") for d, ni in ((d17, 0.0), (d18, 0.2))],
+            [],
+        )
+        pl.DataFrame(
+            {
+                "source": ["ibes", "ibes"],
+                "gvkey": ["g11", "g12"],
+                "datadate": [d18, d18],
+                "rdq": [date(2019, 3, 15), date(2020, 8, 3)],
+            }
+        ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
+        fundq_us = pl.DataFrame(
+            schema={"gvkey": pl.Utf8, "datadate": pl.Date, "rdq": pl.Date, "roe": pl.Float64}
+        )
+
+        roe = hxz_roe_by_month(test_paths, fundq_us)
+
+        months = roe.filter(pl.col("id") == 11)["ym"]
+        assert (months.min(), months.max()) == (2019 * 12 + 4, 2020 * 12 + 9)
+        assert roe.filter(pl.col("id") == 12).is_empty()
+
     def test_annual_table(self, test_paths):
         """Fiscal year y-1 applies to port_year y through the June-y gvkey; the
         class 31 without one takes its permco's record."""

@@ -11531,11 +11531,13 @@ def hxz_roe_by_month(paths: DataPaths, fundq_us: pl.DataFrame) -> pl.DataFrame:
            announcement (rdq) to HXZ_US_ROE_MAX_LAG_MONTHS after the quarter end;
            the latest quarter wins (_hxz_us_roe_windows, _hxz_us_roe_by_month).
         2) Elsewhere: jkp's annual Roe (_jkp_annual_roe), usable from the month after
-           its announcement to HXZ_ROW_ROE_MAX_LAG_MONTHS after the fiscal year-end;
-           the latest fiscal year wins. The announcement is the earliest date in
+           its announcement to HXZ_ROW_ROE_MAX_LAG_MONTHS after it; the latest fiscal
+           year wins. An announcement more than HXZ_ROW_ROE_MAX_LAG_MONTHS after the
+           fiscal year-end gives no Roe. The announcement is the earliest date in
            announcement_dates (any source or periodicity) for the gvkey's period
            ending in the fiscal year-end month, after that month-end; without one,
-           Roe starts HXZ_ROW_ROE_FALLBACK_LAG_MONTHS after the fiscal year-end.
+           Roe is usable from HXZ_ROW_ROE_FALLBACK_LAG_MONTHS to
+           HXZ_ROW_ROE_MAX_LAG_MONTHS after the fiscal year-end.
         3) Each security-month takes the Roe of the gvkey on its world_msf row (for a
            CRSP security, JKP's CCM link), quarterly in the US and annual elsewhere; a
            CRSP class without one takes its permco's Roe (_hxz_us_class_fill).
@@ -11556,9 +11558,16 @@ def hxz_roe_by_month(paths: DataPaths, fundq_us: pl.DataFrame) -> pl.DataFrame:
         .with_columns(pl.col("gvkey").cast(pl.Utf8), fye_ym=dd_ym)
         .join(announced, on=["gvkey", "fye_ym"], how="left")
         .with_columns(
+            # An announcement more than HXZ_ROW_ROE_MAX_LAG_MONTHS after the fiscal
+            # year-end gives no Roe (null end).
             ym=pl.int_ranges(
                 pl.coalesce(pl.col("ann_ym") + 1, dd_ym + HXZ_ROW_ROE_FALLBACK_LAG_MONTHS),
-                dd_ym + HXZ_ROW_ROE_MAX_LAG_MONTHS + 1,
+                pl.when(pl.col("ann_ym").is_null())
+                .then(dd_ym)
+                .when(pl.col("ann_ym") <= dd_ym + HXZ_ROW_ROE_MAX_LAG_MONTHS)
+                .then(pl.col("ann_ym"))
+                + HXZ_ROW_ROE_MAX_LAG_MONTHS
+                + 1,
             )
         )
         .explode("ym")
@@ -11826,8 +11835,8 @@ def gen_hxz_data(
         - Ex-US Roe is annual: net income over the book equity reported 12 months
           earlier (Hou, Xue and Zhang's (2020) 1-year-lagged book equity), usable from
           the month after its announcement (IBES, or Compustat rdq in Canada) to 18
-          months after the fiscal year-end, or from 6 months after the fiscal
-          year-end when it has no announcement date. The lag is the accounting stage's,
+          months after it, or from 6 to 18 months after the fiscal year-end when it
+          has no announcement date. The lag is the accounting stage's,
           the same one I/A uses, so Roe is null when the firm has no report exactly
           12 months earlier, e.g. after a fiscal year-end change.
         - Timing: a characteristic at eom t is the value that sorted the
