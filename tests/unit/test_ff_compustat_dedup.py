@@ -28,8 +28,8 @@ from jkp.data.aux_functions import (
 def test_select_ff_fiscal_records_latest_record_per_year():
     # A fiscal-year-end change gives two 2019 records; the latest (12-31) is kept.
     # A record with no BE, OP or INV drops before the pick, so 002 keeps its March
-    # 2020 record. BE <= 0 (be_x null, seq_x reported) becomes 0; missing inputs
-    # (seq_x null) stay null.
+    # 2020 record. be is JKP's be_x, null when BE <= 0, so 003 (no BE, OP or INV)
+    # drops.
     jkp_acc = pl.DataFrame(
         {
             "gvkey": ["001"] * 4 + ["002"] * 2 + ["003", "004"],
@@ -44,11 +44,10 @@ def test_select_ff_fiscal_records_latest_record_per_year():
                 date(2020, 12, 31),
             ],
             "be_x": [1.0, 2.0, 3.0, 4.0, 5.0, None, None, None],
-            "seq_x": [1.0, 2.0, 3.0, 4.0, 5.0, None, -3.0, None],
             "op": [None] * 7 + [0.2],
             "at_gr1": [None] * 8,
         },
-        schema_overrides=dict.fromkeys(["be_x", "seq_x", "op", "at_gr1"], pl.Float64),
+        schema_overrides=dict.fromkeys(["be_x", "op", "at_gr1"], pl.Float64),
     )
     out = select_ff_fiscal_records(jkp_acc)
     assert out.select("gvkey", "year", "be").rows() == [
@@ -56,7 +55,6 @@ def test_select_ff_fiscal_records_latest_record_per_year():
         ("001", 2019, 3.0),
         ("001", 2020, 4.0),
         ("002", 2020, 5.0),
-        ("003", 2020, 0.0),
         ("004", 2020, None),
     ]
 
@@ -133,6 +131,38 @@ def test_ff_link_accounting_june_row_without_gvkey(test_paths):
         link_accounting_to_securities(test_paths, _comp([("001", 2019, 50.0, None, None)])).height
         == 0
     )
+
+
+def test_ff_link_accounting_falls_back_to_fiscal_year_end_gvkey(test_paths):
+    # 10001: its link to 001 ends after December 2019, so June 2020 has no gvkey;
+    # fiscal 2019 links through the December row. 10002 moves from 002 to 003, which
+    # has no 2019 record; it takes 002's. 10003's June gvkey 004 has its own 2019
+    # record, which wins over 005's at the fiscal year-end. 10004 has no June row.
+    dec, june = date(2019, 12, 31), date(2020, 6, 30)
+    _write_us_msf(
+        test_paths,
+        [
+            (10001, dec, "001"),
+            (10001, june, None),
+            (10002, dec, "002"),
+            (10002, june, "003"),
+            (10003, dec, "005"),
+            (10003, june, "004"),
+            (10004, dec, "006"),
+        ],
+    )
+    comp = _comp(
+        [
+            (g, 2019, be, None, None)
+            for g, be in [("001", 1.0), ("002", 2.0), ("004", 4.0), ("005", 5.0), ("006", 6.0)]
+        ]
+    )
+    out = link_accounting_to_securities(test_paths, comp)
+    assert out.select("id", "gvkey", "be").rows() == [
+        (10001, "001", 1.0),
+        (10002, "002", 2.0),
+        (10003, "004", 4.0),
+    ]
 
 
 def test_ff_link_accounting_record_without_jkp_values_dropped(test_paths):
@@ -231,8 +261,7 @@ class TestEarlyLinks:
 
 
 def _write_acc_std_ann(path, rows):
-    """rows: (gvkey, be_x, ope_x, mib, mibt, mibn) on a 2019-12-31 report row;
-    seq_x = be_x."""
+    """rows: (gvkey, be_x, ope_x, mib, mibt, mibn) on a 2019-12-31 report row."""
     pl.DataFrame(
         {
             "gvkey": [r[0] for r in rows],
@@ -240,15 +269,12 @@ def _write_acc_std_ann(path, rows):
             "datadate": [date(2019, 12, 31)] * len(rows),
             "source": ["GLOBAL"] * len(rows),
             "be_x": [r[1] for r in rows],
-            "seq_x": [r[1] for r in rows],
             "ope_x": [r[2] for r in rows],
             "mib": [r[3] for r in rows],
             "mibt": [r[4] for r in rows],
             "mibn": [r[5] for r in rows],
         },
-        schema_overrides=dict.fromkeys(
-            ["be_x", "seq_x", "ope_x", "mib", "mibt", "mibn"], pl.Float64
-        ),
+        schema_overrides=dict.fromkeys(["be_x", "ope_x", "mib", "mibt", "mibn"], pl.Float64),
     ).write_parquet(path)
 
 

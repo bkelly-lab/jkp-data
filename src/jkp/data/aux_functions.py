@@ -10200,9 +10200,9 @@ def load_jkp_annual_accounting(paths: DataPaths) -> pl.DataFrame:
            the total.
         2) Left-join at_gr1 from achars_world at the record's first public_date.
     Output:
-        Eager [gvkey, datadate, be_x, seq_x, op, at_gr1], keyed (gvkey, datadate),
-        USD (acc_std_ann is built with convert_to_usd=1). be_x is null both when
-        BE <= 0 and when its inputs are missing; seq_x is null only in the second case.
+        Eager [gvkey, datadate, be_x, op, at_gr1], keyed (gvkey, datadate), USD
+        (acc_std_ann is built with convert_to_usd=1). be_x is null when BE <= 0 or
+        its inputs are missing.
     """
     mi = pl.coalesce(pl.col("mibt"), pl.col("mib").fill_null(0.0) + pl.col("mibn").fill_null(0.0))
     at_gr1 = (
@@ -10219,7 +10219,6 @@ def load_jkp_annual_accounting(paths: DataPaths) -> pl.DataFrame:
             "gvkey",
             "datadate",
             "be_x",
-            "seq_x",
             op=safe_div(pl.col("ope_x"), pl.col("be_x") + mi, "op"),
         )
         .join(at_gr1, on=["gvkey", "datadate"], how="left")
@@ -10236,9 +10235,7 @@ def select_ff_fiscal_records(jkp_acc: pl.DataFrame) -> pl.DataFrame:
     Steps:
         1) jkp_acc (load_jkp_annual_accounting) holds JKP's records, Global over North America
            where both report the same datadate (add_helper_vars).
-        2) be = be_x, and 0 where be_x is null but seq_x is not (BE <= 0), so the
-           record has a BE: the DFF splice doesn't fill it, and B/M and OP, which
-           need BE > 0, exclude it.
+        2) be = be_x: null when BE <= 0, so the DFF splice can fill that year.
         3) Records with no BE, OP or INV drop; then one record per (gvkey, year),
            the latest datadate (a change of fiscal year-end can give two in one
            calendar year).
@@ -10253,7 +10250,7 @@ def select_ff_fiscal_records(jkp_acc: pl.DataFrame) -> pl.DataFrame:
             "datadate",
             "op",
             year=pl.col("datadate").dt.year(),
-            be=pl.when(pl.col("seq_x").is_not_null()).then(pl.col("be_x").fill_null(0.0)),
+            be="be_x",
             inv="at_gr1",
         )
         .filter(
@@ -10285,7 +10282,10 @@ def link_accounting_to_securities(
            statements of the early 1960s for firms whose link starts years later.
         3) Inner-join comp on (gvkey, year); the June row is unique per security and
            year, so the result is too.
-        4) With dff_path, union DFF BE (add_dff_book_equity) into the US CRSP records,
+        4) A security with a June y row and no record from steps 1-3 takes the
+           latest record of year y-1 whose gvkey is on its row in the fiscal year-end
+           month: a link that ended or moved between the fiscal year-end and June.
+        5) With dff_path, union DFF BE (add_dff_book_equity) into the US CRSP records,
            to extend coverage to 1926; other records pass through.
     Output:
         Eager [gvkey, id, year, datadate, be, op, inv]; id is the security, the
@@ -10327,16 +10327,28 @@ def link_accounting_to_securities(
         [june.filter(pl.col("gvkey").is_not_null()).select("id", "year", "gvkey", "crsp"), early],
         how="vertical_relaxed",
     )
-    linked = (
-        link.join(
-            comp.lazy().with_columns(pl.col("gvkey").cast(pl.Utf8), pl.col("year").cast(pl.Int32)),
-            on=["gvkey", "year"],
+    cols = ["gvkey", "id", "year", "datadate", "be", "op", "inv", "crsp"]
+    records = comp.lazy().with_columns(pl.col("gvkey").cast(pl.Utf8), pl.col("year").cast(pl.Int32))
+    at_june = link.join(records, on=["gvkey", "year"], how="inner").select(cols)
+    at_fiscal_end = (
+        records.with_columns(eom=pl.col("datadate").dt.month_end())
+        .join(
+            msf.select(
+                pl.col("id").cast(pl.Int64),
+                "eom",
+                gvkey=pl.col("gvkey").cast(pl.Utf8),
+                crsp=pl.col("source_crsp") == 1,
+            ),
+            on=["gvkey", "eom"],
             how="inner",
         )
-        .select("gvkey", "id", "year", "datadate", "be", "op", "inv", "crsp")
-        .sort("id", "year")
-        .collect()
+        .join(june.select("id", "year"), on=["id", "year"], how="semi")
+        .join(at_june, on=["id", "year"], how="anti")
+        .sort("id", "year", "datadate")
+        .unique(["id", "year"], keep="last", maintain_order=True)
+        .select(cols)
     )
+    linked = pl.concat([at_june, at_fiscal_end]).sort("id", "year").collect()
     us = linked.filter("crsp").drop("crsp")
     if dff_path is not None:
         us = add_dff_book_equity(us, dff_path)
