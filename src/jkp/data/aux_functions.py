@@ -11724,7 +11724,8 @@ def gen_hxz_data(
            July-June year and year-month.
         3) Monthly panel; size, I/A and Roe portfolios from the same tables.
         4) Monthly factors.
-        5) Daily factors from the monthly portfolio assignments.
+        5) Daily factors from the monthly portfolio assignments, for the stocks
+           with an ME at the end of the previous month (the monthly weight).
     Output:
         - <monthly_factors_path> [excntry, eom, me_hxz, ia_hxz, roe_hxz]
         - <daily_factors_path> [excntry, date, me_hxz, ia_hxz, roe_hxz]
@@ -11761,7 +11762,9 @@ def gen_hxz_data(
     panel_m = hxz_classify_portfolios(
         hxz_load_panel(paths, "monthly"), annual, roe, min_stocks_bp
     ).filter(start_filter)
-    port_assigns = panel_m.select(
+    # Daily factors hold a stock in month t only if the monthly factors weight it:
+    # ME at the end of month t-1 (me_lag1).
+    port_assigns = panel_m.filter(pl.col("me_lag1").is_finite()).select(
         "excntry",
         "id",
         "sizeport",
