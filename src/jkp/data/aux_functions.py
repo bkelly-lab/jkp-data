@@ -11134,8 +11134,8 @@ def hxz_load_panel(
            US: ME is null unless CRSP's price is from the month's last trading day
            (mthprcdt = mthcaldt), as HXZ set such a price to missing.
         3) me_lag1, the weight: monthly, the security's ME in the previous calendar
-           month, null when it has no row there; daily, its previous row's ME. Ex US
-           a row without ME leaves the panel.
+           month, null when it has no row there; daily, its previous row's ME. A row
+           without ME stays, in every country.
         4) Monthly only, industry, which decides sort eligibility (the daily factors
            take their portfolios from the monthly sorts), from JKP's world_msf. US:
            is_fin is SIC 6000-6999. Elsewhere the first classification present: NAICS
@@ -11144,9 +11144,7 @@ def hxz_load_panel(
     Output:
         Eager [excntry, id, date, ret, me, me_lag1, bp_pool], plus is_fin monthly.
     """
-    lf = load_ff_universe(paths, freq).filter(
-        (pl.col("excntry") == US_EXCNTRY) | pl.col("me").is_not_null()
-    )
+    lf = load_ff_universe(paths, freq)
     if date_start is not None:
         lf = lf.filter(pl.col("date") >= date_start)
     lag_ok = pl.lit(True)

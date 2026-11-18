@@ -161,10 +161,10 @@ class TestHxzLoadPanel:
 
         assert out["ret"].to_list() == [0.01, None, None]
 
-    def test_us_universe_filters_and_ex_us_needs_me(self, test_paths):
-        """US rows must be common, US-incorporated and on N/A/Q (an NYSE row without
-        ME stays); an ex US row without ME leaves the panel. bp_pool follows the FF
-        universe: NYSE in the US, size_grp small, large or mega elsewhere."""
+    def test_us_universe_filters_and_rows_without_me_stay(self, test_paths):
+        """US rows must be common, US-incorporated and on N/A/Q; a row without ME
+        stays in every country (5, 103). bp_pool follows the FF universe: NYSE in the
+        US, size_grp small, large or mega elsewhere."""
         gbr = {"excntry": "GBR", "source_crsp": 0, "eom": _JAN}
         _write_panel_inputs(
             test_paths,
@@ -182,8 +182,8 @@ class TestHxzLoadPanel:
 
         out = hxz_load_panel(test_paths, "monthly").sort("id")
 
-        assert out["id"].to_list() == [1, 2, 5, 101, 102]
-        assert out["bp_pool"].to_list() == [True, False, True, True, False]
+        assert out["id"].to_list() == [1, 2, 5, 101, 102, 103]
+        assert out["bp_pool"].to_list() == [True, False, True, True, False, True]
 
     def test_date_start(self, test_paths):
         _write_panel_inputs(
@@ -276,7 +276,7 @@ class TestHxzLoadPanel:
         assert out.filter(pl.col("id") == 1)["me_lag1"].to_list() == [None, 10.0, 11.0]
         assert out.filter(pl.col("id") == 2)["me_lag1"].to_list() == [None]
         assert out.filter(pl.col("id") == 101)["me_lag1"].to_list() == [None, 5.0]
-        assert 102 not in out["id"].to_list()  # ex US without ME
+        assert out.filter(pl.col("id") == 102)["me"].to_list() == [None]  # stays
         # a return over more than FF_RET_MAX_GAP_DAYS days is null
         assert out.filter(pl.col("id") == 1)["ret"].to_list() == [0.01, None, 0.01]
 
