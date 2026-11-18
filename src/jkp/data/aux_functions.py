@@ -11263,8 +11263,7 @@ def create_announcement_dates_table(paths: DataPaths) -> None:
         derived; consumers apply their own rules.
     Steps:
         1) Compustat North America quarterly reports (comp_fundq, standard NA filter):
-           every report, in raw order, with its fiscal year and quarter, fiscal year-end
-           month (fyr), rdq as reported (null when Compustat has none) and its
+           every report with its rdq as reported (null when Compustat has none) and its
            reporting periodicity rp.
         2) IBES international actuals (ibes_actu_epsint, when the file exists): usfirm == 0
            rows with QTR, SAN or ANN periodicity, linked to gvkey by SEDOL, then CUSIP,
@@ -11272,9 +11271,8 @@ def create_announcement_dates_table(paths: DataPaths) -> None:
            ...) collapse to one.
     Output:
         interim/announcement_dates.parquet: [source ("comp_na" | "ibes"), gvkey,
-        datadate (Compustat datadate | IBES pends), fyearq, fqtr, fyr (Compustat
-        only), rdq
-        (Compustat rdq | IBES anndats), periodicity (Compustat rp | IBES pdicity)].
+        datadate (Compustat datadate | IBES pends), fyearq, fqtr, fyr (Compustat only),
+        rdq (Compustat rdq | IBES anndats), periodicity (Compustat rp | IBES pdicity)].
     """
     parts = [
         pl.scan_parquet(paths.raw_tables_dir / "comp_fundq.parquet")
