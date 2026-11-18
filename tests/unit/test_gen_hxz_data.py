@@ -646,8 +646,9 @@ class TestHxzClassifySizeIa:
         assert result_us["sizeport"][3] == 2
 
     def test_us_size_median_counts_missing_be(self):
-        """US size median pools NYSE non-financials with a missing BE (id 3), not
-        BE <= 0 (id 4) or financials (id 5); the I/A pool stays the eligible ones."""
+        """US size median pools NYSE non-financials with a missing BE (id 3; be_x is
+        also null when BE <= 0), not financials (id 5); the I/A pool stays the
+        eligible ones."""
         rows = [
             {
                 "excntry": "USA",
@@ -665,7 +666,6 @@ class TestHxzClassifySizeIa:
                 (1, 10.0, 1.0, False),
                 (2, 20.0, 1.0, False),
                 (3, 30.0, None, False),
-                (4, 5.0, -1.0, False),
                 (5, 1.0, 1.0, True),
             ]
         ]
