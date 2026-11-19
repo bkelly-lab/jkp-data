@@ -11565,9 +11565,9 @@ def hxz_annual_characteristics(paths: DataPaths) -> pl.DataFrame:
     Description:
         HXZ I/A and annual book equity for every security, keyed by the July-June
         year they apply to: port_year y uses the fiscal year ending in calendar
-        year y-1. The published ia_hxz and the June sorts both read this table. The
-        records and the link are the FF builder's: JKP's fiscal records
-        (select_ff_fiscal_records; I/A is at_gr1, BE is be_x, null when BE <= 0),
+        year y-1. The June sorts read this table. The records and the link are the
+        FF builder's: JKP's fiscal records (select_ff_fiscal_records; I/A is
+        at_gr1, BE is be_x, null when BE <= 0),
         linked through the gvkey on the security's June-y world_msf row
         (link_accounting_to_securities), without the DFF splice.
     Steps:
@@ -11621,8 +11621,7 @@ def hxz_roe_by_month(paths: DataPaths, fundq_us: pl.DataFrame) -> pl.DataFrame:
     """
     Description:
         HXZ Roe for every security and every month it applies to, keyed by
-        ym = year * 12 + month. The published roe_hxz and the monthly Roe sorts
-        both read this table.
+        ym = year * 12 + month. The monthly Roe sorts read this table.
     Steps:
         1) US: quarterly Roe = jkp's niq_be (IBQ over the be_x of 3 months
            earlier, _jkp_quarterly_roe), usable from the month after the
@@ -11795,7 +11794,7 @@ def hxz_classify_portfolios(
 ) -> pl.DataFrame:
     """
     Description:
-        Classify stocks into the HXZ 2x3x3 portfolios. The characteristics come
+        Classify stocks into the HXZ 2x3x3 portfolios. I/A and Roe come
         from hxz_annual_characteristics and hxz_roe_by_month; the screens here
         decide only which stocks enter a sort. Breakpoints are per (excntry, date)
         over the breakpoint pool (NYSE in the US, size_grp elsewhere), each with
@@ -11808,7 +11807,7 @@ def hxz_classify_portfolios(
            (_hxz_classify_roe).
         3) Attach both to the monthly panel on (excntry, id).
     Output:
-        Eager panel_m plus [sizeport, invport, inv, roeport, roe].
+        Eager panel_m plus [sizeport, invport, roeport].
     """
     june = (
         panel_m.filter(pl.col("date").dt.month() == 6)
@@ -11817,14 +11816,14 @@ def hxz_classify_portfolios(
         .with_columns(elig=~pl.col("is_fin") & (pl.col("be_a") > 0) & (pl.col("me") > 0))
     )
     size_ia = _hxz_classify_size_ia(june, min_stocks_bp).select(
-        "excntry", "id", "sizeport", "invport", "inv", port_year=pl.col("date").dt.year()
+        "excntry", "id", "sizeport", "invport", port_year=pl.col("date").dt.year()
     )
     roe_cls = _hxz_classify_roe(
         panel_m.select("excntry", "id", "date", "is_fin", "bp_pool", ym=_hxz_ym("date")).join(
             roe, on=["id", "ym"], how="left"
         ),
         min_stocks_bp,
-    )
+    ).drop("roe")
     return (
         panel_m.with_columns(port_year=july_june_year())
         .join(size_ia, on=["excntry", "id", "port_year"], how="left")
@@ -11838,21 +11837,16 @@ def gen_hxz_data(
     paths: DataPaths,
     monthly_factors_path: Path,
     daily_factors_path: Path,
-    chars_path: Path,
-    freqs: tuple[str, ...] = ("monthly", "daily"),
-    min_stocks_bp: int = FACTOR_MIN_STOCKS_BP,
-    min_stocks_pf: int = FACTOR_MIN_STOCKS_PF,
 ) -> None:
     """
     Description:
         Reference: Hou, Xue, and Zhang (2015) 'Digesting anomalies: An
         investment approach', Review of Financial Studies 28(3), pp. 650-705.
 
-        Build the HXZ q-factors (2x3x3 sort on size, I/A and Roe) and the HXZ
-        characteristics for all countries. Each characteristic is built once, in
-        hxz_annual_characteristics (I/A) and hxz_roe_by_month (Roe); the
-        published file and the sorts read those tables, and the sample screens
-        decide only which stocks enter a sort.
+        Build the HXZ q-factors (2x3x3 sort on size, I/A and Roe) for all
+        countries. I/A and Roe are built once, in hxz_annual_characteristics and
+        hxz_roe_by_month; the sample screens decide only which stocks enter a
+        sort.
         - The sample is the FF builder's universe (load_ff_universe, hxz_load_panel)
           and its breakpoint pool: NYSE in the US, size_grp elsewhere.
         - US: each share class is its own stock, sized and
@@ -11860,8 +11854,8 @@ def gen_hxz_data(
           Hou, Xue and Zhang define ME per stock. Accounting
           links through the gvkey JKP attaches to each security in world_msf,
           as in the FF builder; a class without one takes its permco's I/A and
-          Roe (_hxz_us_class_fill), so it enters the sorts and the published file
-          like the company's linked class. Hou, Xue and Zhang don't say how they
+          Roe (_hxz_us_class_fill), so it enters the sorts like the company's
+          linked class. Hou, Xue and Zhang don't say how they
           link classes to Compustat; this fill is our choice. Returns come from
           JKP's world_msf/world_dsf, so they include CRSP's delisting return (-30%
           where a bad delisting has none). ME is JKP's me; monthly in the US, as in
@@ -11869,9 +11863,6 @@ def gen_hxz_data(
           ME leaves the stock out of the size and I/A sorts from July to June, and
           a missing ME at the end of month t-1 leaves it out of month t's
           returns.
-        - There is no me_hxz characteristic, as there is no me_ff: ME decides
-          only membership and weights, and the published size variable is
-          JKP's market_equity. (me_hxz in the factor files is the size factor.)
         - Every country, the US included: the FACTOR_MIN_STOCKS_BP /
           FACTOR_MIN_STOCKS_PF minimums for breakpoints and portfolios.
         - Ex-US Roe is annual: net income over the book equity reported 12 months
@@ -11882,17 +11873,13 @@ def gen_hxz_data(
           lag is the accounting stage's, the same one I/A uses, so Roe is null when
           the firm has no report exactly 12 months earlier, e.g. after a fiscal
           year-end change.
-        - Timing: a characteristic at eom t is the value that sorted the
-          portfolio held in month t. ia_hxz is constant from July to June;
-          roe_hxz is the latest quarter announced before month t.
         - The US factors start in January 1972 (HXZ_US_START), as in Hou, Xue
           and Zhang (2015), whose start is set by the coverage of quarterly
           announcement dates (rdq) and book equity. Our data start earlier, but we
           keep their method: Roe needs rdq over the whole sample, and we don't use
           the pre-1972 Roe rule or the clean-surplus book equity imputation Hou,
           Xue and Zhang (2019) add to extend their series back to January 1967. Elsewhere the factors start at
-          HXZ_ROW_START (January 1967). The characteristics cover every world_msf
-          month.
+          HXZ_ROW_START (January 1967).
         - US Roe is jkp's quarterly niq_be (IBQ over jkp's quarterly be_x of 3
           months earlier) with Hou, Xue and Zhang's timing: from the month after
           the announcement (rdq) to HXZ_US_ROE_MAX_LAG_MONTHS after the quarter end.
@@ -11903,17 +11890,14 @@ def gen_hxz_data(
         1) Announcement dates (create_announcement_dates_table); US fiscal quarters
            with their rdq, one row per quarter end, and jkp's
            niq_be at that quarter end.
-        2) The I/A and Roe tables; write the
-           characteristics: every world_msf security-month joined on its
-           July-June year and year-month.
-        3) Monthly panel; size, I/A and Roe portfolios from the same tables.
+        2) The I/A and Roe tables.
+        3) Monthly panel; size, I/A and Roe portfolios from those tables.
         4) Monthly factors.
         5) Daily factors from the monthly portfolio assignments, for the stocks
            with an ME at the end of the previous month (the monthly weight).
     Output:
         - <monthly_factors_path> [excntry, eom, me_hxz, ia_hxz, roe_hxz]
         - <daily_factors_path> [excntry, date, me_hxz, ia_hxz, roe_hxz]
-        - <chars_path> [eom, id, ia_hxz, roe_hxz], sorted by (eom, excntry, id)
     """
     start_filter = pl.col("date") >= pl.when(pl.col("excntry") == US_EXCNTRY).then(
         pl.lit(HXZ_US_START)
@@ -11933,20 +11917,10 @@ def gen_hxz_data(
     annual = hxz_annual_characteristics(paths)
     roe = hxz_roe_by_month(paths, fundq_us)
     del fundq_us
-    (
-        pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
-        .select("excntry", pl.col("id").cast(pl.Int64), date=pl.col("eom"))
-        .with_columns(port_year=july_june_year(), ym=_hxz_ym("date"))
-        .join(annual.lazy(), on=["id", "port_year"], how="left")
-        .join(roe.lazy(), on=["id", "ym"], how="left")
-        .sort("date", "excntry", "id")
-        .select(eom=pl.col("date"), id=pl.col("id"), ia_hxz=pl.col("inv"), roe_hxz=pl.col("roe"))
-        .sink_parquet(chars_path)
-    )
 
-    panel_m = hxz_classify_portfolios(
-        hxz_load_panel(paths, "monthly"), annual, roe, min_stocks_bp
-    ).filter(start_filter)
+    panel_m = hxz_classify_portfolios(hxz_load_panel(paths, "monthly"), annual, roe).filter(
+        start_filter
+    )
     # Daily factors hold a stock in month t only if the monthly factors weight it:
     # ME at the end of month t-1 (me_lag1).
     port_assigns = panel_m.filter(pl.col("me_lag1").is_finite()).select(
@@ -11957,27 +11931,25 @@ def gen_hxz_data(
         "roeport",
         eom=pl.col("date").dt.month_end(),
     )
-    if "monthly" in freqs:
-        (
-            hxz_compute_factors(panel_m, min_stocks_pf)
-            .with_columns(pl.col("date").dt.month_end())
-            .rename({"date": "eom"})
-            .write_parquet(monthly_factors_path)
-        )
+    (
+        hxz_compute_factors(panel_m)
+        .with_columns(pl.col("date").dt.month_end())
+        .rename({"date": "eom"})
+        .write_parquet(monthly_factors_path)
+    )
     del panel_m, annual, roe  # free the monthly frames before the 1966+ daily scan
 
-    if "daily" in freqs:
-        # Floor scan at 6mo before HXZ_ROW_START so me_lag1 has prior-day data
-        # on the first output day without holding the full 1925+ daily file.
-        daily_start = date(HXZ_ROW_START.year - 1, 7, 1)
-        panel_d = (
-            hxz_load_panel(paths, "daily", date_start=daily_start)
-            .filter(start_filter)
-            .with_columns(eom=pl.col("date").dt.month_end())
-            .join(port_assigns, on=["excntry", "id", "eom"], how="left")
-            .drop("eom")
-        )
-        hxz_compute_factors(panel_d, min_stocks_pf).write_parquet(daily_factors_path)
+    # Floor scan at 6mo before HXZ_ROW_START so me_lag1 has prior-day data
+    # on the first output day without holding the full 1925+ daily file.
+    daily_start = date(HXZ_ROW_START.year - 1, 7, 1)
+    panel_d = (
+        hxz_load_panel(paths, "daily", date_start=daily_start)
+        .filter(start_filter)
+        .with_columns(eom=pl.col("date").dt.month_end())
+        .join(port_assigns, on=["excntry", "id", "eom"], how="left")
+        .drop("eom")
+    )
+    hxz_compute_factors(panel_d).write_parquet(daily_factors_path)
 
 
 def _build_industry_daily_returns(

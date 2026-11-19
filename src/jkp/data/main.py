@@ -150,7 +150,6 @@ def run_pipeline(
         paths,
         interim / "hxz_factors_monthly.parquet",
         interim / "hxz_factors_daily.parquet",
-        interim / "hxz_characteristics.parquet",
     )
     ap_factors(
         paths,

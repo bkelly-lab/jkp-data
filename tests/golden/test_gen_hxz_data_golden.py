@@ -1,8 +1,8 @@
 """Golden-fixture regression test for ``gen_hxz_data``.
 
 Mirrors ``test_gen_ff_data_golden`` for the HXZ4 builder. Compares
-``hxz_factors_monthly.parquet``, ``hxz_factors_daily.parquet``, and
-``hxz_characteristics.parquet`` against the committed golden parquets. The
+``hxz_factors_monthly.parquet`` and ``hxz_factors_daily.parquet`` against
+the committed golden parquets. The
 synthetic inputs are generated once per session by the ``synthetic_wrds_dir``
 fixture (``conftest.py``); nothing is committed.
 
@@ -29,7 +29,6 @@ GOLDEN_DIR = Path(__file__).parent / "fixtures" / "hxz"
 OUTPUTS = {
     "hxz_factors_monthly.parquet": ["excntry", "eom"],
     "hxz_factors_daily.parquet": ["excntry", "date"],
-    "hxz_characteristics.parquet": ["id", "eom"],
 }
 
 
@@ -43,7 +42,6 @@ def test_gen_hxz_data_golden(
             test_paths,
             monthly_factors_path="hxz_factors_monthly.parquet",
             daily_factors_path="hxz_factors_daily.parquet",
-            chars_path="hxz_characteristics.parquet",
         )
 
     regen = request.config.getoption("--regen-golden")

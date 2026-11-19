@@ -1217,20 +1217,16 @@ class TestHxzClassifyPortfolios:
         """The June 2020 sort is held from July 2020 to June 2021."""
         out = self._classify()
         assert out["sizeport"].to_list() == [None, 1, 1, 1]
-        assert out["inv"].to_list() == [None, 0.1, 0.1, 0.1]
+        assert out["invport"].to_list() == [None, 1, 1, 1]
 
     def test_roe_attached_by_month(self):
         out = self._classify()
-        assert out["roe"].to_list() == [0.05, 0.06, 0.07, 0.08]
         assert out["roeport"].to_list() == [1, 1, 1, 1]
 
-    def test_screen_changes_membership_not_values(self):
-        """A financial firm enters no sort; its I/A and Roe are still the table values."""
+    def test_financial_firm_enters_no_sort(self):
         out = self._classify(is_fin=True)
         for col in ("sizeport", "invport", "roeport"):
             assert out[col].null_count() == out.height
-        assert out["inv"].to_list() == [None, 0.1, 0.1, 0.1]
-        assert out["roe"].to_list() == [0.05, 0.06, 0.07, 0.08]
 
 
 # ---------------------------------------------------------------------------

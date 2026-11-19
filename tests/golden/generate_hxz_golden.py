@@ -25,7 +25,6 @@ GOLDEN_DIR = Path(__file__).parent / "fixtures" / "hxz"
 OUTPUTS = (
     "hxz_factors_monthly.parquet",
     "hxz_factors_daily.parquet",
-    "hxz_characteristics.parquet",
 )
 
 
@@ -43,7 +42,6 @@ def regenerate(out_dir: Path) -> None:
                 paths,
                 monthly_factors_path="hxz_factors_monthly.parquet",
                 daily_factors_path="hxz_factors_daily.parquet",
-                chars_path="hxz_characteristics.parquet",
             )
         for name in OUTPUTS:
             shutil.copy2(paths.interim_dir / name, out_dir / name)
