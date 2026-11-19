@@ -98,9 +98,30 @@ def _write_panel_inputs(test_paths, rows: list[dict]) -> None:
             "mthcaldt": [r["eom"] for r in us],
             "mthprcdt": [r.get("mthprcdt", r["eom"]) for r in us],
             "usincflg": ["Y"] * len(us),
+            "siccd": [r.get("siccd") for r in us],
         },
-        schema={"permno": pl.Int64, "mthcaldt": pl.Date, "mthprcdt": pl.Date, "usincflg": pl.Utf8},
+        schema={
+            "permno": pl.Int64,
+            "mthcaldt": pl.Date,
+            "mthprcdt": pl.Date,
+            "usincflg": pl.Utf8,
+            "siccd": pl.Int64,
+        },
     ).write_parquet(test_paths.raw_tables_dir / "crsp_msf_v2.parquet")
+    _write_no_naics_history(test_paths)
+
+
+def _write_no_naics_history(test_paths) -> None:
+    """An empty crsp_stksecurityinfohist: the universe's FF breakpoint screen reads
+    NAICS history, which HXZ doesn't use."""
+    pl.DataFrame(
+        schema={
+            "permno": pl.Int64,
+            "secinfostartdt": pl.Date,
+            "secinfoenddt": pl.Date,
+            "naics": pl.Utf8,
+        }
+    ).write_parquet(test_paths.raw_tables_dir / "crsp_stksecurityinfohist.parquet")
 
 
 class TestHxzLoadPanel:
@@ -248,8 +269,11 @@ class TestHxzLoadPanel:
                 "usincflg": ["Y"] * 4,
                 "primaryexch": ["N"] * 4,
                 "permco": [1, 1, 1, 2],
-            }
+                "siccd": [None] * 4,
+            },
+            schema_overrides={"siccd": pl.Int64},
         ).write_parquet(test_paths.raw_tables_dir / "crsp_dsf_v2.parquet")
+        _write_no_naics_history(test_paths)
         gbr = {"excntry": "GBR", "source_crsp": 0, "eom": eom}
         _write_world_dsf(
             test_paths,
