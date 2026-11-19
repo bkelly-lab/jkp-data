@@ -55,9 +55,12 @@ from .config import (
     FF_UMD_MIN_MONTHS,
     FF_UMD_MONTHLY_LOOKBACK,
     FF_UMD_MONTHLY_SKIP,
+    FF_US_BP_EXCLUDE_NAICS,
+    FF_US_BP_EXCLUDE_SIC,
     HXZ_ROW_ROE_FALLBACK_LAG_MONTHS,
     HXZ_ROW_ROE_MAX_LAG_MONTHS,
     HXZ_ROW_START,
+    HXZ_US_MIN_STOCKS_BP,
     HXZ_US_ROE_MAX_LAG_MONTHS,
     HXZ_US_START,
     MAIN_FILTERS,
@@ -4111,6 +4114,33 @@ def apply_indfmt_filter(df: pl.LazyFrame, keys: list[str]) -> pl.LazyFrame:
     return df.filter(is_indl | ~is_indl.any().over(keys)).drop("indfmt")
 
 
+def add_csho_gr1(df: pl.LazyFrame) -> pl.LazyFrame:
+    """
+    Description:
+        Add csho_gr1, the one-year growth in split-adjusted shares outstanding (csho_adj), within
+        one source's annual reports. NA and Global count shares in different units for some
+        firms (ADR units vs home-market shares), so the growth is taken before prefer_global
+        combines the two sources. Assumes one report per (gvkey, datadate) in df: the read
+        filters fix the rest of Compustat's key, and Global keeps one format per date.
+
+    Steps:
+        1) Sort by [gvkey, datadate]; the previous report is used only if its fyear is exactly
+           one lower.
+        2) csho_gr1 = csho_adj / previous csho_adj - 1 when both are positive.
+        3) Drop the inputs csho_adj and fyear.
+
+    Output:
+        df with csho_gr1 in place of csho_adj and fyear.
+    """
+    consecutive = pl.col("fyear").diff().over("gvkey") == 1
+    return (
+        df.sort(["gvkey", "datadate"])
+        .with_columns(csho_lag=pl.when(consecutive).then(pl.col("csho_adj").shift(1).over("gvkey")))
+        .with_columns(csho_gr1=safe_div("csho_adj", "csho_lag", "csho_gr1", 8) - 1)
+        .drop(["csho_adj", "fyear", "csho_lag"])
+    )
+
+
 def add_fx_and_convert_vars(df, fx_df, vars, freq):
     """
     Description:
@@ -4189,12 +4219,13 @@ def standardized_accounting_data(
 
     Steps:
         1) Inspect FUNDQ schemas; define target income/CF/BS/other vars; collect quarterly suffix vars (…q/…y).
-        2) Load & filter raw GLOBAL and/or NA (annual/quarterly) via helper; add computed fields (e.g., ni, niq, ppegtq); drop vars as needed; apply INDFMT resolver.
+        2) Load & filter raw GLOBAL and/or NA (annual/quarterly) via helper; add computed fields (e.g., ni, niq, ppegtq); drop vars as needed; apply INDFMT resolver;
+           add annual csho_gr1 (add_csho_gr1), which needs the same source's previous report.
         3) If world: concat NA+GLOBAL; where both report the same firm-period (annual: gvkey, datadate;
            quarterly: gvkey, fyr, fyearq, fqtr), keep the GLOBAL row.
         4) If convert_to_usd: join FX and convert listed vars (annual & quarterly).
         5) Load ME and join to annual/quarterly panels.
-        6) Quarterly: drop rows without fqtr and quarterize …y → …y_q, coalesce to …q; create ni_qtr/sale_qtr/ocf_qtr; cumulate 4Q flows with continuity checks; normalize currency codes; de-dupe to one row per (gvkey, datadate), keeping the established fiscal calendar.
+        6) Quarterly: drop rows without fqtr and quarterize …y → …y_q, coalesce to …q; create ni_qtr/sale_qtr/ocf_qtr; cumulate 4Q flows with continuity checks; normalize currency codes; de-dupe to one row per (gvkey, datadate), keeping the established fiscal calendar. Add the annual-only items (e.g., emp, csho_gr1) as nulls.
         7) Annual: add empty quarterly helpers; join ME; sort.
         8) Optionally add helper variables.
         9) Unique by (gvkey, datadate), drop row index, sort, and write 'acc_std_ann.parquet' and 'acc_std_qtr.parquet'.
@@ -4326,14 +4357,16 @@ def standardized_accounting_data(
         )
         __gfunda = (
             g_funda.with_columns(
-                ni=(col("ib") + pl.coalesce("xi", 0) + pl.coalesce("do", 0)).cast(pl.Float64)
+                ni=(col("ib") + pl.coalesce("xi", 0) + pl.coalesce("do", 0)).cast(pl.Float64),
+                csho_adj=(pl.col("cshoi") * pl.col("ajexi")).cast(pl.Float64),
             )
             .select(
-                ["gvkey", "datadate", "n", "indfmt", "curcd", "source", "ni"]
+                ["gvkey", "datadate", "n", "indfmt", "curcd", "source", "ni", "fyear", "csho_adj"]
                 + [fl_none().alias(i) for i in ["gp", "pstkrv", "pstkl", "itcb", "xad", "txbcof"]]
                 + query_vars
             )
             .pipe(apply_indfmt_filter, ["gvkey", "datadate"])
+            .pipe(add_csho_gr1)
         )
         # Quarterly global data:
         vars_not_in_query = [
@@ -4399,10 +4432,14 @@ def standardized_accounting_data(
         funda = load_raw_fund_table_and_filter(
             paths.raw_tables_dir / "comp_funda.parquet", start_date, "NA", 2
         )
-        __funda = funda.select(
-            ["gvkey", "datadate", "n", "curcd", "source"]
-            + [fl_none().alias(i) for i in ["wcapt", "ltdch", "purtshr"]]
-            + query_vars
+        __funda = (
+            funda.with_columns(csho_adj=(pl.col("csho") * pl.col("ajex")).cast(pl.Float64))
+            .select(
+                ["gvkey", "datadate", "n", "curcd", "source", "fyear", "csho_adj"]
+                + [fl_none().alias(i) for i in ["wcapt", "ltdch", "purtshr"]]
+                + query_vars
+            )
+            .pipe(add_csho_gr1)
         )
         # Quarterly north american data:
         vars_not_in_query = [
@@ -4585,6 +4622,7 @@ def standardized_accounting_data(
                     "xad",
                     "xlr",
                     "emp",
+                    "csho_gr1",
                 ]
             ]
         )
@@ -9958,6 +9996,39 @@ def _add_ff_contiguous(
     )
 
 
+def _add_ff_us_bp_screen(raw: pl.LazyFrame, paths: DataPaths) -> pl.LazyFrame:
+    """
+    Description:
+        bp_screen on raw CIZ rows: True when the class may join the US NYSE
+        breakpoint pool on that date. False when it has no price on the period's
+        last trading day (last_day_prc), its SIC is in FF_US_BP_EXCLUDE_SIC, or its
+        NAICS, from the crsp_stksecurityinfohist record in effect on caldt, starts
+        with one of FF_US_BP_EXCLUDE_NAICS. A missing SIC or NAICS passes.
+    Steps:
+        1) As-of join of the security-info records on (permno, caldt).
+        2) bp_screen from last_day_prc, siccd and naics.
+    Output:
+        raw with bp_screen and last_day_prc; caldt and siccd dropped.
+    """
+    info = pl.scan_parquet(paths.raw_tables_dir / "crsp_stksecurityinfohist.parquet").select(
+        permno=pl.col("permno").cast(pl.Int64),
+        start=pl.col("secinfostartdt").cast(pl.Date),
+        end=pl.col("secinfoenddt").cast(pl.Date),
+        naics=pl.col("naics").cast(pl.String),
+    )
+    naics = pl.when(pl.col("caldt") <= pl.col("end")).then(pl.col("naics")).fill_null("")
+    excluded = pl.any_horizontal(
+        pl.col("siccd").cast(pl.Int64).is_in(FF_US_BP_EXCLUDE_SIC).fill_null(False),
+        *[naics.str.starts_with(code) for code in FF_US_BP_EXCLUDE_NAICS],
+    )
+    return (
+        raw.sort("caldt")
+        .join_asof(info.sort("start"), left_on="caldt", right_on="start", by="permno")
+        .with_columns(bp_screen=pl.col("last_day_prc") & ~excluded)
+        .drop("caldt", "siccd", "start", "end", "naics")
+    )
+
+
 def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.LazyFrame:
     """
     Description:
@@ -9974,14 +10045,19 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
           common-share rows, so a class back on N/A/Q keeps it (null after a gap in
           CRSP, _add_ff_contiguous), weights the classes' returns in the firm panel.
           Monthly rows carry JKP's me_company, the ME of all the
-          company's classes; daily rows have none. NYSE-listed classes form the
-          breakpoint pool. ret_lag_dif is the world file's, as in every country: JKP
-          sets it to 1 on every CRSP row, so the gap rule never nulls a US return.
+          company's classes; daily rows have none. bp_pool marks the NYSE-listed
+          classes and bp_screen the ones that pass _add_ff_us_bp_screen; the FF
+          breakpoint pool needs both (build_ff_firm_panel), HXZ's only bp_pool.
+          last_day_prc, false on a monthly row priced before the month's last
+          trading day, keeps the row out of portfolio formation
+          (build_ff_firm_panel). ret_lag_dif is the world
+          file's, as in every country: JKP sets it to 1 on every CRSP row, so the
+          gap rule never nulls a US return.
         - Elsewhere: JKP's main sample (common stock, main observation, primary
           security, main exchange); the unit and the holding (sec) are the
-          security. size_grp small, large or mega forms the breakpoint pool (daily
-          rows take it from the previous month's world_msf row, the latest known
-          on every day of the month).
+          security; last_day_prc and bp_screen are true. size_grp small, large or
+          mega forms the breakpoint pool (daily rows take it from the previous
+          month's world_msf row, the latest known on every day of the month).
         Returns are JKP's: in the US, CIZ's return plus CRSP's delisting return, and
         -30% where a bad delisting has none (prepare_crsp_sf).
     Steps:
@@ -9991,7 +10067,7 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
         3) Both with the rule columns, concatenated.
     Output:
         Lazy [excntry, id, sec, date, ret, me, me_company, prc, ret_lag_dif, w_cls,
-        bp_pool], one row per US class or other security.
+        bp_pool, bp_screen, last_day_prc], one row per US class or other security.
     """
     monthly = freq == "monthly"
     permno = pl.col("permno").cast(pl.Int64)
@@ -10014,7 +10090,14 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
             permno=pl.col("id").cast(pl.Int64),
         )
         raw = pl.scan_parquet(paths.raw_tables_dir / "crsp_msf_v2.parquet").select(
-            "usincflg", permno=permno, date=pl.col("mthcaldt").cast(pl.Date).dt.month_end()
+            "usincflg",
+            "siccd",
+            permno=permno,
+            caldt=pl.col("mthcaldt").cast(pl.Date),
+            date=pl.col("mthcaldt").cast(pl.Date).dt.month_end(),
+            last_day_prc=(
+                pl.col("mthprcdt").cast(pl.Date) == pl.col("mthcaldt").cast(pl.Date)
+            ).fill_null(False),
         )
     else:
         world = pl.scan_parquet(paths.interim_dir / "world_dsf.parquet")
@@ -10034,15 +10117,22 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
             "usincflg",
             "primaryexch",
             "permco",
+            "siccd",
             permno=permno,
+            caldt=pl.col("dlycaldt").cast(pl.Date),
             date=pl.col("dlycaldt").cast(pl.Date),
+            last_day_prc=pl.lit(True),
         )
     us = (
         us.filter((pl.col("source_crsp") == 1) & (pl.col("common") == 1))
         .sort("permno", "date")
         .pipe(_add_ff_contiguous, freq, ["permno"])
         .with_columns(w_cls=pl.when("contiguous").then(pl.col("me").shift(1).over("permno")))
-        .join(raw.filter(pl.col("usincflg") == "Y"), on=["permno", "date"], how="inner")
+        .join(
+            raw.filter(pl.col("usincflg") == "Y").pipe(_add_ff_us_bp_screen, paths),
+            on=["permno", "date"],
+            how="inner",
+        )
         .filter(pl.col("primaryexch").is_in(["N", "A", "Q"]))
         .with_columns(id=pl.col("permco").cast(pl.Int64))
         .select(
@@ -10057,6 +10147,8 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
             "w_cls",
             sec="permno",
             bp_pool=pl.col("primaryexch") == "N",
+            bp_screen="bp_screen",
+            last_day_prc="last_day_prc",
         )
     )
     other = world.filter(
@@ -10086,6 +10178,8 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
         w_cls=pl.lit(None, dtype=pl.Float64),
         sec=pl.col("id").cast(pl.Int64),
         bp_pool=pl.col("size_grp").is_in(["small", "large", "mega"]),
+        bp_screen=pl.lit(True),
+        last_day_prc=pl.lit(True),
     )
     return pl.concat([us, other], how="vertical_relaxed")
 
@@ -10100,12 +10194,16 @@ def build_ff_firm_panel(paths: DataPaths, freq: Literal["monthly", "daily"]) -> 
         securities in a portfolio: the return weighted by each class's ME at t-1
         over classes with a return and a positive weight, ME JKP's me_company
         where the rows carry it (US monthly) and otherwise the sum of the rows'
-        me, and NYSE if any row is. A unit with one row
+        me, and in the breakpoint pool if any row is in bp_pool and passes
+        bp_screen. A unit with one row
         that date keeps that row's values, so elsewhere the panel is the security's
         own rows. Rows without ME stay in: momentum counts a priced row whose shares
-        are missing.
+        are missing. A class priced before the month's last trading day (last_day_prc
+        false) has no ME or price in the panel, so it can't form a portfolio that
+        month (the June and December sorts, UMD's t-1 ME and t-13 price); its returns
+        still count in the holdings (add_ff_buy_and_hold_weights).
     Steps:
-        1) load_ff_universe.
+        1) load_ff_universe; null me, me_company and prc where last_day_prc is false.
         2) Aggregate to (excntry, id, date).
     Output:
         Eager [excntry, id, date, ret, me, prc, ret_lag_dif, bp_pool]; prc
@@ -10118,6 +10216,7 @@ def build_ff_firm_panel(paths: DataPaths, freq: Literal["monthly", "daily"]) -> 
     )
     return (
         load_ff_universe(paths, freq)
+        .with_columns(pl.when("last_day_prc").then(pl.col("me", "me_company", "prc")))
         .group_by("excntry", "id", "date")
         .agg(
             ret=pl.when(pl.len() == 1).then(pl.col("ret").first()).otherwise(class_vw_ret),
@@ -10126,7 +10225,7 @@ def build_ff_firm_panel(paths: DataPaths, freq: Literal["monthly", "daily"]) -> 
             ),
             prc=pl.col("prc").abs().max(),
             ret_lag_dif=pl.col("ret_lag_dif").max(),
-            bp_pool=pl.col("bp_pool").any(),
+            bp_pool=(pl.col("bp_pool") & pl.col("bp_screen")).any(),
         )
         .collect()
     )
@@ -10560,6 +10659,49 @@ def ff_sort_definitions() -> dict[str, tuple[str, list[str], pl.Expr]]:
     }
 
 
+def size_breakpoints(
+    frame: pl.DataFrame, method: Literal["ff", "hxz"], min_stocks_bp: int
+) -> pl.DataFrame:
+    """
+    Description:
+        The size median per (excntry, date) over the breakpoint pool with ME > 0.
+        - ff: the FF firm panel's bp_pool (in the US, firms with a NYSE class that
+          passes bp_screen; elsewhere size_grp), min_stocks_bp stocks in every
+          country.
+        - hxz: the universe's bp_pool (no FF screen) without financials (is_fin).
+          In the US any BE counts and HXZ_US_MIN_STOCKS_BP stocks suffice;
+          elsewhere a stock needs be_a > 0 and the country min_stocks_bp stocks.
+    Steps:
+        1) ff: one country_breakpoints call over the pool.
+        2) hxz: the US and the other countries separately, concatenated.
+    Output:
+        [excntry, date, sizemedn], one row per country-date with enough stocks.
+    """
+    keys = ["excntry", "date"]
+    spec = [("me", 0.50, "sizemedn")]
+    pool = pl.col("bp_pool") & (pl.col("me") > 0)
+    if method == "ff":
+        return country_breakpoints(
+            frame, spec, group_keys=keys, pool=pool, min_stocks=min_stocks_bp
+        )
+    us = pl.col("excntry") == US_EXCNTRY
+    pool = pool & ~pl.col("is_fin")
+    return pl.concat(
+        [
+            country_breakpoints(
+                frame.filter(us), spec, group_keys=keys, pool=pool, min_stocks=HXZ_US_MIN_STOCKS_BP
+            ),
+            country_breakpoints(
+                frame.filter(~us),
+                spec,
+                group_keys=keys,
+                pool=pool & (pl.col("be_a") > 0),
+                min_stocks=min_stocks_bp,
+            ),
+        ]
+    )
+
+
 def compute_ff_breakpoints(
     frame: pl.DataFrame, sorts: list[str], min_stocks_bp: int
 ) -> pl.DataFrame:
@@ -10573,19 +10715,13 @@ def compute_ff_breakpoints(
         sorts are independent: a country-date with the size median forms each sort
         that has its own breakpoints.
     Steps:
-        1) Size median per (excntry, date).
+        1) Size median per (excntry, date) (size_breakpoints, method "ff").
         2) Each sort's 30/70 breakpoints, left-joined to the size median.
     Output:
         [excntry, date, sizemedn, <sort>_lo, <sort>_hi for each sort].
     """
     keys = ["excntry", "date"]
-    out = country_breakpoints(
-        frame,
-        [("me", 0.50, "sizemedn")],
-        group_keys=keys,
-        pool=pl.col("bp_pool") & (pl.col("me") > 0),
-        min_stocks=min_stocks_bp,
-    )
+    out = size_breakpoints(frame, "ff", min_stocks_bp)
     for sort in sorts:
         signal, _, eligible = ff_sort_definitions()[sort]
         bps = country_breakpoints(
@@ -11132,7 +11268,7 @@ def hxz_load_panel(
         1) load_ff_universe from date_start; id = the security (sec).
         2) A return spanning a gap (ret_lag_dif beyond _ff_max_gap) is null. Monthly
            US: ME is null unless CRSP's price is from the month's last trading day
-           (mthprcdt = mthcaldt), as HXZ set such a price to missing.
+           (the universe's last_day_prc), as HXZ set such a price to missing.
         3) me_lag1, the weight: monthly, the security's ME in the previous calendar
            month, null when it has no row there; daily, its previous row's ME. A row
            without ME stays, in every country.
@@ -11150,22 +11286,7 @@ def hxz_load_panel(
     lag_ok = pl.lit(True)
     if freq == "monthly":
         lag_ok = _hxz_ym("date") - _hxz_ym("date").shift(1).over("sec") == 1
-        not_last_day = (
-            pl.scan_parquet(paths.raw_tables_dir / "crsp_msf_v2.parquet")
-            .filter(
-                (pl.col("mthprcdt").cast(pl.Date) != pl.col("mthcaldt").cast(pl.Date))
-                | pl.col("mthprcdt").is_null()
-            )
-            .select(
-                excntry=pl.lit(US_EXCNTRY),
-                sec=pl.col("permno").cast(pl.Int64),
-                date=pl.col("mthcaldt").cast(pl.Date).dt.month_end(),
-                stale=pl.lit(True),
-            )
-        )
-        lf = lf.join(not_last_day, on=["excntry", "sec", "date"], how="left").with_columns(
-            me=pl.when(pl.col("stale").is_null()).then(pl.col("me"))
-        )
+        lf = lf.with_columns(me=pl.when("last_day_prc").then(pl.col("me")))
     panel = lf.sort("sec", "date").select(
         "excntry",
         "date",
@@ -11631,30 +11752,29 @@ def _hxz_tercile_port(value_col: str, b30: str, b70: str, gate: pl.Expr) -> pl.E
 def _hxz_classify_size_ia(
     size_ia_form: pl.DataFrame, min_stocks_bp: int = FACTOR_MIN_STOCKS_BP
 ) -> pl.DataFrame:
-    """Apply country-aware breakpoints + bucket cuts to June size+inv frame.
+    """Apply country-aware breakpoints + bucket cuts to June size+inv frame. The
+    size median is size_breakpoints(..., "hxz").
     US: NYSE-only pools, per-date breaks; the size median pool is the
     non-financial NYSE stocks with ME > 0, with or without BE (be_x is null when
     BE <= 0, so those stay in), the I/A pool is the eligible NYSE stocks. ROW: size_grp pool + min_stocks_bp
     gate, per-(excntry, date) breaks. Returns June-level classified frame
     with `sizeport`, `invport` (and `inv` preserved for downstream)."""
-    specs = [("me", 0.50, "sizemedn"), ("inv", 0.30, "inv30"), ("inv", 0.70, "inv70")]
+    keys = ["excntry", "date"]
+    specs = [("inv", 0.30, "inv30"), ("inv", 0.70, "inv70")]
+    sizemedn = size_breakpoints(size_ia_form, "hxz", min_stocks_bp)
 
     # US: NYSE-only pools, per-date breaks (sizemedn always present). The size
     # median also counts NYSE stocks without BE, including BE <= 0 (be_x null).
     us = size_ia_form.filter(pl.col("excntry") == US_EXCNTRY)
-    nyse = pl.col("bp_pool")
-    size_pool = nyse & ~pl.col("is_fin") & (pl.col("me") > 0)
-    us_breaks = country_breakpoints(
-        us, specs[:1], group_keys=["date"], pool=size_pool, min_stocks=1
-    ).join(
+    us_breaks = sizemedn.join(
         country_breakpoints(
-            us, specs[1:], group_keys=["date"], pool=nyse & pl.col("elig"), min_stocks=1
+            us, specs, group_keys=keys, pool=pl.col("bp_pool") & pl.col("elig"), min_stocks=1
         ),
-        on="date",
+        on=keys,
         how="left",
     )
     us_cls = (
-        us.join(us_breaks, on=["date"], how="left")
+        us.join(us_breaks, on=keys, how="left")
         .with_columns(
             sizeport=pl.when(pl.col("elig"))
             .then(pl.when(pl.col("me") <= pl.col("sizemedn")).then(1).otherwise(2))
@@ -11675,15 +11795,19 @@ def _hxz_classify_size_ia(
     # ROW joins breaks per (excntry, date) with a HAVING gate, so sizemedn can be
     # null after the left join; the size gate therefore also requires it non-null.
     row = size_ia_form.filter(pl.col("excntry") != US_EXCNTRY)
-    row_breaks = country_breakpoints(
-        row,
-        specs,
-        group_keys=["excntry", "date"],
-        pool=pl.col("elig") & pl.col("bp_pool"),
-        min_stocks=min_stocks_bp,
+    row_breaks = sizemedn.join(
+        country_breakpoints(
+            row,
+            specs,
+            group_keys=keys,
+            pool=pl.col("elig") & pl.col("bp_pool"),
+            min_stocks=min_stocks_bp,
+        ),
+        on=keys,
+        how="left",
     )
     row_cls = (
-        row.join(row_breaks, on=["excntry", "date"], how="left")
+        row.join(row_breaks, on=keys, how="left")
         .with_columns(
             sizeport=pl.when(pl.col("elig") & pl.col("sizemedn").is_not_null())
             .then(pl.when(pl.col("me") <= pl.col("sizemedn")).then(1).otherwise(2))
