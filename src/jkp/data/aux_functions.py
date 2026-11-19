@@ -11470,10 +11470,10 @@ def hxz_compute_factors(
     """
     Description:
         HXZ factor returns per (excntry, date) from the 18 size x I/A x Roe
-        portfolios, value-weighted by me_lag1 (vw_portfolio_returns). Outside the
-        US a portfolio with fewer than min_stocks_pf stocks is null.
+        portfolios, value-weighted by me_lag1 (vw_portfolio_returns). A portfolio
+        with fewer than min_stocks_pf stocks is null, in every country.
     Steps:
-        1) The 18 portfolio returns; the US has no minimum.
+        1) The 18 portfolio returns.
         2) me_hxz = the 9 small portfolios' mean minus the 9 big ones'; ia_hxz = low
            minus high I/A and roe_hxz = high minus low Roe, each over 6 portfolios. A
            null portfolio drops out of its mean, so a thin country keeps its legs.
@@ -11490,13 +11490,7 @@ def hxz_compute_factors(
             pl.col("roeport").cast(pl.Utf8),
         ),
     )
-    us = pl.col("excntry") == US_EXCNTRY
-    vw = pl.concat(
-        [
-            vw_portfolio_returns(frame.filter(us), "port", buckets, 1),
-            vw_portfolio_returns(frame.filter(~us), "port", buckets, min_stocks_pf),
-        ]
-    )
+    vw = vw_portfolio_returns(frame, "port", buckets, min_stocks_pf)
 
     def avg(cols: list[str]) -> pl.Expr:
         return pl.mean_horizontal(*[pl.col(c) for c in cols])
@@ -11752,68 +11746,29 @@ def _hxz_tercile_port(value_col: str, b30: str, b70: str, gate: pl.Expr) -> pl.E
 def _hxz_classify_size_ia(
     size_ia_form: pl.DataFrame, min_stocks_bp: int = FACTOR_MIN_STOCKS_BP
 ) -> pl.DataFrame:
-    """Apply country-aware breakpoints + bucket cuts to June size+inv frame. The
-    size median is size_breakpoints(..., "hxz").
-    US: NYSE-only pools, per-date breaks; the size median pool is the
-    non-financial NYSE stocks with ME > 0, with or without BE (be_x is null when
-    BE <= 0, so those stay in), the I/A pool is the eligible NYSE stocks. ROW: size_grp pool + min_stocks_bp
-    gate, per-(excntry, date) breaks. Returns June-level classified frame
-    with `sizeport`, `invport` (and `inv` preserved for downstream)."""
+    """June size and I/A portfolios per (excntry, date). The size median is
+    size_breakpoints(..., "hxz"); the I/A 30th and 70th percentiles are over the
+    eligible stocks in the breakpoint pool (NYSE in the US, size_grp elsewhere).
+    Each breakpoint needs min_stocks_bp pool stocks. Returns the June rows with
+    `sizeport`, `invport` and `inv`."""
     keys = ["excntry", "date"]
-    specs = [("inv", 0.30, "inv30"), ("inv", 0.70, "inv70")]
-    sizemedn = size_breakpoints(size_ia_form, "hxz", min_stocks_bp)
-
-    # US: NYSE-only pools, per-date breaks (sizemedn always present). The size
-    # median also counts NYSE stocks without BE, including BE <= 0 (be_x null).
-    us = size_ia_form.filter(pl.col("excntry") == US_EXCNTRY)
-    us_breaks = sizemedn.join(
+    breaks = size_breakpoints(size_ia_form, "hxz", min_stocks_bp).join(
         country_breakpoints(
-            us, specs, group_keys=keys, pool=pl.col("bp_pool") & pl.col("elig"), min_stocks=1
-        ),
-        on=keys,
-        how="left",
-    )
-    us_cls = (
-        us.join(us_breaks, on=keys, how="left")
-        .with_columns(
-            sizeport=pl.when(pl.col("elig"))
-            .then(pl.when(pl.col("me") <= pl.col("sizemedn")).then(1).otherwise(2))
-            .otherwise(None)
-            .cast(pl.Int64),
-            # Tercile inv bucket; gated on elig + non-null inv and inv30 break.
-            invport=_hxz_tercile_port(
-                "inv",
-                "inv30",
-                "inv70",
-                pl.col("elig") & pl.col("inv").is_not_null() & pl.col("inv30").is_not_null(),
-            ),
-        )
-        .select("excntry", "id", "date", "sizeport", "invport", "inv")
-    )
-
-    # ROW: size_grp pool + min_stocks_bp gate, per-(excntry, date)
-    # ROW joins breaks per (excntry, date) with a HAVING gate, so sizemedn can be
-    # null after the left join; the size gate therefore also requires it non-null.
-    row = size_ia_form.filter(pl.col("excntry") != US_EXCNTRY)
-    row_breaks = sizemedn.join(
-        country_breakpoints(
-            row,
-            specs,
+            size_ia_form,
+            [("inv", 0.30, "inv30"), ("inv", 0.70, "inv70")],
             group_keys=keys,
-            pool=pl.col("elig") & pl.col("bp_pool"),
+            pool=pl.col("bp_pool") & pl.col("elig"),
             min_stocks=min_stocks_bp,
         ),
         on=keys,
         how="left",
     )
-    row_cls = (
-        row.join(row_breaks, on=keys, how="left")
+    return (
+        size_ia_form.join(breaks, on=keys, how="left")
         .with_columns(
             sizeport=pl.when(pl.col("elig") & pl.col("sizemedn").is_not_null())
             .then(pl.when(pl.col("me") <= pl.col("sizemedn")).then(1).otherwise(2))
-            .otherwise(None)
             .cast(pl.Int64),
-            # Tercile inv bucket; gated on elig + non-null inv and inv30 break.
             invport=_hxz_tercile_port(
                 "inv",
                 "inv30",
@@ -11823,52 +11778,30 @@ def _hxz_classify_size_ia(
         )
         .select("excntry", "id", "date", "sizeport", "invport", "inv")
     )
-    return pl.concat([us_cls, row_cls], how="vertical_relaxed")
 
 
 def _hxz_classify_roe(
     roe_m: pl.DataFrame, min_stocks_bp: int = FACTOR_MIN_STOCKS_BP
 ) -> pl.DataFrame:
-    """Apply country-aware breakpoints + bucket cuts to monthly ROE frame.
-    US: NYSE-only pool, per-date breaks. ROW: size_grp pool, per-(excntry,
-    date) breaks with min_stocks_bp gate."""
-    specs = [("roe", 0.30, "roe30"), ("roe", 0.70, "roe70")]
-    elig = (~pl.col("is_fin")) & pl.col("roe").is_not_null()
-
-    # US: NYSE-only pool, per-date breaks
-    us = roe_m.filter(pl.col("excntry") == US_EXCNTRY).with_columns(elig=elig)
-    us_breaks = country_breakpoints(
-        us, specs, group_keys=["date"], pool=pl.col("bp_pool") & pl.col("elig"), min_stocks=1
-    )
-    us_cls = (
-        us.join(us_breaks, on=["date"], how="left")
-        .with_columns(
-            roeport=_hxz_tercile_port(
-                "roe", "roe30", "roe70", pl.col("elig") & pl.col("roe30").is_not_null()
-            )
-        )
-        .select("excntry", "id", "date", "roeport", "roe")
-    )
-
-    # ROW: size_grp pool, per-(excntry, date) breaks with min_stocks_bp gate
-    row = roe_m.filter(pl.col("excntry") != US_EXCNTRY).with_columns(elig=elig)
-    row_breaks = country_breakpoints(
-        row,
-        specs,
-        group_keys=["excntry", "date"],
-        pool=pl.col("elig") & pl.col("bp_pool"),
+    """Monthly Roe portfolios per (excntry, date): the 30th and 70th percentiles
+    of Roe over the non-financial stocks with a Roe in the breakpoint pool (NYSE
+    in the US, size_grp elsewhere), with min_stocks_bp pool stocks."""
+    keys = ["excntry", "date"]
+    elig = ~pl.col("is_fin") & pl.col("roe").is_not_null()
+    breaks = country_breakpoints(
+        roe_m,
+        [("roe", 0.30, "roe30"), ("roe", 0.70, "roe70")],
+        group_keys=keys,
+        pool=pl.col("bp_pool") & elig,
         min_stocks=min_stocks_bp,
     )
-    row_cls = (
-        row.join(row_breaks, on=["excntry", "date"], how="left")
+    return (
+        roe_m.join(breaks, on=keys, how="left")
         .with_columns(
-            roeport=_hxz_tercile_port(
-                "roe", "roe30", "roe70", pl.col("elig") & pl.col("roe30").is_not_null()
-            )
+            roeport=_hxz_tercile_port("roe", "roe30", "roe70", elig & pl.col("roe30").is_not_null())
         )
         .select("excntry", "id", "date", "roeport", "roe")
     )
-    return pl.concat([us_cls, row_cls], how="vertical_relaxed")
 
 
 def hxz_classify_portfolios(
@@ -11881,9 +11814,9 @@ def hxz_classify_portfolios(
     Description:
         Classify stocks into the HXZ 2x3x3 portfolios. The characteristics come
         from hxz_annual_characteristics and hxz_roe_by_month; the screens here
-        decide only which stocks enter a sort. Breakpoints are country-aware: US
-        NYSE-only per date, elsewhere the size_grp pool per (excntry, date) with
-        the min_stocks_bp gate.
+        decide only which stocks enter a sort. Breakpoints are per (excntry, date)
+        over the breakpoint pool (NYSE in the US, size_grp elsewhere), each with
+        min_stocks_bp pool stocks.
     Steps:
         1) June rows joined to the annual table on (id, June year); eligible when
            not financial with BE > 0 and ME > 0. Size and I/A portfolios
@@ -11956,7 +11889,8 @@ def gen_hxz_data(
         - There is no me_hxz characteristic, as there is no me_ff: ME decides
           only membership and weights, and the published size variable is
           JKP's market_equity. (me_hxz in the factor files is the size factor.)
-        - Elsewhere: the FACTOR_MIN_STOCKS_BP / FACTOR_MIN_STOCKS_PF minimums.
+        - Every country, the US included: the FACTOR_MIN_STOCKS_BP /
+          FACTOR_MIN_STOCKS_PF minimums for breakpoints and portfolios.
         - Ex-US Roe is annual: net income over the book equity reported 12 months
           earlier (Hou, Xue and Zhang's (2020) 1-year-lagged book equity), usable from
           the month after its announcement (IBES, or Compustat rdq in Canada) to 18

@@ -1008,45 +1008,15 @@ class TestHxzComputeFactors:
         result = hxz_compute_factors(df)
         assert result["roe_hxz"][0] == pytest.approx(0.08 - (-0.03))
 
-    def test_us_bypasses_min_stocks_pf_gate(self):
-        """US country bypasses FACTOR_MIN_STOCKS_PF gate even for single-stock buckets."""
-        date_ = date(2020, 1, 31)
-        # Only 1 stock per bucket across the whole 2×3×3 grid
-        rows = [
-            {
-                "excntry": "USA",
-                "id": 1,
-                "date": date_,
-                "ret": 0.10,
-                "me_lag1": 1.0,
-                "sizeport": 1,
-                "invport": 2,
-                "roeport": 2,
-            },
-            {
-                "excntry": "USA",
-                "id": 2,
-                "date": date_,
-                "ret": -0.05,
-                "me_lag1": 1.0,
-                "sizeport": 2,
-                "invport": 2,
-                "roeport": 2,
-            },
-        ]
-        df = self._make_panel(rows)
-        result = hxz_compute_factors(df)
-        # me_hxz should not be null (US bypass in effect)
-        assert result["me_hxz"][0] is not None
-        assert not np.isnan(result["me_hxz"][0])
-
-    def test_row_below_min_stocks_pf_bucket_nulled(self):
-        """ROW bucket with n < FACTOR_MIN_STOCKS_PF gets null vwret → null factor legs."""
+    @pytest.mark.parametrize("excntry", ["DEU", "USA"])
+    def test_below_min_stocks_pf_bucket_nulled(self, excntry):
+        """A bucket with n < FACTOR_MIN_STOCKS_PF gets null vwret → null factor legs,
+        in every country."""
         date_ = date(2020, 1, 31)
         rows = [
             # Only 1 stock in each small bucket → n=1 < FACTOR_MIN_STOCKS_PF=3 → null
             {
-                "excntry": "DEU",
+                "excntry": excntry,
                 "id": 1,
                 "date": date_,
                 "ret": 0.10,
@@ -1057,7 +1027,7 @@ class TestHxzComputeFactors:
             },
             # Large stocks with enough to fill all S2 buckets meaningfully
             {
-                "excntry": "DEU",
+                "excntry": excntry,
                 "id": 2,
                 "date": date_,
                 "ret": -0.05,
@@ -1071,7 +1041,7 @@ class TestHxzComputeFactors:
         result = hxz_compute_factors(df)
         # With n=1 < FACTOR_MIN_STOCKS_PF, small bucket is null, me_hxz = null - something
         # mean_horizontal skips nulls → me_hxz uses null for avg(small) → None or NaN
-        row = result.filter(pl.col("excntry") == "DEU")
+        row = result.filter(pl.col("excntry") == excntry)
         # me_hxz may be null/NaN when only one small bucket and it's nulled
         me_hxz_val = row["me_hxz"][0]
         assert me_hxz_val is None or (isinstance(me_hxz_val, float) and np.isnan(me_hxz_val))
@@ -1167,7 +1137,7 @@ class TestHxzComputeFactors:
             },
         ]
         df = self._make_panel(rows)
-        result = hxz_compute_factors(df)
+        result = hxz_compute_factors(df, min_stocks_pf=1)
         # id=1 excluded (null me_lag1); small VW = 0.01; big VW = 0.0
         assert result["me_hxz"][0] == pytest.approx(0.01)
 
@@ -1238,9 +1208,10 @@ class TestHxzClassifyPortfolios:
         return pl.DataFrame({"id": [1] * 4, "ym": yms, "roe": [0.05, 0.06, 0.07, 0.08]})
 
     def _classify(self, is_fin: bool = False) -> pl.DataFrame:
-        return hxz_classify_portfolios(self._panel(is_fin), self._annual(), self._roe()).sort(
-            "date"
-        )
+        # One stock: the minimum-stock rule is not what these tests check.
+        return hxz_classify_portfolios(
+            self._panel(is_fin), self._annual(), self._roe(), min_stocks_bp=1
+        ).sort("date")
 
     def test_june_sort_held_july_to_june(self):
         """The June 2020 sort is held from July 2020 to June 2021."""
