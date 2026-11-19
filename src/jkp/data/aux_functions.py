@@ -11359,8 +11359,8 @@ def load_hxz_fundq(paths: DataPaths) -> pl.DataFrame:
         .select("gvkey", "datadate", "fyr", "fyearq", "fqtr", "rdq", "n", source=pl.lit("NA"))
         .pipe(one_row_per_date)
         .select("gvkey", "datadate", "rdq")
-        .sort("gvkey", "datadate")
         .join(niq_be, on=["gvkey", "datadate"], how="left")
+        .sort("gvkey", "datadate")
         .collect()
     )
 

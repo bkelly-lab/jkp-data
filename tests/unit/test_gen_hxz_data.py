@@ -212,7 +212,7 @@ class TestLoadHxzFundq:
     def test_roe_is_niq_be_from_na_rows(self, test_paths):
         """Roe = ni_qtr over the be_x of 3 months earlier on acc_std_qtr's grid."""
         eoms = (
-            pl.date_range(date(2020, 1, 1), date(2020, 12, 1), "1mo", eager=True)
+            pl.date_range(date(2020, 1, 1), date(2021, 1, 1), "1mo", eager=True)
             .dt.month_end()
             .to_list()
         )
@@ -226,7 +226,7 @@ class TestLoadHxzFundq:
                 "be_x": reports[k][0] if k in reports else None,
                 "ni_qtr": reports[k][1] if k in reports else None,
             }
-            for k, d in enumerate(eoms)
+            for k, d in enumerate(eoms[:12])
         ] + [
             {"gvkey": "g2", "curcd": "USD", "datadate": d, "source": s, "be_x": 50.0, "ni_qtr": 1.0}
             for d, s in zip(eoms[:4], [None, None, None, "GLOBAL"], strict=True)
@@ -874,7 +874,8 @@ class TestAssignHxzPortfoliosSorts:
     @staticmethod
     def _classify(rows: list[dict], min_stocks_bp: int = 1) -> pl.DataFrame:
         """rows: id plus overrides of excntry "USA", me 100, be_a 1, inv 0.1,
-        roe 0.1, is_fin False, bp_pool True; all on 2020-06-30."""
+        roe 0.1, is_fin False, bp_pool True. Returns July 2020, the first month
+        the June 2020 sort holds; Roe is that month's."""
         base = {
             "excntry": "USA",
             "me": 100.0,
@@ -886,13 +887,20 @@ class TestAssignHxzPortfoliosSorts:
         }
         df = pl.DataFrame([{**base, **r} for r in rows]).with_columns(
             pl.col("me", "be_a", "inv", "roe").cast(pl.Float64),
-            date=pl.lit(date(2020, 6, 30)),
             size_pool_any_be=pl.col("excntry") == US_EXCNTRY,
         )
-        panel = df.select("excntry", "id", "date", "me", "is_fin", "bp_pool", "size_pool_any_be")
+        cols = ["excntry", "id", "date", "me", "is_fin", "bp_pool", "size_pool_any_be"]
+        panel = pl.concat(
+            df.with_columns(date=pl.lit(d)).select(cols)
+            for d in (date(2020, 6, 30), date(2020, 7, 31))
+        )
         annual = df.select("id", "inv", "be_a", port_year=pl.lit(2020))
-        roe = df.select("id", "roe", ym=pl.lit(2020 * 12 + 6, pl.Int64))
-        return assign_hxz_portfolios(panel, annual, roe, min_stocks_bp).sort("id")
+        roe = df.select("id", "roe", ym=pl.lit(2020 * 12 + 7, pl.Int64))
+        return (
+            assign_hxz_portfolios(panel, annual, roe, min_stocks_bp)
+            .filter(pl.col("date") == date(2020, 7, 31))
+            .sort("id")
+        )
 
     def test_size_median_split(self):
         out = self._classify([{"id": i, "me": i * 10.0} for i in range(1, 5)])
