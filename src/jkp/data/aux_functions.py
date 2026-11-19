@@ -9999,6 +9999,27 @@ def _add_ff_contiguous(
     )
 
 
+def _ff_us_listed(listed: pl.Expr, freq: Literal["monthly", "daily"]) -> pl.Expr:
+    """
+    Description:
+        A US sample flag (common share, US-incorporated, on N/A/Q) as the FF universe
+        applies it. Daily, the row's own flag. Monthly, the row's or the class's
+        previous month's: CRSP sets the flags as of month end, so a class that
+        delists or leaves N/A/Q mid-month would otherwise lose the month's return,
+        which it earned from the start of the month.
+    Steps:
+        1) Monthly: true when the row's flag is, or the permno's row of the previous
+           month has it.
+    Output:
+        Boolean expression; a null flag counts as false.
+    """
+    listed = listed.fill_null(False)
+    if freq == "daily":
+        return listed
+    prev_month = year_month() - year_month().shift(1).over("permno", order_by="date") == 1
+    return listed | (listed.shift(1).over("permno", order_by="date") & prev_month).fill_null(False)
+
+
 def _add_ff_us_bp_screen(raw: pl.LazyFrame, paths: DataPaths) -> pl.LazyFrame:
     """
     Description:
@@ -10041,7 +10062,10 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
         link_accounting_to_securities and compute_ff_annual_characteristics).
         - US: JKP's CRSP common-share rows of US-incorporated companies on NYSE,
           AMEX or NASDAQ; the raw CIZ files add only what the world files don't
-          carry, usincflg and, daily, primaryexch and permco. The unit (id) is the
+          carry, usincflg and, daily, primaryexch and permco. Monthly, a class keeps
+          a month in which it was in the sample at the start (_ff_us_listed), so a
+          mid-month delisting keeps its last return; bp_pool reads the month-end
+          exchange. The unit (id) is the
           company, the CRSP permco, as it is (Fama and French split some permcos
           by hand: group stocks, tracking stocks, relistings); the holding (sec) is the
           class, the CRSP permno. w_cls, the class's ME at t-1 from its CRSP
@@ -10065,7 +10089,8 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
         -30% where a bad delisting has none (prepare_crsp_sf).
     Steps:
         1) US: world CRSP common-share rows joined to raw CIZ rows with usincflg Y,
-           on N, A or Q; id = permco.
+           on N, A or Q, each flag the row's or, monthly, the previous month's
+           (_ff_us_listed); id = permco.
         2) Elsewhere: world rows in JKP's main sample.
         3) Both with the rule columns, concatenated.
     Output:
@@ -10127,16 +10152,19 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
             last_day_prc=pl.lit(True),
         )
     us = (
-        us.filter((pl.col("source_crsp") == 1) & (pl.col("common") == 1))
+        us.filter(pl.col("source_crsp") == 1)
+        .filter(_ff_us_listed(pl.col("common") == 1, freq))
         .sort("permno", "date")
         .pipe(_add_ff_contiguous, freq, ["permno"])
         .with_columns(w_cls=pl.when("contiguous").then(pl.col("me").shift(1).over("permno")))
         .join(
-            raw.filter(pl.col("usincflg") == "Y").pipe(_add_ff_us_bp_screen, paths),
+            raw.filter(_ff_us_listed(pl.col("usincflg") == "Y", freq)).pipe(
+                _add_ff_us_bp_screen, paths
+            ),
             on=["permno", "date"],
             how="inner",
         )
-        .filter(pl.col("primaryexch").is_in(["N", "A", "Q"]))
+        .filter(_ff_us_listed(pl.col("primaryexch").is_in(["N", "A", "Q"]), freq))
         .with_columns(id=pl.col("permco").cast(pl.Int64))
         .select(
             "excntry",
@@ -10282,6 +10310,51 @@ def add_ff_buy_and_hold_weights(
             w=pl.when(pl.col("contiguous") & (pl.col("lag_me") > 0)).then(
                 pl.col("me_base") * pl.col("cum").shift(1).over(yp).fill_null(1.0)
             ),
+        )
+        .collect()
+    )
+
+
+def build_ff_daily_holdings(paths: DataPaths, monthly_return_data: pl.DataFrame) -> pl.DataFrame:
+    """
+    Description:
+        The daily rows of the June portfolios: the monthly holdings, so the daily
+        portfolio returns compound to the monthly ones. A holding with a monthly
+        return and weight is held on every trading day of its country that month (a
+        date with a daily FF-universe row in the country), at its monthly weight grown
+        by its daily returns since the start of the month. A day without a row or a
+        return earns 0, so a stock that stops trading mid-month is held at its last
+        price to month end, as its monthly return is; a return spanning days without
+        a row is kept whole.
+    Steps:
+        1) The country's trading days of each month.
+        2) The monthly rows with a return and a positive weight, on each trading day
+           of their month, with the daily universe's return (0 when missing).
+        3) w = the monthly weight x the month's cumulative (1 + ret) up to the
+           previous day.
+    Output:
+        Eager [excntry, id, sec, date, ret, w].
+    """
+    k = ["excntry", "id", "sec"]
+    daily = load_ff_universe(paths, "daily").select(*k, "date", "ret")
+    days = daily.select("excntry", "date").unique().with_columns(eom=pl.col("date").dt.month_end())
+    return (
+        monthly_return_data.lazy()
+        .filter(pl.col("ret").is_not_null() & (pl.col("w") > 0))
+        .select(*k, eom="date", w_month="w")
+        .join(days, on=["excntry", "eom"])
+        .join(daily, on=[*k, "date"], how="left")
+        .with_columns(ret=pl.col("ret").fill_null(0.0))
+        .select(
+            *k,
+            "date",
+            "ret",
+            w=pl.col("w_month")
+            * (1.0 + pl.col("ret"))
+            .cum_prod()
+            .shift(1)
+            .over([*k, "eom"], order_by="date")
+            .fill_null(1.0),
         )
         .collect()
     )
@@ -11153,8 +11226,9 @@ def gen_ff_data(
            (build_ff_momentum_assignments) on the firm panel; then the held rows
            (add_ff_buy_and_hold_weights), each holding's exit month
            (compute_ff_june_exits) and the factor returns.
-        2) Daily: momentum sorts on the daily data, then the factor returns with
-           the same June sorts and exits.
+        2) Daily: the monthly holdings on each trading day (build_ff_daily_holdings)
+           and momentum sorts on the daily data, then the factor returns with the
+           same June sorts and exits.
     Output:
         - <monthly_factors_path> [excntry, eom, smb_ff3, smb_ff5, hml_ff, rmw_ff, cma_ff, umd_ff]
         - <daily_factors_path> [excntry, date, smb_ff3, smb_ff5, hml_ff, rmw_ff, cma_ff, umd_ff]
@@ -11174,13 +11248,14 @@ def gen_ff_data(
         monthly_momentum_assignments,
         FACTOR_MIN_STOCKS_PF,
     ).rename({"date": "eom"}).write_parquet(monthly_factors_path)
-    del monthly_return_data, monthly_momentum_assignments
+    del monthly_momentum_assignments
+    daily_return_data = build_ff_daily_holdings(paths, monthly_return_data)
+    del monthly_return_data
 
-    # 2) Daily: momentum and factor returns, with the June sorts and exits.
+    # 2) Daily: momentum and factor returns, with the June sorts, exits and holdings.
     daily_momentum_assignments = build_ff_momentum_assignments(
         build_ff_firm_panel(paths, "daily"), "daily"
     )
-    daily_return_data = add_ff_buy_and_hold_weights(load_ff_universe(paths, "daily"), "daily")
     compute_ff_factor_returns(
         daily_return_data,
         june_assignments,
