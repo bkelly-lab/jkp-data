@@ -60,7 +60,6 @@ from .config import (
     HXZ_ROW_ROE_FALLBACK_LAG_MONTHS,
     HXZ_ROW_ROE_MAX_LAG_MONTHS,
     HXZ_ROW_START,
-    HXZ_US_MIN_STOCKS_BP,
     HXZ_US_ROE_MAX_LAG_MONTHS,
     HXZ_US_START,
     MAIN_FILTERS,
@@ -9962,7 +9961,7 @@ def _ff_max_gap(freq: Literal["monthly", "daily"]) -> int:
     return 1 if freq == "monthly" else FF_RET_MAX_GAP_DAYS
 
 
-def _ff_port_year(date: str = "date") -> pl.Expr:
+def july_june_year(date: str = "date") -> pl.Expr:
     """The July-June year a date falls in, named by the year of its July."""
     year = pl.col(date).dt.year()
     return pl.when(pl.col(date).dt.month() >= 7).then(year).otherwise(year - 1)
@@ -10265,7 +10264,7 @@ def add_ff_buy_and_hold_weights(
         .sort([*k, "date"])
         .pipe(_add_ff_contiguous, freq, k)
         .with_columns(
-            period=_ff_port_year(),
+            period=july_june_year(),
             lag_me=pl.col("me").shift(1).over(k),
         )
         .with_columns(
@@ -10668,38 +10667,21 @@ def size_breakpoints(
         - ff: the FF firm panel's bp_pool (in the US, firms with a NYSE class that
           passes bp_screen; elsewhere size_grp), min_stocks_bp stocks in every
           country.
-        - hxz: the universe's bp_pool (no FF screen) without financials (is_fin).
-          In the US any BE counts and HXZ_US_MIN_STOCKS_BP stocks suffice;
-          elsewhere a stock needs be_a > 0 and the country min_stocks_bp stocks.
+        - hxz: the universe's bp_pool (no FF screen) without financials (is_fin),
+          min_stocks_bp stocks in every country. In the US any BE counts;
+          elsewhere a stock needs be_a > 0.
     Steps:
-        1) ff: one country_breakpoints call over the pool.
-        2) hxz: the US and the other countries separately, concatenated.
+        1) The method's pool; one country_breakpoints call over it.
     Output:
         [excntry, date, sizemedn], one row per country-date with enough stocks.
     """
     keys = ["excntry", "date"]
     spec = [("me", 0.50, "sizemedn")]
     pool = pl.col("bp_pool") & (pl.col("me") > 0)
-    if method == "ff":
-        return country_breakpoints(
-            frame, spec, group_keys=keys, pool=pool, min_stocks=min_stocks_bp
-        )
-    us = pl.col("excntry") == US_EXCNTRY
-    pool = pool & ~pl.col("is_fin")
-    return pl.concat(
-        [
-            country_breakpoints(
-                frame.filter(us), spec, group_keys=keys, pool=pool, min_stocks=HXZ_US_MIN_STOCKS_BP
-            ),
-            country_breakpoints(
-                frame.filter(~us),
-                spec,
-                group_keys=keys,
-                pool=pool & (pl.col("be_a") > 0),
-                min_stocks=min_stocks_bp,
-            ),
-        ]
-    )
+    if method == "hxz":
+        us = pl.col("excntry") == US_EXCNTRY
+        pool = pool & ~pl.col("is_fin") & (us | (pl.col("be_a") > 0))
+    return country_breakpoints(frame, spec, group_keys=keys, pool=pool, min_stocks=min_stocks_bp)
 
 
 def compute_ff_breakpoints(
@@ -10735,9 +10717,10 @@ def compute_ff_breakpoints(
     return out
 
 
-def _assign_bucket(val: str, breaks: list[str], labels: list[str]) -> pl.Expr:
-    """Ladder label: `val <= breaks[i]` -> `labels[i]`, else `labels[-1]`.
-    Requires `len(labels) == len(breaks) + 1`."""
+def _assign_bucket(val: str, breaks: list[str], labels: list[str] | list[int]) -> pl.Expr:
+    """Ladder label: `val <= breaks[i]` -> `labels[i]`, else `labels[-1]`. Labels are
+    strings (FF: "S", "L") or integers (HXZ: 1, 2, 3). Requires
+    `len(labels) == len(breaks) + 1`."""
     if len(labels) != len(breaks) + 1:
         raise ValueError("labels must have exactly one more entry than breaks")
     out = pl.when(pl.col(val) <= pl.col(breaks[0])).then(pl.lit(labels[0]))
@@ -11067,7 +11050,7 @@ def compute_ff_june_exits(monthly_return_data: pl.DataFrame) -> pl.DataFrame:
             .otherwise(pl.col("date"))
         )
         .filter(missed | pl.col("ret").is_null() | pl.col("w").is_null())
-        .group_by(*k, port_year=_ff_port_year("exit_eom"))
+        .group_by(*k, port_year=july_june_year("exit_eom"))
         .agg(pl.col("exit_eom").min())
         .collect()
     )
@@ -11097,7 +11080,7 @@ def compute_ff_factor_returns(
         [excntry, date, smb_ff3, smb_ff5, hml_ff, rmw_ff, cma_ff, umd_ff].
     """
     held = (
-        return_data.with_columns(port_year=_ff_port_year())
+        return_data.with_columns(port_year=july_june_year())
         .join(
             june_assignments.select(
                 "excntry",
@@ -11843,7 +11826,7 @@ def hxz_classify_portfolios(
         min_stocks_bp,
     )
     return (
-        panel_m.with_columns(port_year=_ff_port_year())
+        panel_m.with_columns(port_year=july_june_year())
         .join(size_ia, on=["excntry", "id", "port_year"], how="left")
         .drop("port_year")
         .join(roe_cls, on=["excntry", "id", "date"], how="left")
@@ -11953,7 +11936,7 @@ def gen_hxz_data(
     (
         pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
         .select("excntry", pl.col("id").cast(pl.Int64), date=pl.col("eom"))
-        .with_columns(port_year=_ff_port_year(), ym=_hxz_ym("date"))
+        .with_columns(port_year=july_june_year(), ym=_hxz_ym("date"))
         .join(annual.lazy(), on=["id", "port_year"], how="left")
         .join(roe.lazy(), on=["id", "ym"], how="left")
         .sort("date", "excntry", "id")

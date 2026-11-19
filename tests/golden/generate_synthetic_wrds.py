@@ -1005,6 +1005,7 @@ def gen_crsp_stksecurityinfohist(reg: pl.DataFrame) -> pl.DataFrame:
                 if r["delisting_eom"] is not None
                 else date(2099, 12, 31),
                 "siccd": r["sic"],
+                "naics": str(r["naics"]),
             }
         )
     return pl.DataFrame(rows).with_columns(
@@ -1012,6 +1013,7 @@ def gen_crsp_stksecurityinfohist(reg: pl.DataFrame) -> pl.DataFrame:
         pl.col("secinfostartdt").cast(pl.Date),
         pl.col("secinfoenddt").cast(pl.Date),
         pl.col("siccd").cast(pl.Int64),
+        pl.col("naics").cast(pl.Utf8),
     )
 
 
@@ -1167,6 +1169,7 @@ def write_synthetic_wrds(out_dir: Path, seed: int = SEED) -> None:
     acc_std_ann = gen_acc_std_ann(funda, g_funda)
     _write(acc_std_ann, out_dir, "acc_std_ann")
     _write(gen_achars_world(acc_std_ann), out_dir, "achars_world")
+    _write(gen_crsp_stksecurityinfohist(reg), out_dir, "crsp_stksecurityinfohist")
 
     # HXZ inputs, from their own streams so the FF inputs above do not depend on them.
     hrng = np.random.default_rng(seed + 2)
