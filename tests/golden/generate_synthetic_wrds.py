@@ -1109,7 +1109,7 @@ def gen_comp_fundq(reg: pl.DataFrame, rng: np.random.Generator) -> pl.DataFrame:
 
 def gen_acc_std_qtr(fundq: pl.DataFrame) -> pl.DataFrame:
     """Synthesize jkp's standardized quarterly accounting panel (``acc_std_qtr``) for
-    the US HXZ Roe (``_jkp_quarterly_roe``): a monthly grid per gvkey from the first
+    the US HXZ Roe (``load_hxz_fundq``): a monthly grid per gvkey from the first
     to the last NA quarterly report, with ``source``, quarterly book equity (be_x, by
     jkp's identities on the quarterly items, null when <= 0) and ni_qtr (IBQ) on the
     report months only."""

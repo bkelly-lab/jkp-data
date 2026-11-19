@@ -1,11 +1,10 @@
 """
 Unit tests for HXZ q-factor builder helpers in aux_functions.py.
 
-Covers Stage 1 (hxz_load_panel), Stage 2
-(_jkp_quarterly_roe), the characteristic tables (hxz_annual_characteristics,
-hxz_roe_by_month, _hxz_us_class_fill), Stage 4 (_hxz_nyse_breaks, _hxz_country_breaks,
-_hxz_classify_size_ia, _hxz_classify_roe, hxz_classify_portfolios), Stage 5
-(hxz_compute_factors), and the two-calendar quarter dedup (one_row_per_date).
+Covers the build steps in order: build_hxz_panel, load_hxz_fundq, the I/A and Roe
+tables (compute_hxz_annual_characteristics, compute_hxz_roe_by_month,
+_hxz_us_class_fill), assign_hxz_portfolios, compute_hxz_factor_returns, and the
+two-calendar quarter dedup (one_row_per_date).
 
 Does NOT call gen_hxz_data (covered by golden test) and does NOT require
 WRDS I/O for helpers that only need in-memory DataFrames.
@@ -20,18 +19,14 @@ import polars as pl
 import pytest
 
 from jkp.data.aux_functions import (
-    _hxz_classify_roe,
-    _hxz_classify_size_ia,
     _hxz_us_class_fill,
-    _jkp_quarterly_roe,
-    country_breakpoints,
+    assign_hxz_portfolios,
+    build_hxz_panel,
+    compute_hxz_annual_characteristics,
+    compute_hxz_factor_returns,
+    compute_hxz_roe_by_month,
     create_announcement_dates_table,
-    hxz_annual_characteristics,
-    hxz_classify_portfolios,
-    hxz_compute_factors,
-    hxz_load_fundq,
-    hxz_load_panel,
-    hxz_roe_by_month,
+    load_hxz_fundq,
     one_row_per_date,
 )
 from jkp.data.config import (
@@ -39,7 +34,45 @@ from jkp.data.config import (
     US_EXCNTRY,
 )
 from tests.unit.test_gen_ff_data import _write_world_dsf, _write_world_msf
-from tests.unit.test_hxz_annual_roe import _write_acc
+
+
+def _write_acc(path, rows):
+    """acc_std_ann from report rows (gvkey, datadate, be_x, ni_x[, at_x]), on its monthly grid:
+    one row per gvkey-month from the first to the last report, with source and the
+    values on report months only, as in production."""
+    reports = pl.DataFrame(
+        {
+            "gvkey": [r[0] for r in rows],
+            "datadate": [r[1] for r in rows],
+            "be_x": [r[2] for r in rows],
+            "ni_x": [r[3] for r in rows],
+            "at_x": [r[4] if len(r) > 4 else 100.0 for r in rows],
+        },
+        schema={
+            "gvkey": pl.Utf8,
+            "datadate": pl.Date,
+            "be_x": pl.Float64,
+            "ni_x": pl.Float64,
+            "at_x": pl.Float64,
+        },
+    ).with_columns(
+        source=pl.lit("GLOBAL"),
+        **{c: pl.lit(0.0) for c in ("ope_x", "mib", "mibt", "mibn")},
+    )
+    (
+        reports.group_by("gvkey")
+        .agg(
+            datadate=pl.date_ranges(
+                pl.col("datadate").min().dt.month_start(),
+                pl.col("datadate").max().dt.month_start(),
+                "1mo",
+            )
+        )
+        .explode("datadate")
+        .with_columns(pl.col("datadate").dt.month_end(), curcd=pl.lit("USD"))
+        .join(reports, on=["gvkey", "datadate"], how="left")
+        .write_parquet(path)
+    )
 
 
 def _firms(rows: list[tuple[int, int, int]]) -> pl.DataFrame:
@@ -48,39 +81,11 @@ def _firms(rows: list[tuple[int, int, int]]) -> pl.DataFrame:
     return pl.DataFrame(rows, schema=schema, orient="row")
 
 
-def _hxz_nyse_breaks(df, specs):
-    """Test convenience: US NYSE-pool wrapper over country_breakpoints."""
-    return country_breakpoints(
-        df, specs, group_keys=["date"], pool=pl.col("bp_pool") & pl.col("elig"), min_stocks=1
-    )
-
-
-def _hxz_country_breaks(df, specs):
-    """Test convenience: ROW pool wrapper over country_breakpoints."""
-    return country_breakpoints(
-        df,
-        specs,
-        group_keys=["excntry", "date"],
-        pool=pl.col("elig") & pl.col("bp_pool"),
-        min_stocks=FACTOR_MIN_STOCKS_BP,
-    )
-
-
-# ---------------------------------------------------------------------------
-# Stage 1 helpers
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# Stage 2 helpers
-# ---------------------------------------------------------------------------
-
-
 _JAN, _FEB, _APR = date(2020, 1, 31), date(2020, 2, 29), date(2020, 4, 30)
 
 
 def _write_panel_inputs(test_paths, rows: list[dict]) -> None:
-    """Monthly world_msf and raw CIZ files for hxz_load_panel. `rows` are
+    """Monthly world_msf and raw CIZ files for build_hxz_panel. `rows` are
     _write_world_msf rows that may also give sic, naics and gics."""
     industry = ("sic", "naics", "gics")
     _write_world_msf(test_paths, [{k: v for k, v in r.items() if k not in industry} for r in rows])
@@ -124,193 +129,13 @@ def _write_no_naics_history(test_paths) -> None:
     ).write_parquet(test_paths.raw_tables_dir / "crsp_stksecurityinfohist.parquet")
 
 
-class TestHxzLoadPanel:
-    """hxz_load_panel: lagged ME, gap-nulled returns, universe filters and is_fin."""
+class TestLoadHxzFundq:
+    """load_hxz_fundq: NA screen, one row per fiscal quarter and quarter end, and
+    jkp's niq_be."""
 
-    _NYSE = {"primaryexch": "N"}
-
-    def test_monthly_me_lag1_needs_the_previous_calendar_month(self, test_paths):
-        """Feb sees January's ME, April (no March row) has no lag, and security 2 does
-        not borrow security 1's ME."""
-        _write_panel_inputs(
-            test_paths,
-            [
-                {"id": 1, "eom": _JAN, "me": 10.0, **self._NYSE},
-                {"id": 1, "eom": _FEB, "me": 20.0, **self._NYSE},
-                {"id": 1, "eom": _APR, "me": 40.0, **self._NYSE},
-                {"id": 2, "eom": _JAN, "me": 7.0, **self._NYSE},
-            ],
-        )
-
-        out = hxz_load_panel(test_paths, "monthly").sort("id", "date")
-
-        assert out["id"].to_list() == [1, 1, 1, 2]
-        assert out["me_lag1"].to_list() == [None, 10.0, None, None]
-
-    def test_monthly_us_me_needs_a_last_trading_day_price(self, test_paths):
-        """Security 1's February price is from an earlier day and security 2 has no
-        price date: their February ME (and 1's March lag) are null. The ex-US
-        security 101 keeps its ME."""
-        _write_panel_inputs(
-            test_paths,
-            [
-                {"id": 1, "eom": _JAN, "me": 10.0, **self._NYSE},
-                {"id": 1, "eom": _FEB, "me": 20.0, "mthprcdt": date(2020, 2, 27), **self._NYSE},
-                {"id": 1, "eom": date(2020, 3, 31), "me": 30.0, **self._NYSE},
-                {"id": 2, "eom": _FEB, "me": 7.0, "mthprcdt": None, **self._NYSE},
-                {"id": 101, "eom": _FEB, "me": 5.0, "excntry": "GBR", "source_crsp": 0,
-                 "size_grp": "large"},
-            ],
-        )  # fmt: skip
-
-        out = hxz_load_panel(test_paths, "monthly").sort("id", "date")
-
-        assert out["me"].to_list() == [10.0, None, 30.0, None, 5.0]
-        assert out["me_lag1"].to_list() == [None, 10.0, None, None, None]
-
-    def test_monthly_ret_is_null_when_it_spans_a_gap(self, test_paths):
-        _write_panel_inputs(
-            test_paths,
-            [
-                {"id": 1, "eom": _JAN, "ret": 0.01, **self._NYSE},
-                {"id": 1, "eom": _APR, "ret": 0.03, "ret_lag_dif": 3, **self._NYSE},
-                {"id": 101, "eom": _APR, "ret": 0.05, "ret_lag_dif": 2, "excntry": "GBR",
-                 "source_crsp": 0, "size_grp": "large"},
-            ],
-        )  # fmt: skip
-
-        out = hxz_load_panel(test_paths, "monthly").sort("id", "date")
-
-        assert out["ret"].to_list() == [0.01, None, None]
-
-    def test_us_universe_filters_and_rows_without_me_stay(self, test_paths):
-        """US rows must be common, US-incorporated and on N/A/Q; a row without ME
-        stays in every country (5, 103). bp_pool follows the FF universe: NYSE in the
-        US, size_grp small, large or mega elsewhere."""
-        gbr = {"excntry": "GBR", "source_crsp": 0, "eom": _JAN}
-        _write_panel_inputs(
-            test_paths,
-            [
-                {"id": 1, "eom": _JAN, **self._NYSE},
-                {"id": 2, "eom": _JAN, "primaryexch": "Q"},
-                {"id": 3, "eom": _JAN, "common": 0, **self._NYSE},
-                {"id": 4, "eom": _JAN, "primaryexch": "X"},
-                {"id": 5, "eom": _JAN, "me": None, **self._NYSE},
-                {"id": 101, "size_grp": "mega", **gbr},
-                {"id": 102, "size_grp": "micro", **gbr},
-                {"id": 103, "size_grp": "small", "me": None, **gbr},
-            ],
-        )
-
-        out = hxz_load_panel(test_paths, "monthly").sort("id")
-
-        assert out["id"].to_list() == [1, 2, 5, 101, 102, 103]
-        assert out["bp_pool"].to_list() == [True, False, True, True, False, True]
-
-    def test_date_start(self, test_paths):
-        _write_panel_inputs(
-            test_paths,
-            [
-                {"id": 1, "eom": _JAN, **self._NYSE},
-                {"id": 1, "eom": _FEB, **self._NYSE},
-                {"id": 1, "eom": _APR, **self._NYSE},
-            ],
-        )
-
-        out = hxz_load_panel(test_paths, "monthly", date_start=date(2020, 2, 1))
-
-        assert out.sort("date")["date"].to_list() == [_FEB, _APR]
-
-    def test_us_is_fin_from_world_sic(self, test_paths):
-        """US: SIC 6000-6999 on world_msf sic; no sic is non-financial; NAICS is ignored."""
-        us = {"eom": _JAN, **self._NYSE}
-        _write_panel_inputs(
-            test_paths,
-            [
-                {"id": 1, "sic": 6020, **us},
-                {"id": 2, "sic": 3000, **us},
-                {"id": 3, **us},  # no industry at all
-                {"id": 4, "sic": 3000, "naics": "522110", **us},  # US uses SIC only
-            ],
-        )
-
-        out = hxz_load_panel(test_paths, "monthly").sort("id")
-
-        assert out["is_fin"].to_list() == [True, False, False, False]
-
-    def test_ex_us_is_fin_naics_then_sic_then_gics(self, test_paths):
-        gbr = {"excntry": "GBR", "source_crsp": 0, "eom": _JAN, "size_grp": "small"}
-        _write_panel_inputs(
-            test_paths,
-            [
-                {"id": 1, "naics": "522110", **gbr},
-                {"id": 2, "naics": "531210", **gbr},
-                {"id": 3, "sic": 6500, **gbr},  # naics null: SIC fallback
-                {"id": 4, **gbr},  # no industry at all
-                {"id": 5, "naics": "331110", "sic": 6500, **gbr},  # NAICS wins
-                {"id": 7, "gics": "40101010", **gbr},  # GICS Financials
-                {"id": 8, "gics": "60101010", **gbr},  # GICS Real Estate
-                {"id": 9, "gics": "45102010", **gbr},  # GICS IT
-                {"id": 10, "sic": 3310, "gics": "40101010", **gbr},  # SIC wins over GICS
-            ],
-        )
-
-        out = hxz_load_panel(test_paths, "monthly").sort("id")
-
-        assert out["is_fin"].to_list() == [True, True, True, False, False, True, True, False, False]
-
-    def test_daily_me_lag1_is_previous_row_and_has_no_industry(self, test_paths):
-        d = [date(2020, 6, 1), date(2020, 6, 2), date(2020, 6, 3)]
-        eom = date(2020, 6, 30)
-        pl.DataFrame(
-            {
-                "permno": [1, 1, 1, 2],
-                "dlycaldt": [*d, d[0]],
-                "usincflg": ["Y"] * 4,
-                "primaryexch": ["N"] * 4,
-                "permco": [1, 1, 1, 2],
-                "siccd": [None] * 4,
-            },
-            schema_overrides={"siccd": pl.Int64},
-        ).write_parquet(test_paths.raw_tables_dir / "crsp_dsf_v2.parquet")
-        _write_no_naics_history(test_paths)
-        gbr = {"excntry": "GBR", "source_crsp": 0, "eom": eom}
-        _write_world_dsf(
-            test_paths,
-            [
-                {"id": 1, "date": d[0], "me": 10.0, "eom": eom},
-                {"id": 1, "date": d[1], "me": 11.0, "eom": eom, "ret_lag_dif": 9},
-                {"id": 1, "date": d[2], "me": 12.0, "eom": eom},
-                {"id": 2, "date": d[0], "me": 7.0, "eom": eom},
-                {"id": 101, "date": d[0], "me": 5.0, **gbr},
-                {"id": 101, "date": d[1], "me": 6.0, **gbr},
-                {"id": 102, "date": d[1], "me": None, **gbr},
-            ],
-        )
-        _write_world_msf(
-            test_paths,
-            [
-                {"id": i, "eom": date(2020, 5, 31), "excntry": "GBR", "source_crsp": 0}
-                for i in (101, 102)
-            ],
-        )
-
-        out = hxz_load_panel(test_paths, "daily").sort("id", "date")
-
-        assert out.columns == ["excntry", "date", "me", "bp_pool", "id", "ret", "me_lag1"]
-        assert out.filter(pl.col("id") == 1)["me_lag1"].to_list() == [None, 10.0, 11.0]
-        assert out.filter(pl.col("id") == 2)["me_lag1"].to_list() == [None]
-        assert out.filter(pl.col("id") == 101)["me_lag1"].to_list() == [None, 5.0]
-        assert out.filter(pl.col("id") == 102)["me"].to_list() == [None]  # stays
-        # a return over more than FF_RET_MAX_GAP_DAYS days is null
-        assert out.filter(pl.col("id") == 1)["ret"].to_list() == [0.01, None, 0.01]
-
-
-class TestHxzLoadFundq:
-    """hxz_load_fundq: NA screen, one row per (gvkey, fyearq, fqtr), sorted output."""
-
-    @classmethod
-    def _write(cls, test_paths, rows: list[dict]) -> None:
+    @staticmethod
+    def _write(test_paths, rows: list[dict], acc_rows: list[dict] | None = None) -> None:
+        """comp_fundq rows (overrides of a g1 2020Q1 report) and acc_std_qtr rows."""
         base = {
             "gvkey": "g1",
             "fyr": 12,
@@ -340,6 +165,17 @@ class TestHxzLoadFundq:
         pl.DataFrame([base | r for r in rows], schema=schema).write_parquet(
             test_paths.raw_tables_dir / "comp_fundq.parquet"
         )
+        acc_schema = {
+            "gvkey": pl.Utf8,
+            "curcd": pl.Utf8,
+            "datadate": pl.Date,
+            "source": pl.Utf8,
+            "be_x": pl.Float64,
+            "ni_qtr": pl.Float64,
+        }
+        pl.DataFrame(acc_rows or [], schema=acc_schema).write_parquet(
+            test_paths.interim_dir / "acc_std_qtr.parquet"
+        )
         create_announcement_dates_table(test_paths)
 
     def test_dedup_screens_and_sort(self, test_paths):
@@ -364,25 +200,24 @@ class TestHxzLoadFundq:
             ],
         )
 
-        out = hxz_load_fundq(test_paths)
+        out = load_hxz_fundq(test_paths)
 
-        assert out.columns == ["gvkey", "datadate", "fyr", "fyearq", "fqtr", "rdq", "n"]
-        assert out.select("gvkey", "fyearq", "fqtr", "datadate", "rdq", "n").rows() == [
-            ("g0", 2019, 4, date(2020, 3, 31), date(2020, 5, 1), 4),
-            ("g1", 2020, 1, date(2020, 4, 30), date(2020, 4, 1), 1),
-            ("g2", 2020, 1, date(2020, 6, 30), date(2020, 9, 1), 3),
+        assert out.columns == ["gvkey", "datadate", "rdq", "roe"]
+        assert out.select("gvkey", "datadate", "rdq").rows() == [
+            ("g0", date(2020, 3, 31), date(2020, 5, 1)),
+            ("g1", date(2020, 4, 30), date(2020, 4, 1)),
+            ("g2", date(2020, 6, 30), date(2020, 9, 1)),
         ]
-        assert out["fyr"].to_list() == [12, 12, 12]
 
-
-class TestJkpQuarterlyRoe:
-    """_jkp_quarterly_roe: niq_be = ni_qtr over the be_x of 3 months earlier, NA rows."""
-
-    def test_lag_guard_and_source(self, test_paths):
-        months = pl.date_range(date(2020, 1, 1), date(2020, 12, 1), "1mo", eager=True)
-        eoms = months.dt.month_end().to_list()
+    def test_roe_is_niq_be_from_na_rows(self, test_paths):
+        """Roe = ni_qtr over the be_x of 3 months earlier on acc_std_qtr's grid."""
+        eoms = (
+            pl.date_range(date(2020, 1, 1), date(2020, 12, 1), "1mo", eager=True)
+            .dt.month_end()
+            .to_list()
+        )
         reports = {2: (100.0, 1.0), 5: (110.0, 5.0), 8: (-5.0, 6.0), 11: (120.0, 7.0)}
-        rows = [
+        acc = [
             {
                 "gvkey": "g1",
                 "curcd": "USD",
@@ -396,845 +231,105 @@ class TestJkpQuarterlyRoe:
             {"gvkey": "g2", "curcd": "USD", "datadate": d, "source": s, "be_x": 50.0, "ni_qtr": 1.0}
             for d, s in zip(eoms[:4], [None, None, None, "GLOBAL"], strict=True)
         ]
-        pl.DataFrame(rows).write_parquet(test_paths.interim_dir / "acc_std_qtr.parquet")
+        quarters = [
+            {"gvkey": "g1", "fqtr": q, "datadate": eoms[k], "rdq": eoms[k + 1]}
+            for q, k in zip((1, 2, 3, 4), reports, strict=True)
+        ] + [{"gvkey": "g2", "datadate": eoms[3], "rdq": eoms[4]}]
+        self._write(test_paths, quarters, acc)
 
-        out = _jkp_quarterly_roe(test_paths).sort("gvkey", "datadate")
+        out = load_hxz_fundq(test_paths)
 
         # Mar: nothing 3 months earlier; Jun: 5/100; Sep: 6/110; Dec: be_x 3 months
-        # earlier is <= 0, so null. g2's only report is GLOBAL: dropped.
-        assert out.columns == ["gvkey", "datadate", "roe"]
-        assert out.select("datadate", "roe").rows() == [
-            (eoms[2], None),
-            (eoms[5], pytest.approx(0.05)),
-            (eoms[8], pytest.approx(6.0 / 110.0)),
-            (eoms[11], None),
+        # earlier is <= 0, so null. g2's report is GLOBAL: no Roe.
+        assert out.select("gvkey", "datadate", "roe").rows() == [
+            ("g1", eoms[2], None),
+            ("g1", eoms[5], pytest.approx(0.05)),
+            ("g1", eoms[8], pytest.approx(6.0 / 110.0)),
+            ("g1", eoms[11], None),
+            ("g2", eoms[3], None),
         ]
 
 
-# ---------------------------------------------------------------------------
-# Stage 4 helpers
-# ---------------------------------------------------------------------------
+class TestHxzTwoCalendarQuarters:
+    """A firm that changes its fiscal year-end reports some quarter ends under
+    both calendars. one_row_per_date keeps the established calendar's row, so its
+    announcement date (rdq) times the quarter's Roe."""
 
-
-class TestHxzNyseBreaks:
-    """Tests for _hxz_nyse_breaks: NYSE-only per-date QUANTILE_DISC breakpoints."""
-
-    def _make_panel(self, rows):
-        return pl.DataFrame(rows).with_columns(
-            pl.col("date").cast(pl.Date),
-            pl.col("me", "inv").cast(pl.Float64),
-        )
-
-    def test_nyse_only_filter(self):
-        """Only bp_pool (NYSE) stocks contribute to breakpoints."""
-        df = self._make_panel(
+    def test_established_calendar_kept(self):
+        # FYE December, then June: 1999-09-30 and 1999-12-31 appear as FY1999
+        # Q3/Q4 (fyr 12) and as FY2000 Q1/Q2 (fyr 6).
+        fq = pl.DataFrame(
             [
-                {"date": date(2020, 6, 30), "bp_pool": True, "elig": True, "me": 100.0, "inv": 0.1},
-                {
-                    "date": date(2020, 6, 30),
-                    "bp_pool": False,
-                    "elig": True,
-                    "me": 999.0,
-                    "inv": 0.9,
-                },
-                {
-                    "date": date(2020, 6, 30),
-                    "bp_pool": False,
-                    "elig": True,
-                    "me": 888.0,
-                    "inv": 0.8,
-                },
-            ]
+                (date(1999, 3, 31), 12, 1999, 1, date(1999, 5, 1), 0),
+                (date(1999, 6, 30), 12, 1999, 2, date(1999, 8, 1), 1),
+                (date(1999, 9, 30), 12, 1999, 3, date(1999, 11, 1), 2),
+                (date(1999, 12, 31), 12, 1999, 4, date(2000, 2, 1), 3),
+                (date(1999, 9, 30), 6, 2000, 1, date(1999, 11, 5), 4),
+                (date(1999, 12, 31), 6, 2000, 2, date(2000, 2, 5), 5),
+                (date(2000, 3, 31), 6, 2000, 3, date(2000, 5, 1), 6),
+            ],
+            schema=["datadate", "fyr", "fyearq", "fqtr", "rdq", "n"],
+            orient="row",
+        ).with_columns(gvkey=pl.lit("g1"))
+        out = (
+            fq.lazy()
+            .with_columns(source=pl.lit("NA"))
+            .pipe(one_row_per_date)
+            .collect()
+            .sort("datadate")
         )
-        specs = [("me", 0.5, "sizemedn")]
-        result = _hxz_nyse_breaks(df, specs)
-        # Only the bp_pool stock has me=100, median = 100
-        assert result["sizemedn"][0] == pytest.approx(100.0)
+        assert out["datadate"].to_list() == [
+            date(1999, 3, 31),
+            date(1999, 6, 30),
+            date(1999, 9, 30),
+            date(1999, 12, 31),
+            date(2000, 3, 31),
+        ]
+        assert out["fyr"].to_list() == [12, 12, 12, 12, 6]
+        assert out["rdq"].to_list()[2:4] == [date(1999, 11, 1), date(2000, 2, 1)]
 
-    def test_elig_filter(self):
-        """Non-eligible stocks (elig=False) are excluded from breakpoints."""
-        df = self._make_panel(
-            [
-                {"date": date(2020, 6, 30), "bp_pool": True, "elig": True, "me": 100.0, "inv": 0.2},
-                {
-                    "date": date(2020, 6, 30),
-                    "bp_pool": True,
-                    "elig": False,
-                    "me": 999.0,
-                    "inv": 0.9,
-                },
-            ]
+
+class TestHxzUsClassFill:
+    """_hxz_us_class_fill: a US share class without its own record takes its
+    permco's (the permco's smallest permno with one), in the periods the class
+    has a row."""
+
+    @staticmethod
+    def _fill(
+        firms: list[tuple[int, int, int]],
+        records: list[tuple[int, int, float, float]],
+    ) -> list[tuple]:
+        annual = pl.DataFrame(
+            records,
+            schema={"id": pl.Int64, "port_year": pl.Int64, "inv": pl.Float64, "be_a": pl.Float64},
+            orient="row",
         )
-        specs = [("me", 0.5, "sizemedn")]
-        result = _hxz_nyse_breaks(df, specs)
-        assert result["sizemedn"][0] == pytest.approx(100.0)
+        out = _hxz_us_class_fill(annual, _firms(firms), "port_year")
+        assert out.columns == annual.columns
+        return out.sort("id", "port_year").rows()
 
-    def test_30_70_breaks_computed(self):
-        """30th and 70th percentile breaks are correct for simple sequence."""
-        # 10 stocks with me = 1,2,...,10 → Q30=3, Q70=7 (QUANTILE_DISC)
-        rows = [
-            {"date": date(2020, 6, 30), "bp_pool": True, "elig": True, "me": float(i), "inv": 0.1}
-            for i in range(1, 11)
+    def test_secondary_class_gets_company_record(self):
+        # Class 1 is linked, class 2 is not (GOOGL/GOOG); class 2 lists in 2021 only
+        firms = [(1, 2020, 1), (1, 2021, 1), (2, 2021, 1)]
+        out = self._fill(firms, [(1, 2020, 0.1, 5.0), (1, 2021, 0.2, 6.0)])
+        assert out == [(1, 2020, 0.1, 5.0), (1, 2021, 0.2, 6.0), (2, 2021, 0.2, 6.0)]
+
+    def test_class_with_own_record_keeps_it(self):
+        # 20 and 21 both linked in 2020 and keep their own records; 22 takes the
+        # smallest permno's; in 2021 only 20 has a record
+        firms = [(i, y, 20) for i in (20, 21, 22) for y in (2020, 2021)]
+        out = self._fill(firms, [(20, 2020, 0.1, 5.0), (21, 2020, 0.4, 5.0), (20, 2021, 0.2, 6.0)])
+        assert out == [
+            (20, 2020, 0.1, 5.0),
+            (20, 2021, 0.2, 6.0),
+            (21, 2020, 0.4, 5.0),
+            (21, 2021, 0.2, 6.0),
+            (22, 2020, 0.1, 5.0),
+            (22, 2021, 0.2, 6.0),
         ]
-        df = self._make_panel(rows)
-        specs = [("me", 0.30, "me30"), ("me", 0.70, "me70")]
-        result = _hxz_nyse_breaks(df, specs)
-        assert result["me30"][0] == pytest.approx(3.0)
-        assert result["me70"][0] == pytest.approx(7.0)
-
-    def test_per_date_grouping(self):
-        """Breakpoints computed separately for each date."""
-        rows = [
-            {"date": date(2020, 6, 30), "bp_pool": True, "elig": True, "me": float(i), "inv": 0.1}
-            for i in range(1, 5)
-        ] + [
-            {
-                "date": date(2020, 7, 31),
-                "bp_pool": True,
-                "elig": True,
-                "me": float(i * 10),
-                "inv": 0.1,
-            }
-            for i in range(1, 5)
-        ]
-        df = self._make_panel(rows)
-        specs = [("me", 0.5, "sizemedn")]
-        result = _hxz_nyse_breaks(df, specs).sort("date")
-        # Jun median of [1,2,3,4] = 2 (QUANTILE_DISC at 0.5)
-        # Jul median of [10,20,30,40] = 20
-        assert result["sizemedn"][0] == pytest.approx(2.0)
-        assert result["sizemedn"][1] == pytest.approx(20.0)
 
 
-class TestHxzCountryBreaks:
-    """Tests for _hxz_country_breaks: per-(excntry,date) with FACTOR_MIN_STOCKS_BP gate."""
-
-    def _make_panel(self, rows):
-        return pl.DataFrame(rows).with_columns(
-            pl.col("date").cast(pl.Date),
-            pl.col("me", "inv").cast(pl.Float64),
-        )
-
-    def test_below_min_stocks_excluded(self):
-        """excntry/date with fewer than FACTOR_MIN_STOCKS_BP eligible stocks → no row in output."""
-        # Only 5 stocks (below FACTOR_MIN_STOCKS_BP=10)
-        rows = [
-            {
-                "excntry": "GBR",
-                "date": date(2020, 6, 30),
-                "elig": True,
-                "bp_pool": True,
-                "me": float(i),
-                "inv": 0.1,
-            }
-            for i in range(1, 6)
-        ]
-        df = self._make_panel(rows)
-        specs = [("me", 0.5, "sizemedn")]
-        result = _hxz_country_breaks(df, specs)
-        assert len(result) == 0
-
-    def test_above_min_stocks_included(self):
-        """excntry/date with at least FACTOR_MIN_STOCKS_BP eligible stocks → breakpoints computed."""
-        rows = [
-            {
-                "excntry": "GBR",
-                "date": date(2020, 6, 30),
-                "elig": True,
-                "bp_pool": True,
-                "me": float(i),
-                "inv": 0.1,
-            }
-            for i in range(1, FACTOR_MIN_STOCKS_BP + 2)  # just above threshold
-        ]
-        df = self._make_panel(rows)
-        specs = [("me", 0.5, "sizemedn")]
-        result = _hxz_country_breaks(df, specs)
-        assert len(result) == 1
-
-    def test_non_elig_stocks_excluded(self):
-        """Non-eligible stocks don't count toward the gate."""
-        rows = [
-            {
-                "excntry": "GBR",
-                "date": date(2020, 6, 30),
-                "elig": True,
-                "bp_pool": True,
-                "me": float(i),
-                "inv": 0.1,
-            }
-            for i in range(1, FACTOR_MIN_STOCKS_BP + 1)
-        ] + [
-            {
-                "excntry": "GBR",
-                "date": date(2020, 6, 30),
-                "elig": False,
-                "bp_pool": True,
-                "me": 999.0,
-                "inv": 0.9,
-            }
-        ]
-        df = self._make_panel(rows)
-        specs = [("me", 0.5, "sizemedn")]
-        result = _hxz_country_breaks(df, specs)
-        # exactly FACTOR_MIN_STOCKS_BP eligible → included
-        assert len(result) == 1
-
-    def test_size_grp_filter(self):
-        """Only bp_pool (size_grp small, large or mega) stocks contribute."""
-        rows = [
-            {
-                "excntry": "GBR",
-                "date": date(2020, 6, 30),
-                "elig": True,
-                "bp_pool": False,
-                "me": float(i),
-                "inv": 0.1,
-            }
-            for i in range(1, 20)
-        ]
-        df = self._make_panel(rows)
-        specs = [("me", 0.5, "sizemedn")]
-        result = _hxz_country_breaks(df, specs)
-        # micro excluded → zero eligible → no output row
-        assert len(result) == 0
-
-    def test_two_countries_independent(self):
-        """Each excntry/date pair is computed independently."""
-        rows_gbr = [
-            {
-                "excntry": "GBR",
-                "date": date(2020, 6, 30),
-                "elig": True,
-                "bp_pool": True,
-                "me": float(i),
-                "inv": 0.1,
-            }
-            for i in range(1, 12)
-        ]
-        rows_deu = [
-            {
-                "excntry": "DEU",
-                "date": date(2020, 6, 30),
-                "elig": True,
-                "bp_pool": True,
-                "me": float(i * 100),
-                "inv": 0.2,
-            }
-            for i in range(1, 12)
-        ]
-        df = self._make_panel(rows_gbr + rows_deu)
-        specs = [("me", 0.5, "sizemedn")]
-        result = _hxz_country_breaks(df, specs).sort("excntry")
-        assert len(result) == 2
-        deu_row = result.filter(pl.col("excntry") == "DEU")
-        assert deu_row["sizemedn"][0] > result.filter(pl.col("excntry") == "GBR")["sizemedn"][0]
-
-
-class TestHxzClassifySizeIa:
-    """Tests for _hxz_classify_size_ia: joint annual size+inv sort."""
-
-    def _make_us_frame(self, rows):
-        df = pl.DataFrame(rows).with_columns(
-            pl.col("date").cast(pl.Date),
-            pl.col("me", "inv", "be_a").cast(pl.Float64),
-        )
-        # _hxz_classify_size_ia splits on excntry; the ROW slice (empty for
-        # pure-US frames) still selects ["excntry","id","gvkey",...] — add a null gvkey.
-        if "gvkey" not in df.columns:
-            df = df.with_columns(pl.lit(None, dtype=pl.Utf8).alias("gvkey"))
-        return df
-
-    def test_us_sizeport_assignment(self):
-        """US: stock at/below NYSE median gets sizeport=1, above gets sizeport=2."""
-        # 4 NYSE stocks, me=[10,20,30,40], median=20; bp_pool
-        # 2 non-NYSE stocks also present for NYSE filter test
-        rows = [
-            {
-                "excntry": "USA",
-                "id": i,
-                "permno": i,
-                "date": date(2020, 6, 30),
-                "bp_pool": True,
-                "elig": True,
-                "me": float(i * 10),
-                "inv": 0.1,
-                "be_a": 100.0,
-                "is_fin": False,
-            }
-            for i in range(1, 5)
-        ]
-        df = self._make_us_frame(rows)
-        result = _hxz_classify_size_ia(df)
-        result_us = result.filter(pl.col("excntry") == "USA").sort("id")
-        # me=10,20 ≤ 20 → sizeport=1; me=30,40 > 20 → sizeport=2
-        assert result_us["sizeport"][0] == 1
-        assert result_us["sizeport"][1] == 1
-        assert result_us["sizeport"][2] == 2
-        assert result_us["sizeport"][3] == 2
-
-    def test_us_size_median_counts_missing_be(self):
-        """US size median pools NYSE non-financials with a missing BE (id 3; be_x is
-        also null when BE <= 0), not financials (id 5); the I/A pool stays the
-        eligible ones."""
-        rows = [
-            {
-                "excntry": "USA",
-                "id": i,
-                "permno": i,
-                "date": date(2020, 6, 30),
-                "bp_pool": True,
-                "elig": be is not None and be > 0 and not fin,
-                "me": me,
-                "inv": 0.1,
-                "be_a": be,
-                "is_fin": fin,
-            }
-            for i, me, be, fin in [
-                (1, 10.0, 1.0, False),
-                (2, 20.0, 1.0, False),
-                (3, 30.0, None, False),
-                (5, 1.0, 1.0, True),
-            ]
-        ]
-        result = _hxz_classify_size_ia(self._make_us_frame(rows)).sort("id")
-        # Pool me = [10, 20, 30]: median 20, so id 2 is small; without id 3 it would
-        # be [10, 20] and the median 10.
-        assert result["sizeport"].to_list()[:2] == [1, 1]
-
-    def test_us_invport_assignment(self):
-        """US: invport based on inv 30/70 breakpoints from NYSE pool."""
-        # 10 stocks with inv=0.1,0.2,...,1.0; Q30=0.3, Q70=0.7 (QUANTILE_DISC)
-        rows = [
-            {
-                "excntry": "USA",
-                "id": i,
-                "permno": i,
-                "date": date(2020, 6, 30),
-                "bp_pool": True,
-                "elig": True,
-                "me": 100.0,
-                "inv": round(i * 0.1, 1),
-                "be_a": 100.0,
-                "is_fin": False,
-            }
-            for i in range(1, 11)
-        ]
-        df = self._make_us_frame(rows)
-        result = _hxz_classify_size_ia(df).sort("id")
-        # inv=0.1,0.2,0.3 → invport=1; inv=0.4..0.6,0.7 → invport=2; inv=0.8..1.0 → invport=3
-        invports = result["invport"].to_list()
-        assert invports[0] == 1  # inv=0.1
-        assert invports[2] == 1  # inv=0.3
-        assert invports[3] == 2  # inv=0.4
-        assert invports[9] == 3  # inv=1.0
-
-    def test_inelig_gets_null_ports(self):
-        """Non-eligible stocks get null sizeport and invport."""
-        rows = [
-            {
-                "excntry": "USA",
-                "id": 1,
-                "permno": 1,
-                "date": date(2020, 6, 30),
-                "bp_pool": True,
-                "elig": False,
-                "me": 100.0,
-                "inv": 0.2,
-                "be_a": 100.0,
-                "is_fin": False,
-            },
-        ] + [
-            # add eligible stocks so NYSE breaks can be computed
-            {
-                "excntry": "USA",
-                "id": i,
-                "permno": i,
-                "date": date(2020, 6, 30),
-                "bp_pool": True,
-                "elig": True,
-                "me": float(i * 10),
-                "inv": round(i * 0.1, 1),
-                "be_a": 100.0,
-                "is_fin": False,
-            }
-            for i in range(2, 12)
-        ]
-        df = self._make_us_frame(rows)
-        result = _hxz_classify_size_ia(df)
-        inelig_row = result.filter(pl.col("id") == 1)
-        assert inelig_row["sizeport"][0] is None
-        assert inelig_row["invport"][0] is None
-
-    def test_row_below_gate_gets_null_ports(self):
-        """ROW with fewer than FACTOR_MIN_STOCKS_BP stocks → sizeport/invport null."""
-        rows = [
-            {
-                "excntry": "GBR",
-                "id": i,
-                "gvkey": str(i),
-                "date": date(2020, 6, 30),
-                "elig": True,
-                "bp_pool": True,
-                "me": float(i * 10),
-                "inv": round(i * 0.1, 1),
-                "be_a": 100.0,
-                "is_fin": False,
-            }
-            for i in range(1, 5)  # only 4 stocks, below gate
-        ]
-        df = pl.DataFrame(rows).with_columns(
-            pl.col("date").cast(pl.Date),
-            pl.col("me", "inv", "be_a").cast(pl.Float64),
-        )
-        # US slice (empty) selects ["excntry","id","permno",...] — add null permno
-        df = df.with_columns(pl.lit(None, dtype=pl.Int64).alias("permno"))
-        result = _hxz_classify_size_ia(df)
-        # sizemedn not available → sizeport all null
-        assert result["sizeport"].is_null().all()
-
-    def test_output_has_sizeport_invport_inv(self):
-        """US output contains sizeport, invport, and inv columns."""
-        rows = [
-            {
-                "excntry": "USA",
-                "id": i,
-                "permno": i,
-                "date": date(2020, 6, 30),
-                "bp_pool": True,
-                "elig": True,
-                "me": float(i * 10),
-                "inv": round(i * 0.1, 1),
-                "be_a": 100.0,
-                "is_fin": False,
-            }
-            for i in range(1, 11)
-        ]
-        df = self._make_us_frame(rows)
-        result = _hxz_classify_size_ia(df)
-        for col in ("sizeport", "invport", "inv"):
-            assert col in result.columns
-
-
-class TestHxzClassifyRoe:
-    """Tests for _hxz_classify_roe: monthly ROE sort."""
-
-    def _make_us_roe(self, n_stocks=10, base_date=date(2020, 1, 31)):
-        return pl.DataFrame(
-            {
-                "excntry": ["USA"] * n_stocks,
-                "id": list(range(1, n_stocks + 1)),
-                "permno": list(range(1, n_stocks + 1)),
-                "date": [base_date] * n_stocks,
-                "bp_pool": [True] * n_stocks,
-                "is_fin": [False] * n_stocks,
-                "roe": [round(i * 0.1, 1) for i in range(1, n_stocks + 1)],
-            }
-        ).with_columns(
-            pl.col("date").cast(pl.Date),
-            pl.col("roe").cast(pl.Float64),
-        )
-
-    def test_us_roeport_assignment(self):
-        """US: roeport 1/2/3 based on NYSE-only 30/70 breaks."""
-        df = self._make_us_roe(n_stocks=10)
-        result = _hxz_classify_roe(df).sort("id")
-        # roe=0.1..0.3 → roeport=1; 0.4..0.6,0.7 → 2; 0.8..1.0 → 3
-        assert result["roeport"][0] == 1  # roe=0.1
-        assert result["roeport"][2] == 1  # roe=0.3
-        assert result["roeport"][3] == 2  # roe=0.4
-        assert result["roeport"][9] == 3  # roe=1.0
-
-    def test_fin_stocks_get_null_roeport(self):
-        """Financial stocks (is_fin=True) should not be classified (null roeport)."""
-        df = self._make_us_roe(n_stocks=10)
-        # Mark first stock as financial
-        df = df.with_columns(is_fin=pl.when(pl.col("id") == 1).then(True).otherwise(False))
-        result = _hxz_classify_roe(df)
-        fin_row = result.filter(pl.col("id") == 1)
-        assert fin_row["roeport"][0] is None
-
-    def test_null_roe_gets_null_roeport(self):
-        """Stocks with null ROE get null roeport even when eligible."""
-        df = self._make_us_roe(n_stocks=10)
-        df = df.with_columns(roe=pl.when(pl.col("id") == 1).then(None).otherwise(pl.col("roe")))
-        result = _hxz_classify_roe(df)
-        null_row = result.filter(pl.col("id") == 1)
-        assert null_row["roeport"][0] is None
-
-    def test_output_contains_roeport_and_roe(self):
-        """Output schema has roeport and roe columns."""
-        df = self._make_us_roe()
-        result = _hxz_classify_roe(df)
-        assert "roeport" in result.columns
-        assert "roe" in result.columns
-
-    def test_row_below_gate_gets_null_roeport(self):
-        """ROW with fewer than FACTOR_MIN_STOCKS_BP eligible stocks → null roeport."""
-        df = pl.DataFrame(
-            {
-                "excntry": ["DEU"] * 5,
-                "id": list(range(1, 6)),
-                "date": [date(2020, 1, 31)] * 5,
-                "is_fin": [False] * 5,
-                "bp_pool": [True] * 5,
-                "roe": [0.1, 0.2, 0.3, 0.4, 0.5],
-            }
-        ).with_columns(
-            pl.col("date").cast(pl.Date),
-            pl.col("roe").cast(pl.Float64),
-        )
-        result = _hxz_classify_roe(df)
-        assert result["roeport"].is_null().all()
-
-
-# ---------------------------------------------------------------------------
-# Stage 5 — hxz_compute_factors
-# ---------------------------------------------------------------------------
-
-
-class TestHxzComputeFactors:
-    """Tests for hxz_compute_factors: 18-bucket VW → me_hxz, ia_hxz, roe_hxz."""
-
-    def _make_panel(self, buckets_data):
-        """Build a panel with sizeport/invport/roeport pre-assigned."""
-        return pl.DataFrame(buckets_data).with_columns(
-            pl.col("date").cast(pl.Date),
-            pl.col("ret", "me_lag1").cast(pl.Float64),
-            pl.col("sizeport", "invport", "roeport").cast(pl.Int64),
-        )
-
-    def test_me_hxz_sign(self):
-        """me_hxz = avg(small) - avg(big): small positive return, big negative → positive factor."""
-        rows = []
-        date_ = date(2020, 1, 31)
-        # Small (sizeport=1) stocks: all R2 (neutral), all I2 → avg ret = 0.10
-        for i in range(5):
-            rows.append(
-                {
-                    "excntry": "USA",
-                    "id": i,
-                    "date": date_,
-                    "ret": 0.10,
-                    "me_lag1": 1.0,
-                    "sizeport": 1,
-                    "invport": 2,
-                    "roeport": 2,
-                }
-            )
-        # Big (sizeport=2) stocks: all R2, all I2 → avg ret = -0.05
-        for i in range(5, 10):
-            rows.append(
-                {
-                    "excntry": "USA",
-                    "id": i,
-                    "date": date_,
-                    "ret": -0.05,
-                    "me_lag1": 1.0,
-                    "sizeport": 2,
-                    "invport": 2,
-                    "roeport": 2,
-                }
-            )
-        df = self._make_panel(rows)
-        result = hxz_compute_factors(df)
-        assert result["me_hxz"][0] == pytest.approx(0.10 - (-0.05))
-
-    def test_ia_hxz_sign(self):
-        """ia_hxz = avg(low_inv=I1) - avg(high_inv=I3)."""
-        date_ = date(2020, 1, 31)
-        rows = []
-        for i in range(5):
-            rows.append(
-                {
-                    "excntry": "USA",
-                    "id": i,
-                    "date": date_,
-                    "ret": 0.05,
-                    "me_lag1": 1.0,
-                    "sizeport": 1,
-                    "invport": 1,
-                    "roeport": 2,
-                }
-            )  # I1
-        for i in range(5, 10):
-            rows.append(
-                {
-                    "excntry": "USA",
-                    "id": i,
-                    "date": date_,
-                    "ret": -0.02,
-                    "me_lag1": 1.0,
-                    "sizeport": 1,
-                    "invport": 3,
-                    "roeport": 2,
-                }
-            )  # I3
-        df = self._make_panel(rows)
-        result = hxz_compute_factors(df)
-        assert result["ia_hxz"][0] == pytest.approx(0.05 - (-0.02))
-
-    def test_roe_hxz_sign(self):
-        """roe_hxz = avg(high_roe=R3) - avg(low_roe=R1)."""
-        date_ = date(2020, 1, 31)
-        rows = []
-        for i in range(5):
-            rows.append(
-                {
-                    "excntry": "USA",
-                    "id": i,
-                    "date": date_,
-                    "ret": 0.08,
-                    "me_lag1": 1.0,
-                    "sizeport": 1,
-                    "invport": 2,
-                    "roeport": 3,
-                }
-            )  # R3
-        for i in range(5, 10):
-            rows.append(
-                {
-                    "excntry": "USA",
-                    "id": i,
-                    "date": date_,
-                    "ret": -0.03,
-                    "me_lag1": 1.0,
-                    "sizeport": 1,
-                    "invport": 2,
-                    "roeport": 1,
-                }
-            )  # R1
-        df = self._make_panel(rows)
-        result = hxz_compute_factors(df)
-        assert result["roe_hxz"][0] == pytest.approx(0.08 - (-0.03))
-
-    @pytest.mark.parametrize("excntry", ["DEU", "USA"])
-    def test_below_min_stocks_pf_bucket_nulled(self, excntry):
-        """A bucket with n < FACTOR_MIN_STOCKS_PF gets null vwret → null factor legs,
-        in every country."""
-        date_ = date(2020, 1, 31)
-        rows = [
-            # Only 1 stock in each small bucket → n=1 < FACTOR_MIN_STOCKS_PF=3 → null
-            {
-                "excntry": excntry,
-                "id": 1,
-                "date": date_,
-                "ret": 0.10,
-                "me_lag1": 1.0,
-                "sizeport": 1,
-                "invport": 2,
-                "roeport": 2,
-            },
-            # Large stocks with enough to fill all S2 buckets meaningfully
-            {
-                "excntry": excntry,
-                "id": 2,
-                "date": date_,
-                "ret": -0.05,
-                "me_lag1": 1.0,
-                "sizeport": 2,
-                "invport": 2,
-                "roeport": 2,
-            },
-        ]
-        df = self._make_panel(rows)
-        result = hxz_compute_factors(df)
-        # With n=1 < FACTOR_MIN_STOCKS_PF, small bucket is null, me_hxz = null - something
-        # mean_horizontal skips nulls → me_hxz uses null for avg(small) → None or NaN
-        row = result.filter(pl.col("excntry") == excntry)
-        # me_hxz may be null/NaN when only one small bucket and it's nulled
-        me_hxz_val = row["me_hxz"][0]
-        assert me_hxz_val is None or (isinstance(me_hxz_val, float) and np.isnan(me_hxz_val))
-
-    def test_equal_weights_vw_exact(self, tolerance):
-        """VW return with equal weights equals simple mean of returns."""
-        date_ = date(2020, 1, 31)
-        rets = [0.01, 0.02, 0.03, 0.04]
-        rows = [
-            {
-                "excntry": "USA",
-                "id": i,
-                "date": date_,
-                "ret": r,
-                "me_lag1": 1.0,
-                "sizeport": 1,
-                "invport": 2,
-                "roeport": 2,
-            }
-            for i, r in enumerate(rets)
-        ] + [
-            {
-                "excntry": "USA",
-                "id": 10 + i,
-                "date": date_,
-                "ret": 0.0,
-                "me_lag1": 1.0,
-                "sizeport": 2,
-                "invport": 2,
-                "roeport": 2,
-            }
-            for i in range(4)
-        ]
-        df = self._make_panel(rows)
-        result = hxz_compute_factors(df)
-        expected_small = np.mean(rets)
-        # me_hxz = avg(small) - avg(big) = mean(rets) - 0.0
-        np.testing.assert_allclose(result["me_hxz"][0], expected_small, **tolerance.STANDARD)
-
-    def test_output_schema(self):
-        """Output has excntry, date, me_hxz, ia_hxz, roe_hxz."""
-        date_ = date(2020, 1, 31)
-        rows = [
-            {
-                "excntry": "USA",
-                "id": 1,
-                "date": date_,
-                "ret": 0.01,
-                "me_lag1": 1.0,
-                "sizeport": 1,
-                "invport": 2,
-                "roeport": 2,
-            },
-        ]
-        df = self._make_panel(rows)
-        result = hxz_compute_factors(df)
-        for col in ("excntry", "date", "me_hxz", "ia_hxz", "roe_hxz"):
-            assert col in result.columns
-
-    def test_null_me_lag1_excluded(self):
-        """Stocks with null or zero me_lag1 excluded from VW sum."""
-        date_ = date(2020, 1, 31)
-        rows = [
-            {
-                "excntry": "USA",
-                "id": 1,
-                "date": date_,
-                "ret": 0.99,
-                "me_lag1": None,
-                "sizeport": 1,
-                "invport": 2,
-                "roeport": 2,
-            },
-            {
-                "excntry": "USA",
-                "id": 2,
-                "date": date_,
-                "ret": 0.01,
-                "me_lag1": 1.0,
-                "sizeport": 1,
-                "invport": 2,
-                "roeport": 2,
-            },
-            {
-                "excntry": "USA",
-                "id": 3,
-                "date": date_,
-                "ret": 0.0,
-                "me_lag1": 1.0,
-                "sizeport": 2,
-                "invport": 2,
-                "roeport": 2,
-            },
-        ]
-        df = self._make_panel(rows)
-        result = hxz_compute_factors(df, min_stocks_pf=1)
-        # id=1 excluded (null me_lag1); small VW = 0.01; big VW = 0.0
-        assert result["me_hxz"][0] == pytest.approx(0.01)
-
-    def test_sorted_by_excntry_date(self):
-        """Output is sorted by (excntry, date)."""
-        rows = [
-            {
-                "excntry": "USA",
-                "id": 1,
-                "date": date(2020, 2, 28),
-                "ret": 0.01,
-                "me_lag1": 1.0,
-                "sizeport": 1,
-                "invport": 2,
-                "roeport": 2,
-            },
-            {
-                "excntry": "USA",
-                "id": 2,
-                "date": date(2020, 1, 31),
-                "ret": 0.01,
-                "me_lag1": 1.0,
-                "sizeport": 1,
-                "invport": 2,
-                "roeport": 2,
-            },
-        ]
-        df = self._make_panel(rows)
-        result = hxz_compute_factors(df)
-        dates = result["date"].to_list()
-        assert dates == sorted(dates)
-
-
-# ---------------------------------------------------------------------------
-# Stage 4 combined — hxz_classify_portfolios
-# ---------------------------------------------------------------------------
-
-
-class TestHxzClassifyPortfolios:
-    """hxz_classify_portfolios: June size and I/A sorts from the annual table,
-    monthly Roe sorts from the Roe table, both attached to the monthly panel."""
-
-    DATES = [date(2020, 6, 30), date(2020, 7, 31), date(2020, 12, 31), date(2021, 6, 30)]
-
-    def _panel(self, is_fin: bool = False) -> pl.DataFrame:
-        n = len(self.DATES)
-        return pl.DataFrame(
-            {
-                "excntry": ["USA"] * n,
-                "id": [1] * n,
-                "date": self.DATES,
-                "ret": [0.01] * n,
-                "me": [100.0] * n,
-                "me_lag1": [90.0] * n,
-                "is_fin": [is_fin] * n,
-                "bp_pool": [True] * n,
-            }
-        )
-
-    def _annual(self) -> pl.DataFrame:
-        return pl.DataFrame(
-            {"id": [1, 1], "port_year": [2020, 2021], "inv": [0.1, 0.2], "be_a": [200.0, 210.0]},
-            schema_overrides={"port_year": pl.Int32},
-        )
-
-    def _roe(self) -> pl.DataFrame:
-        yms = [2020 * 12 + 6, 2020 * 12 + 7, 2020 * 12 + 12, 2021 * 12 + 6]
-        return pl.DataFrame({"id": [1] * 4, "ym": yms, "roe": [0.05, 0.06, 0.07, 0.08]})
-
-    def _classify(self, is_fin: bool = False) -> pl.DataFrame:
-        # One stock: the minimum-stock rule is not what these tests check.
-        return hxz_classify_portfolios(
-            self._panel(is_fin), self._annual(), self._roe(), min_stocks_bp=1
-        ).sort("date")
-
-    def test_june_sort_held_july_to_june(self):
-        """The June 2020 sort is held from July 2020 to June 2021."""
-        out = self._classify()
-        assert out["sizeport"].to_list() == [None, 1, 1, 1]
-        assert out["invport"].to_list() == [None, 1, 1, 1]
-
-    def test_roe_attached_by_month(self):
-        out = self._classify()
-        assert out["roeport"].to_list() == [1, 1, 1, 1]
-
-    def test_financial_firm_enters_no_sort(self):
-        out = self._classify(is_fin=True)
-        for col in ("sizeport", "invport", "roeport"):
-            assert out[col].null_count() == out.height
-
-
-# ---------------------------------------------------------------------------
-# Characteristic tables — hxz_annual_characteristics, hxz_roe_by_month
-# ---------------------------------------------------------------------------
-
-
-class TestHxzCharacteristicTables:
+class TestComputeHxzCharacteristics:
     """The I/A and Roe tables cover every security: a GBR Compustat security
     (id 10), a US Compustat security (id 200001), a US CRSP permno that JKP links
     to g30 in world_msf (id 30), a second share class of the same permco without a
@@ -1352,7 +447,7 @@ class TestHxzCharacteristicTables:
             schema={"gvkey": pl.Utf8, "datadate": pl.Date, "rdq": pl.Date, "roe": pl.Float64}
         )
 
-        roe = hxz_roe_by_month(test_paths, fundq_us)
+        roe = compute_hxz_roe_by_month(test_paths, fundq_us)
 
         def span(i: int) -> tuple[int, int]:
             months = roe.filter(pl.col("id") == i)["ym"]
@@ -1362,11 +457,86 @@ class TestHxzCharacteristicTables:
         assert span(13) == (2019 * 12 + 6, 2020 * 12 + 11)
         assert roe.filter(pl.col("id") == 12).is_empty()
 
+    @classmethod
+    def _row_roe_at_fallback_start(
+        cls, test_paths, reports: list[tuple[str, date]], be: list, ni: list
+    ) -> list[list[float]]:
+        """Undated ex-US reports (one GBR security per gvkey): the Roe each security
+        has in the first month its report is usable, 6 months after the fiscal
+        year-end. A later report is not usable yet, so that is the report's own Roe,
+        or a previous one still in its window."""
+        gvkeys = sorted({g for g, _ in reports})
+        cls._write_msf(
+            test_paths,
+            [
+                ("GBR", i, g, 0, None, date(2017, 12, 1), date(2025, 12, 1))
+                for i, g in enumerate(gvkeys)
+            ],
+        )
+        _write_acc(
+            test_paths.interim_dir / "acc_std_ann.parquet",
+            [(g, d, b, n) for (g, d), b, n in zip(reports, be, ni, strict=True)],
+        )
+        pl.DataFrame(
+            schema={"source": pl.Utf8, "gvkey": pl.Utf8, "datadate": pl.Date, "rdq": pl.Date}
+        ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
+        fundq_us = pl.DataFrame(
+            schema={"gvkey": pl.Utf8, "datadate": pl.Date, "rdq": pl.Date, "roe": pl.Float64}
+        )
+        roe = compute_hxz_roe_by_month(test_paths, fundq_us)
+        return [
+            roe.filter(
+                (pl.col("id") == gvkeys.index(g)) & (pl.col("ym") == d.year * 12 + d.month + 6)
+            )["roe"].to_list()
+            for g, d in reports
+        ]
+
+    def test_row_roe_uses_previous_be(self, test_paths):
+        """roe = ni_x over the previous report's be_x: none for the first report, a
+        missing lagged be_x (2021) or a previous be_x <= 0 (2024); a null Roe leaves
+        the previous year's in place."""
+        dates = [date(y, 12, 31) for y in range(2018, 2025)]
+        got = self._row_roe_at_fallback_start(
+            test_paths,
+            [("002", d) for d in dates],
+            [50.0, 100.0, None, 80.0, 40.0, -10.0, 60.0],
+            [5.0, 20.0, 30.0, 8.0, 4.0, 1.0, 6.0],
+        )
+        assert got == [
+            [],
+            [pytest.approx(20.0 / 50.0)],
+            [pytest.approx(30.0 / 100.0)],
+            [pytest.approx(30.0 / 100.0)],
+            [pytest.approx(4.0 / 80.0)],
+            [pytest.approx(1.0 / 40.0)],
+            [pytest.approx(1.0 / 40.0)],
+        ]
+
+    def test_row_roe_needs_report_12_months_earlier(self, test_paths):
+        """A gap year (003), a 15-month year (004: Dec 2019 -> Mar 2021) and a
+        3-month stub (005: Dec 2019 -> Mar 2020) leave Roe null."""
+        reports = [
+            ("003", date(2018, 12, 31)),
+            ("003", date(2019, 12, 31)),
+            ("003", date(2021, 12, 31)),
+            ("004", date(2019, 12, 31)),
+            ("004", date(2021, 3, 31)),
+            ("004", date(2022, 3, 31)),
+            ("005", date(2019, 12, 31)),
+            ("005", date(2020, 3, 31)),
+            ("005", date(2021, 3, 31)),
+        ]
+        got = self._row_roe_at_fallback_start(
+            test_paths, reports, [100.0] * len(reports), [10.0] * len(reports)
+        )
+        tenth = [pytest.approx(0.1)]
+        assert got == [[], tenth, [], [], [], tenth, [], [], tenth]
+
     def test_annual_table(self, test_paths):
         """Fiscal year y-1 applies to port_year y through the June-y gvkey; the
         class 31 without one takes its permco's record."""
         self._inputs(test_paths)
-        out = hxz_annual_characteristics(test_paths)
+        out = compute_hxz_annual_characteristics(test_paths)
         assert out.columns == ["id", "port_year", "inv", "be_a"]
         assert out.rows() == [
             (10, 2018, None, 1.0),
@@ -1390,7 +560,7 @@ class TestHxzCharacteristicTables:
             [("g30", d, 1.0, 0.0) for d in (d99, d00, d01)],
             [("g30", d00, 0.5), ("g30", d01, 1.0)],
         )
-        out = hxz_annual_characteristics(test_paths)
+        out = compute_hxz_annual_characteristics(test_paths)
         assert out.filter(pl.col("id") == 30).select("port_year", "inv").rows() == [
             (2000, None),
             (2001, None),
@@ -1414,7 +584,7 @@ class TestHxzCharacteristicTables:
             [("g30", d, 1.0, 0.0) for d in (d99, d00, d01)],
             [("g30", d00, 0.5), ("g30", d01, 1.0)],
         )
-        out = hxz_annual_characteristics(test_paths)
+        out = compute_hxz_annual_characteristics(test_paths)
         assert out.filter(pl.col("id") == 30).select("port_year", "inv").rows() == [
             (2000, None),
             (2001, 0.5),
@@ -1433,7 +603,7 @@ class TestHxzCharacteristicTables:
                 "rdq": [date(2019, 3, 15), date(2019, 4, 2)],
             }
         ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
-        roe = hxz_roe_by_month(test_paths, fundq_us)
+        roe = compute_hxz_roe_by_month(test_paths, fundq_us)
         assert roe.columns == ["id", "ym", "roe"]
 
         def at(i: int, y: int, m: int) -> list[float]:
@@ -1459,85 +629,621 @@ class TestHxzCharacteristicTables:
         assert [at(40, 1966, m) for m in (2, 3, 7, 8)] == [[], [0.1], [0.1], []]
 
 
-class TestHxzUsClassFill:
-    """_hxz_us_class_fill: a US share class without its own record takes its
-    permco's (the permco's smallest permno with one), in the periods the class
-    has a row."""
+class TestBuildHxzPanel:
+    """build_hxz_panel: lagged ME, gap-nulled returns, universe filters and is_fin."""
+
+    _NYSE = {"primaryexch": "N"}
+
+    def test_monthly_me_lag1_needs_the_previous_calendar_month(self, test_paths):
+        """Feb sees January's ME, April (no March row) has no lag, and security 2 does
+        not borrow security 1's ME."""
+        _write_panel_inputs(
+            test_paths,
+            [
+                {"id": 1, "eom": _JAN, "me": 10.0, **self._NYSE},
+                {"id": 1, "eom": _FEB, "me": 20.0, **self._NYSE},
+                {"id": 1, "eom": _APR, "me": 40.0, **self._NYSE},
+                {"id": 2, "eom": _JAN, "me": 7.0, **self._NYSE},
+            ],
+        )
+
+        out = build_hxz_panel(test_paths, "monthly").sort("id", "date")
+
+        assert out["id"].to_list() == [1, 1, 1, 2]
+        assert out["me_lag1"].to_list() == [None, 10.0, None, None]
+
+    def test_monthly_us_me_needs_a_last_trading_day_price(self, test_paths):
+        """Security 1's February price is from an earlier day and security 2 has no
+        price date: their February ME (and 1's March lag) are null. The ex-US
+        security 101 keeps its ME."""
+        _write_panel_inputs(
+            test_paths,
+            [
+                {"id": 1, "eom": _JAN, "me": 10.0, **self._NYSE},
+                {"id": 1, "eom": _FEB, "me": 20.0, "mthprcdt": date(2020, 2, 27), **self._NYSE},
+                {"id": 1, "eom": date(2020, 3, 31), "me": 30.0, **self._NYSE},
+                {"id": 2, "eom": _FEB, "me": 7.0, "mthprcdt": None, **self._NYSE},
+                {"id": 101, "eom": _FEB, "me": 5.0, "excntry": "GBR", "source_crsp": 0,
+                 "size_grp": "large"},
+            ],
+        )  # fmt: skip
+
+        out = build_hxz_panel(test_paths, "monthly").sort("id", "date")
+
+        assert out["me"].to_list() == [10.0, None, 30.0, None, 5.0]
+        assert out["me_lag1"].to_list() == [None, 10.0, None, None, None]
+
+    def test_monthly_ret_is_null_when_it_spans_a_gap(self, test_paths):
+        _write_panel_inputs(
+            test_paths,
+            [
+                {"id": 1, "eom": _JAN, "ret": 0.01, **self._NYSE},
+                {"id": 1, "eom": _APR, "ret": 0.03, "ret_lag_dif": 3, **self._NYSE},
+                {"id": 101, "eom": _APR, "ret": 0.05, "ret_lag_dif": 2, "excntry": "GBR",
+                 "source_crsp": 0, "size_grp": "large"},
+            ],
+        )  # fmt: skip
+
+        out = build_hxz_panel(test_paths, "monthly").sort("id", "date")
+
+        assert out["ret"].to_list() == [0.01, None, None]
+
+    def test_us_universe_filters_and_rows_without_me_stay(self, test_paths):
+        """US rows must be common, US-incorporated and on N/A/Q; a row without ME
+        stays in every country (5, 103). bp_pool follows the FF universe: NYSE in the
+        US, size_grp small, large or mega elsewhere."""
+        gbr = {"excntry": "GBR", "source_crsp": 0, "eom": _JAN}
+        _write_panel_inputs(
+            test_paths,
+            [
+                {"id": 1, "eom": _JAN, **self._NYSE},
+                {"id": 2, "eom": _JAN, "primaryexch": "Q"},
+                {"id": 3, "eom": _JAN, "common": 0, **self._NYSE},
+                {"id": 4, "eom": _JAN, "primaryexch": "X"},
+                {"id": 5, "eom": _JAN, "me": None, **self._NYSE},
+                {"id": 101, "size_grp": "mega", **gbr},
+                {"id": 102, "size_grp": "micro", **gbr},
+                {"id": 103, "size_grp": "small", "me": None, **gbr},
+            ],
+        )
+
+        out = build_hxz_panel(test_paths, "monthly").sort("id")
+
+        assert out["id"].to_list() == [1, 2, 5, 101, 102, 103]
+        assert out["bp_pool"].to_list() == [True, False, True, True, False, True]
+
+    def test_date_start(self, test_paths):
+        _write_panel_inputs(
+            test_paths,
+            [
+                {"id": 1, "eom": _JAN, **self._NYSE},
+                {"id": 1, "eom": _FEB, **self._NYSE},
+                {"id": 1, "eom": _APR, **self._NYSE},
+            ],
+        )
+
+        out = build_hxz_panel(test_paths, "monthly", date_start=date(2020, 2, 1))
+
+        assert out.sort("date")["date"].to_list() == [_FEB, _APR]
+
+    def test_us_is_fin_from_world_sic(self, test_paths):
+        """US: SIC 6000-6999 on world_msf sic; no sic is non-financial; NAICS is ignored."""
+        us = {"eom": _JAN, **self._NYSE}
+        _write_panel_inputs(
+            test_paths,
+            [
+                {"id": 1, "sic": 6020, **us},
+                {"id": 2, "sic": 3000, **us},
+                {"id": 3, **us},  # no industry at all
+                {"id": 4, "sic": 3000, "naics": "522110", **us},  # US uses SIC only
+            ],
+        )
+
+        out = build_hxz_panel(test_paths, "monthly").sort("id")
+
+        assert out["is_fin"].to_list() == [True, False, False, False]
+        assert out["size_pool_any_be"].all()
+
+    def test_ex_us_is_fin_naics_then_sic_then_gics(self, test_paths):
+        gbr = {"excntry": "GBR", "source_crsp": 0, "eom": _JAN, "size_grp": "small"}
+        _write_panel_inputs(
+            test_paths,
+            [
+                {"id": 1, "naics": "522110", **gbr},
+                {"id": 2, "naics": "531210", **gbr},
+                {"id": 3, "sic": 6500, **gbr},  # naics null: SIC fallback
+                {"id": 4, **gbr},  # no industry at all
+                {"id": 5, "naics": "331110", "sic": 6500, **gbr},  # NAICS wins
+                {"id": 7, "gics": "40101010", **gbr},  # GICS Financials
+                {"id": 8, "gics": "60101010", **gbr},  # GICS Real Estate
+                {"id": 9, "gics": "45102010", **gbr},  # GICS IT
+                {"id": 10, "sic": 3310, "gics": "40101010", **gbr},  # SIC wins over GICS
+            ],
+        )
+
+        out = build_hxz_panel(test_paths, "monthly").sort("id")
+
+        assert out["is_fin"].to_list() == [True, True, True, False, False, True, True, False, False]
+        assert not out["size_pool_any_be"].any()
+
+    def test_daily_me_lag1_is_previous_row_and_has_no_industry(self, test_paths):
+        d = [date(2020, 6, 1), date(2020, 6, 2), date(2020, 6, 3)]
+        eom = date(2020, 6, 30)
+        pl.DataFrame(
+            {
+                "permno": [1, 1, 1, 2],
+                "dlycaldt": [*d, d[0]],
+                "usincflg": ["Y"] * 4,
+                "primaryexch": ["N"] * 4,
+                "permco": [1, 1, 1, 2],
+                "siccd": [None] * 4,
+            },
+            schema_overrides={"siccd": pl.Int64},
+        ).write_parquet(test_paths.raw_tables_dir / "crsp_dsf_v2.parquet")
+        _write_no_naics_history(test_paths)
+        gbr = {"excntry": "GBR", "source_crsp": 0, "eom": eom}
+        _write_world_dsf(
+            test_paths,
+            [
+                {"id": 1, "date": d[0], "me": 10.0, "eom": eom},
+                {"id": 1, "date": d[1], "me": 11.0, "eom": eom, "ret_lag_dif": 9},
+                {"id": 1, "date": d[2], "me": 12.0, "eom": eom},
+                {"id": 2, "date": d[0], "me": 7.0, "eom": eom},
+                {"id": 101, "date": d[0], "me": 5.0, **gbr},
+                {"id": 101, "date": d[1], "me": 6.0, **gbr},
+                {"id": 102, "date": d[1], "me": None, **gbr},
+            ],
+        )
+        _write_world_msf(
+            test_paths,
+            [
+                {"id": i, "eom": date(2020, 5, 31), "excntry": "GBR", "source_crsp": 0}
+                for i in (101, 102)
+            ],
+        )
+
+        out = build_hxz_panel(test_paths, "daily").sort("id", "date")
+
+        assert out.columns == ["excntry", "date", "me", "bp_pool", "id", "ret", "me_lag1"]
+        assert out.filter(pl.col("id") == 1)["me_lag1"].to_list() == [None, 10.0, 11.0]
+        assert out.filter(pl.col("id") == 2)["me_lag1"].to_list() == [None]
+        assert out.filter(pl.col("id") == 101)["me_lag1"].to_list() == [None, 5.0]
+        assert out.filter(pl.col("id") == 102)["me"].to_list() == [None]  # stays
+        # a return over more than FF_RET_MAX_GAP_DAYS days is null
+        assert out.filter(pl.col("id") == 1)["ret"].to_list() == [0.01, None, 0.01]
+
+
+class TestAssignHxzPortfolios:
+    """assign_hxz_portfolios: June size and I/A sorts from the annual table,
+    monthly Roe sorts from the Roe table, both attached to the monthly panel."""
+
+    DATES = [date(2020, 6, 30), date(2020, 7, 31), date(2020, 12, 31), date(2021, 6, 30)]
+
+    def _panel(self, is_fin: bool = False) -> pl.DataFrame:
+        n = len(self.DATES)
+        return pl.DataFrame(
+            {
+                "excntry": ["USA"] * n,
+                "id": [1] * n,
+                "date": self.DATES,
+                "ret": [0.01] * n,
+                "me": [100.0] * n,
+                "me_lag1": [90.0] * n,
+                "is_fin": [is_fin] * n,
+                "bp_pool": [True] * n,
+                "size_pool_any_be": [True] * n,
+            }
+        )
+
+    def _annual(self) -> pl.DataFrame:
+        return pl.DataFrame(
+            {"id": [1, 1], "port_year": [2020, 2021], "inv": [0.1, 0.2], "be_a": [200.0, 210.0]},
+            schema_overrides={"port_year": pl.Int32},
+        )
+
+    def _roe(self) -> pl.DataFrame:
+        yms = [2020 * 12 + 6, 2020 * 12 + 7, 2020 * 12 + 12, 2021 * 12 + 6]
+        return pl.DataFrame({"id": [1] * 4, "ym": yms, "roe": [0.05, 0.06, 0.07, 0.08]})
+
+    def _classify(self, is_fin: bool = False) -> pl.DataFrame:
+        # One stock: the minimum-stock rule is not what these tests check.
+        return assign_hxz_portfolios(
+            self._panel(is_fin), self._annual(), self._roe(), min_stocks_bp=1
+        ).sort("date")
+
+    def test_june_sort_held_july_to_june(self):
+        """The June 2020 sort is held from July 2020 to June 2021."""
+        out = self._classify()
+        assert out["sizeport"].to_list() == [None, 1, 1, 1]
+        assert out["invport"].to_list() == [None, 1, 1, 1]
+
+    def test_roe_attached_by_month(self):
+        out = self._classify()
+        assert out["roeport"].to_list() == [1, 1, 1, 1]
+
+    def test_financial_firm_enters_no_sort(self):
+        out = self._classify(is_fin=True)
+        for col in ("sizeport", "invport", "roeport"):
+            assert out[col].null_count() == out.height
+
+
+class TestAssignHxzPortfoliosSorts:
+    """assign_hxz_portfolios' sorts on one June date: size 1 at or below the size
+    median, else 2; I/A and Roe 1, 2, 3 by their 30th and 70th percentiles."""
 
     @staticmethod
-    def _fill(
-        firms: list[tuple[int, int, int]],
-        records: list[tuple[int, int, float, float]],
-    ) -> list[tuple]:
-        annual = pl.DataFrame(
-            records,
-            schema={"id": pl.Int64, "port_year": pl.Int64, "inv": pl.Float64, "be_a": pl.Float64},
-            orient="row",
+    def _classify(rows: list[dict], min_stocks_bp: int = 1) -> pl.DataFrame:
+        """rows: id plus overrides of excntry "USA", me 100, be_a 1, inv 0.1,
+        roe 0.1, is_fin False, bp_pool True; all on 2020-06-30."""
+        base = {
+            "excntry": "USA",
+            "me": 100.0,
+            "be_a": 1.0,
+            "inv": 0.1,
+            "roe": 0.1,
+            "is_fin": False,
+            "bp_pool": True,
+        }
+        df = pl.DataFrame([{**base, **r} for r in rows]).with_columns(
+            pl.col("me", "be_a", "inv", "roe").cast(pl.Float64),
+            date=pl.lit(date(2020, 6, 30)),
+            size_pool_any_be=pl.col("excntry") == US_EXCNTRY,
         )
-        out = _hxz_us_class_fill(annual, _firms(firms), "port_year")
-        assert out.columns == annual.columns
-        return out.sort("id", "port_year").rows()
+        panel = df.select("excntry", "id", "date", "me", "is_fin", "bp_pool", "size_pool_any_be")
+        annual = df.select("id", "inv", "be_a", port_year=pl.lit(2020))
+        roe = df.select("id", "roe", ym=pl.lit(2020 * 12 + 6, pl.Int64))
+        return assign_hxz_portfolios(panel, annual, roe, min_stocks_bp).sort("id")
 
-    def test_secondary_class_gets_company_record(self):
-        # Class 1 is linked, class 2 is not (GOOGL/GOOG); class 2 lists in 2021 only
-        firms = [(1, 2020, 1), (1, 2021, 1), (2, 2021, 1)]
-        out = self._fill(firms, [(1, 2020, 0.1, 5.0), (1, 2021, 0.2, 6.0)])
-        assert out == [(1, 2020, 0.1, 5.0), (1, 2021, 0.2, 6.0), (2, 2021, 0.2, 6.0)]
+    def test_size_median_split(self):
+        out = self._classify([{"id": i, "me": i * 10.0} for i in range(1, 5)])
+        # median of 10, 20, 30, 40 is 20 (QUANTILE_DISC)
+        assert out["sizeport"].to_list() == [1, 1, 2, 2]
 
-    def test_class_with_own_record_keeps_it(self):
-        # 20 and 21 both linked in 2020 and keep their own records; 22 takes the
-        # smallest permno's; in 2021 only 20 has a record
-        firms = [(i, y, 20) for i in (20, 21, 22) for y in (2020, 2021)]
-        out = self._fill(firms, [(20, 2020, 0.1, 5.0), (21, 2020, 0.4, 5.0), (20, 2021, 0.2, 6.0)])
-        assert out == [
-            (20, 2020, 0.1, 5.0),
-            (20, 2021, 0.2, 6.0),
-            (21, 2020, 0.4, 5.0),
-            (21, 2021, 0.2, 6.0),
-            (22, 2020, 0.1, 5.0),
-            (22, 2021, 0.2, 6.0),
+    def test_us_size_median_counts_missing_be(self):
+        """The US median pools non-financials with a missing BE (id 3), not
+        financials (id 5); id 3 itself is not sorted."""
+        rows = [
+            {"id": 1, "me": 10.0},
+            {"id": 2, "me": 20.0},
+            {"id": 3, "me": 30.0, "be_a": None},
+            {"id": 5, "me": 1.0, "is_fin": True},
         ]
+        # pool me = 10, 20, 30: median 20; without id 3 it would be 10
+        assert self._classify(rows)["sizeport"].to_list() == [1, 1, None, None]
+
+    def test_ex_us_size_median_needs_positive_be(self):
+        rows = [
+            {"id": 1, "excntry": "GBR", "me": 10.0},
+            {"id": 2, "excntry": "GBR", "me": 20.0},
+            {"id": 3, "excntry": "GBR", "me": 30.0, "be_a": None},
+        ]
+        # pool me = 10, 20: median 10
+        assert self._classify(rows)["sizeport"].to_list() == [1, 2, None]
+
+    def test_ia_and_roe_terciles(self):
+        """0.1..1.0: 30th percentile 0.3, 70th 0.7 (QUANTILE_DISC)."""
+        rows = [{"id": i, "inv": i / 10, "roe": i / 10} for i in range(1, 11)]
+        out = self._classify(rows)
+        terciles = [1, 1, 1, 2, 2, 2, 2, 3, 3, 3]
+        assert out["invport"].to_list() == terciles
+        assert out["roeport"].to_list() == terciles
+
+    def test_ineligible_gets_no_size_or_ia_port(self):
+        rows = [{"id": 1, "be_a": -1.0}] + [{"id": i, "me": i * 10.0} for i in range(2, 12)]
+        out = self._classify(rows)
+        assert out["sizeport"][0] is None
+        assert out["invport"][0] is None
+        assert out["sizeport"][1:].null_count() == 0
+
+    def test_financial_or_null_roe_gets_no_roe_port_and_no_say(self):
+        """A financial (id 11, roe -5) or a null Roe (id 12) is not sorted and does
+        not move the Roe breakpoints."""
+        rows = [{"id": i, "roe": i / 10} for i in range(1, 11)]
+        rows += [{"id": 11, "roe": -5.0, "is_fin": True}, {"id": 12, "roe": None}]
+        out = self._classify(rows)
+        assert out["roeport"].to_list() == [1, 1, 1, 2, 2, 2, 2, 3, 3, 3, None, None]
+
+    def test_outside_pool_sorted_on_pool_breakpoints(self):
+        """Non-pool stocks (roe -1 and 5) don't move the breakpoints but are sorted."""
+        rows = [{"id": i, "roe": i / 10} for i in range(1, 11)]
+        rows += [
+            {"id": 11, "roe": -1.0, "bp_pool": False},
+            {"id": 12, "roe": 5.0, "bp_pool": False},
+        ]
+        out = self._classify(rows)
+        assert out["roeport"].to_list() == [1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 1, 3]
+
+    def test_countries_sorted_separately(self):
+        """Each country has its own median: every stock in the big-stock country is
+        not big by the small-stock country's median."""
+        rows = [{"id": i, "excntry": "GBR", "me": float(i)} for i in range(1, 5)]
+        rows += [{"id": 10 + i, "excntry": "DEU", "me": 100.0 * i} for i in range(1, 5)]
+        assert self._classify(rows)["sizeport"].to_list() == [1, 1, 2, 2, 1, 1, 2, 2]
+
+    @pytest.mark.parametrize("excntry", ["DEU", "USA"])
+    def test_below_min_stocks_bp_gets_no_ports(self, excntry):
+        rows = [
+            {"id": i, "excntry": excntry, "me": i * 10.0, "inv": i / 10, "roe": i / 10}
+            for i in range(1, FACTOR_MIN_STOCKS_BP)
+        ]
+        out = self._classify(rows, min_stocks_bp=FACTOR_MIN_STOCKS_BP)
+        for col in ("sizeport", "invport", "roeport"):
+            assert out[col].is_null().all()
 
 
-# ---------------------------------------------------------------------------
-# Two fiscal calendars on one quarter end — one_row_per_date
-# ---------------------------------------------------------------------------
+class TestComputeHxzFactorReturns:
+    """Tests for compute_hxz_factor_returns: 18-bucket VW → me_hxz, ia_hxz, roe_hxz."""
 
-
-class TestHxzTwoCalendarQuarters:
-    """A firm that changes its fiscal year-end reports some quarter ends under
-    both calendars. one_row_per_date keeps the established calendar's row, so its
-    announcement date (rdq) times the quarter's Roe."""
-
-    def test_established_calendar_kept(self):
-        # FYE December, then June: 1999-09-30 and 1999-12-31 appear as FY1999
-        # Q3/Q4 (fyr 12) and as FY2000 Q1/Q2 (fyr 6).
-        fq = pl.DataFrame(
-            [
-                (date(1999, 3, 31), 12, 1999, 1, date(1999, 5, 1), 0),
-                (date(1999, 6, 30), 12, 1999, 2, date(1999, 8, 1), 1),
-                (date(1999, 9, 30), 12, 1999, 3, date(1999, 11, 1), 2),
-                (date(1999, 12, 31), 12, 1999, 4, date(2000, 2, 1), 3),
-                (date(1999, 9, 30), 6, 2000, 1, date(1999, 11, 5), 4),
-                (date(1999, 12, 31), 6, 2000, 2, date(2000, 2, 5), 5),
-                (date(2000, 3, 31), 6, 2000, 3, date(2000, 5, 1), 6),
-            ],
-            schema=["datadate", "fyr", "fyearq", "fqtr", "rdq", "n"],
-            orient="row",
-        ).with_columns(gvkey=pl.lit("g1"))
-        out = (
-            fq.lazy()
-            .with_columns(source=pl.lit("NA"))
-            .pipe(one_row_per_date)
-            .collect()
-            .sort("datadate")
+    def _make_panel(self, buckets_data):
+        """Build a panel with sizeport/invport/roeport pre-assigned."""
+        return pl.DataFrame(buckets_data).with_columns(
+            pl.col("date").cast(pl.Date),
+            pl.col("ret", "me_lag1").cast(pl.Float64),
+            pl.col("sizeport", "invport", "roeport").cast(pl.Int64),
         )
-        assert out["datadate"].to_list() == [
-            date(1999, 3, 31),
-            date(1999, 6, 30),
-            date(1999, 9, 30),
-            date(1999, 12, 31),
-            date(2000, 3, 31),
+
+    def test_me_hxz_sign(self):
+        """me_hxz = avg(small) - avg(big): small positive return, big negative → positive factor."""
+        rows = []
+        date_ = date(2020, 1, 31)
+        # Small (sizeport=1) stocks: all R2 (neutral), all I2 → avg ret = 0.10
+        for i in range(5):
+            rows.append(
+                {
+                    "excntry": "USA",
+                    "id": i,
+                    "date": date_,
+                    "ret": 0.10,
+                    "me_lag1": 1.0,
+                    "sizeport": 1,
+                    "invport": 2,
+                    "roeport": 2,
+                }
+            )
+        # Big (sizeport=2) stocks: all R2, all I2 → avg ret = -0.05
+        for i in range(5, 10):
+            rows.append(
+                {
+                    "excntry": "USA",
+                    "id": i,
+                    "date": date_,
+                    "ret": -0.05,
+                    "me_lag1": 1.0,
+                    "sizeport": 2,
+                    "invport": 2,
+                    "roeport": 2,
+                }
+            )
+        df = self._make_panel(rows)
+        result = compute_hxz_factor_returns(df)
+        assert result["me_hxz"][0] == pytest.approx(0.10 - (-0.05))
+
+    def test_ia_hxz_sign(self):
+        """ia_hxz = avg(low_inv=I1) - avg(high_inv=I3)."""
+        date_ = date(2020, 1, 31)
+        rows = []
+        for i in range(5):
+            rows.append(
+                {
+                    "excntry": "USA",
+                    "id": i,
+                    "date": date_,
+                    "ret": 0.05,
+                    "me_lag1": 1.0,
+                    "sizeport": 1,
+                    "invport": 1,
+                    "roeport": 2,
+                }
+            )  # I1
+        for i in range(5, 10):
+            rows.append(
+                {
+                    "excntry": "USA",
+                    "id": i,
+                    "date": date_,
+                    "ret": -0.02,
+                    "me_lag1": 1.0,
+                    "sizeport": 1,
+                    "invport": 3,
+                    "roeport": 2,
+                }
+            )  # I3
+        df = self._make_panel(rows)
+        result = compute_hxz_factor_returns(df)
+        assert result["ia_hxz"][0] == pytest.approx(0.05 - (-0.02))
+
+    def test_roe_hxz_sign(self):
+        """roe_hxz = avg(high_roe=R3) - avg(low_roe=R1)."""
+        date_ = date(2020, 1, 31)
+        rows = []
+        for i in range(5):
+            rows.append(
+                {
+                    "excntry": "USA",
+                    "id": i,
+                    "date": date_,
+                    "ret": 0.08,
+                    "me_lag1": 1.0,
+                    "sizeport": 1,
+                    "invport": 2,
+                    "roeport": 3,
+                }
+            )  # R3
+        for i in range(5, 10):
+            rows.append(
+                {
+                    "excntry": "USA",
+                    "id": i,
+                    "date": date_,
+                    "ret": -0.03,
+                    "me_lag1": 1.0,
+                    "sizeport": 1,
+                    "invport": 2,
+                    "roeport": 1,
+                }
+            )  # R1
+        df = self._make_panel(rows)
+        result = compute_hxz_factor_returns(df)
+        assert result["roe_hxz"][0] == pytest.approx(0.08 - (-0.03))
+
+    @pytest.mark.parametrize("excntry", ["DEU", "USA"])
+    def test_below_min_stocks_pf_bucket_nulled(self, excntry):
+        """A bucket with n < FACTOR_MIN_STOCKS_PF gets null vwret → null factor legs,
+        in every country."""
+        date_ = date(2020, 1, 31)
+        rows = [
+            # Only 1 stock in each small bucket → n=1 < FACTOR_MIN_STOCKS_PF=3 → null
+            {
+                "excntry": excntry,
+                "id": 1,
+                "date": date_,
+                "ret": 0.10,
+                "me_lag1": 1.0,
+                "sizeport": 1,
+                "invport": 2,
+                "roeport": 2,
+            },
+            # Large stocks with enough to fill all S2 buckets meaningfully
+            {
+                "excntry": excntry,
+                "id": 2,
+                "date": date_,
+                "ret": -0.05,
+                "me_lag1": 1.0,
+                "sizeport": 2,
+                "invport": 2,
+                "roeport": 2,
+            },
         ]
-        assert out["fyr"].to_list() == [12, 12, 12, 12, 6]
-        assert out["rdq"].to_list()[2:4] == [date(1999, 11, 1), date(2000, 2, 1)]
+        df = self._make_panel(rows)
+        result = compute_hxz_factor_returns(df)
+        # With n=1 < FACTOR_MIN_STOCKS_PF, small bucket is null, me_hxz = null - something
+        # mean_horizontal skips nulls → me_hxz uses null for avg(small) → None or NaN
+        row = result.filter(pl.col("excntry") == excntry)
+        # me_hxz may be null/NaN when only one small bucket and it's nulled
+        me_hxz_val = row["me_hxz"][0]
+        assert me_hxz_val is None or (isinstance(me_hxz_val, float) and np.isnan(me_hxz_val))
+
+    def test_equal_weights_vw_exact(self, tolerance):
+        """VW return with equal weights equals simple mean of returns."""
+        date_ = date(2020, 1, 31)
+        rets = [0.01, 0.02, 0.03, 0.04]
+        rows = [
+            {
+                "excntry": "USA",
+                "id": i,
+                "date": date_,
+                "ret": r,
+                "me_lag1": 1.0,
+                "sizeport": 1,
+                "invport": 2,
+                "roeport": 2,
+            }
+            for i, r in enumerate(rets)
+        ] + [
+            {
+                "excntry": "USA",
+                "id": 10 + i,
+                "date": date_,
+                "ret": 0.0,
+                "me_lag1": 1.0,
+                "sizeport": 2,
+                "invport": 2,
+                "roeport": 2,
+            }
+            for i in range(4)
+        ]
+        df = self._make_panel(rows)
+        result = compute_hxz_factor_returns(df)
+        expected_small = np.mean(rets)
+        # me_hxz = avg(small) - avg(big) = mean(rets) - 0.0
+        np.testing.assert_allclose(result["me_hxz"][0], expected_small, **tolerance.STANDARD)
+
+    def test_output_schema(self):
+        """Output has excntry, date, me_hxz, ia_hxz, roe_hxz."""
+        date_ = date(2020, 1, 31)
+        rows = [
+            {
+                "excntry": "USA",
+                "id": 1,
+                "date": date_,
+                "ret": 0.01,
+                "me_lag1": 1.0,
+                "sizeport": 1,
+                "invport": 2,
+                "roeport": 2,
+            },
+        ]
+        df = self._make_panel(rows)
+        result = compute_hxz_factor_returns(df)
+        for col in ("excntry", "date", "me_hxz", "ia_hxz", "roe_hxz"):
+            assert col in result.columns
+
+    def test_null_me_lag1_excluded(self):
+        """Stocks with null or zero me_lag1 excluded from VW sum."""
+        date_ = date(2020, 1, 31)
+        rows = [
+            {
+                "excntry": "USA",
+                "id": 1,
+                "date": date_,
+                "ret": 0.99,
+                "me_lag1": None,
+                "sizeport": 1,
+                "invport": 2,
+                "roeport": 2,
+            },
+            {
+                "excntry": "USA",
+                "id": 2,
+                "date": date_,
+                "ret": 0.01,
+                "me_lag1": 1.0,
+                "sizeport": 1,
+                "invport": 2,
+                "roeport": 2,
+            },
+            {
+                "excntry": "USA",
+                "id": 3,
+                "date": date_,
+                "ret": 0.0,
+                "me_lag1": 1.0,
+                "sizeport": 2,
+                "invport": 2,
+                "roeport": 2,
+            },
+        ]
+        df = self._make_panel(rows)
+        result = compute_hxz_factor_returns(df, min_stocks_pf=1)
+        # id=1 excluded (null me_lag1); small VW = 0.01; big VW = 0.0
+        assert result["me_hxz"][0] == pytest.approx(0.01)
+
+    def test_sorted_by_excntry_date(self):
+        """Output is sorted by (excntry, date)."""
+        rows = [
+            {
+                "excntry": "USA",
+                "id": 1,
+                "date": date(2020, 2, 28),
+                "ret": 0.01,
+                "me_lag1": 1.0,
+                "sizeport": 1,
+                "invport": 2,
+                "roeport": 2,
+            },
+            {
+                "excntry": "USA",
+                "id": 2,
+                "date": date(2020, 1, 31),
+                "ret": 0.01,
+                "me_lag1": 1.0,
+                "sizeport": 1,
+                "invport": 2,
+                "roeport": 2,
+            },
+        ]
+        df = self._make_panel(rows)
+        result = compute_hxz_factor_returns(df)
+        dates = result["date"].to_list()
+        assert dates == sorted(dates)
