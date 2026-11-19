@@ -11837,9 +11837,10 @@ def gen_hxz_data(
           earlier (Hou, Xue and Zhang's (2020) 1-year-lagged book equity), usable from
           the month after its announcement (IBES, or Compustat rdq in Canada) to 18
           months after it; a report without an announcement date counts as announced
-          5 months after the fiscal year-end, so it is usable from month 6 to 23. The lag is the accounting stage's,
-          the same one I/A uses, so Roe is null when the firm has no report exactly
-          12 months earlier, e.g. after a fiscal year-end change.
+          5 months after the fiscal year-end, so it is usable from month 6 to 23. The
+          lag is the accounting stage's, the same one I/A uses, so Roe is null when
+          the firm has no report exactly 12 months earlier, e.g. after a fiscal
+          year-end change.
         - Timing: a characteristic at eom t is the value that sorted the
           portfolio held in month t. ia_hxz is constant from July to June;
           roe_hxz is the latest quarter announced before month t.
