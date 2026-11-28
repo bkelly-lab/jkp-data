@@ -9,6 +9,13 @@ END_DATE = date(2025, 12, 31)
 # accounting panel; rows with `datadate` before this are dropped.
 ACCOUNTING_START_DATE = pl.datetime(1949, 12, 31)
 
+# Book equity (`be_x`) adds balance-sheet deferred taxes (`txditc_x`) only for
+# fiscal periods ending before this calendar year. SFAS 109 (fiscal years from
+# 1993) books deferred taxes as a liability at enacted tax rates, and Fama and
+# French drop them from book equity from 1993 on. The same year applies in every
+# country.
+BE_DEFERRED_TAX_END_YEAR = 1993
+
 # Longest gap, in days, between two reports on one fiscal calendar before the
 # calendar's run restarts, used by `one_row_per_date` to choose between two
 # calendars on one date. Consecutive quarters are 89-92 days apart, semiannual
@@ -278,7 +285,7 @@ PORTFOLIO_SETTINGS = {
     "ind_pf": True,
 }
 
-# Compustat return corrections (Bessembinder et al. 2023 Data Appendix)
+# Compustat correction
 
 # Compression for the scratch spill files written during the correction array
 # passes; read once then deleted, so favor encode speed over size.
@@ -295,6 +302,19 @@ DECIMAL_DETECTION_WINDOWS = [1, 2, 3, 5, 10, 21]
 # Countries with a $0.001 minimum-price threshold instead of $0.01.
 LOW_PRICE_COUNTRIES = ["BRA", "IDN", "NGA", "TUR"]
 
-# Drop the first observation after a calendar gap wider than this many trading
-# days (~11 months; converted to calendar days at 365/252).
-FILTER_GAP_TRADING_DAYS = 231
+# Drop the first month after a gap of more than this many months.
+FILTER_GAP_MONTHS = 11
+
+# A shares or market-value jump within the lesser of the first EARLY_JUMP_MONTHS
+# months or the first EARLY_JUMP_SHARE of a security's months drops the history
+# through the last such jump; later jumps are repaired.
+EARLY_JUMP_MONTHS = 24
+EARLY_JUMP_SHARE = 0.2
+
+# A later jump counts as reversed (paired) when the opposite jump follows within this
+# many months (our choice).
+JUMP_PAIR_MAX_MONTHS = 12
+
+# A quote-unit (QUNIT) change without a currency change removes the security when the
+# split-adjusted price changes by more than this fraction in either direction.
+QUNIT_PRICE_CHANGE_BOUND = 0.5
