@@ -8193,12 +8193,12 @@ def _mp_compute_nsi_noa(raw_dir: Path, interim_dir: Path) -> None:
 
 
 def _mp_compute_ag_inv(interim_dir: Path, jkp_interim_dir: Path) -> None:
-    """ASSET_GROWTH = jkp's at_gr1 (at_x over at_x 12 months earlier, minus 1) and
-    INVASSET = jkp's ppeinv_gr1a (change in ppeinv_x = ppegt + invt over 12 months, over
-    at_x 12 months earlier) from jkp's acc_std_ann reports linked to permnos through
-    world_msf, USD rows winning a currency tie; the report 12 months earlier must be linked
-    to the same permno too (as OSCORE's prior-year report), so a pre-listing year is no lag.
-    On SY's annual timing (months 5-16 after datadate)."""
+    """ASSET_GROWTH (at_x over last year's at_x, minus 1) and INVASSET (change in
+    ppeinv_x = ppegt + invt since last year, over last year's at_x) from jkp's acc_std_ann
+    reports linked to permnos through world_msf, USD rows winning a currency tie. Last year
+    is the permno's previous linked report whatever the gap, SY's rule, so a pre-listing
+    year is no lag (as for OSCORE's prior-year report). On SY's annual timing (months 5-16
+    after datadate)."""
     linked = (
         pl.scan_parquet(jkp_interim_dir / "acc_std_ann.parquet")
         .filter(pl.col("source").is_not_null())
@@ -8209,15 +8209,11 @@ def _mp_compute_ag_inv(interim_dir: Path, jkp_interim_dir: Path) -> None:
         .sort("permno", "datadate", pl.col("curcd") != "USD")
         .unique(["permno", "datadate"], keep="first", maintain_order=True)
     )
-    lag = linked.select(
-        "permno",
-        "curcd",
-        pl.col("datadate").dt.offset_by("12mo").dt.month_end(),
-        at_lag="at_x",
-        ppeinv_lag="ppeinv_x",
-    )
     reports = (
-        linked.join(lag, on=["permno", "curcd", "datadate"], how="left")
+        linked.with_columns(
+            at_lag=pl.col("at_x").shift(1).over("permno"),
+            ppeinv_lag=pl.col("ppeinv_x").shift(1).over("permno"),
+        )
         .select(
             "permno",
             "datadate",

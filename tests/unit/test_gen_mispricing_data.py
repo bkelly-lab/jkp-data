@@ -794,8 +794,8 @@ class TestNsiNoaFormulas:
 
 
 class TestAgInvJkp:
-    """US ASSET_GROWTH (at_gr1) and INVASSET (ppeinv_gr1a) from acc_std_ann, the lag
-    12 months earlier on its monthly grid, months 5-16."""
+    """US ASSET_GROWTH and INVASSET from acc_std_ann, last year = the permno's previous
+    linked report, months 5-16."""
 
     # gvkey -> permno; (datadate, curcd, source, at_x, ppeinv_x) per grid row
     ROWS = {
@@ -811,12 +811,12 @@ class TestAgInvJkp:
             ((2009, 12), "USD", "NA", 0.0, 50.0),
             ((2010, 12), "USD", "NA", 110.0, 65.0),
         ],
-        # no report 12 months earlier: no value
+        # previous report 18 months earlier: still last year, as in SY
         ("003000", 10003): [
             ((2009, 6), "USD", "NA", 100.0, 50.0),
             ((2010, 12), "USD", "NA", 110.0, 65.0),
         ],
-        # report 12 months earlier is before the stock is in world_msf: no value
+        # previous report is before the stock is in world_msf: no value
         ("004000", 10004): [
             ((2009, 12), "USD", "NA", 100.0, 50.0),
             ((2010, 12), "USD", "NA", 110.0, 65.0),
@@ -865,8 +865,17 @@ class TestAgInvJkp:
             ]
             np.testing.assert_allclose(live, [expected] * 12, **tolerance.TIGHT)
 
-    @pytest.mark.parametrize("permno", [10002, 10003, 10004])
-    def test_zero_missing_or_unlisted_lag_has_no_value(self, tmp_path, permno):
+    def test_previous_report_used_whatever_the_gap(self, tmp_path, tolerance):
+        vals = self._run(tmp_path)
+        np.testing.assert_allclose(
+            vals[("asset_growth", 10003, _eom(2011, 6))], 0.1, **tolerance.TIGHT
+        )
+        np.testing.assert_allclose(
+            vals[("invasset", 10003, _eom(2011, 6))], 0.15, **tolerance.TIGHT
+        )
+
+    @pytest.mark.parametrize("permno", [10002, 10004])
+    def test_zero_or_unlisted_lag_has_no_value(self, tmp_path, permno):
         vals = self._run(tmp_path)
         assert vals[("asset_growth", permno, _eom(2011, 6))] is None
         assert vals[("invasset", permno, _eom(2011, 6))] is None
