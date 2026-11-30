@@ -3,6 +3,14 @@ This change log keeps track of changes to the underlying data set. In brackets, 
 
 This repository ports the original SAS pipeline ([ReplicationCrisis](https://github.com/bkelly-lab/ReplicationCrisis)) to Python using Polars. Entries up to and including 05-03-2025 are from the original change log.
 
+## 30-11-2026
+__Changes__:
+- New characteristic `accruals_avgat`: balance-sheet accruals over the average of total assets now and 12 months earlier. It uses the new helper `acc_x` = yearly change in `cowc_x` + yearly change in `txp` - `dp`, the accruals of Sloan (1996) that Stambaugh and Yuan use.
+- US Stambaugh-Yuan ACCRUAL_ADJ now comes from `accruals_avgat`, kept only when `act`, `che`, `lct`, `dlc` and `txp` are reported this year and 12 months earlier, `dp` this year, and total assets are positive in both years. Before, it was computed with Stambaugh and Yuan's code on their own Compustat extract, with the previous annual report as last year at any gap.
+
+__Impact__:
+- To be measured.
+
 ## 08-11-2026
 __Changes__:
 - ROW Stambaugh-Yuan mispricing and DHS factors now exclude returns that span a gap in a stock's return series, as the FF and HXZ factors already do: monthly returns with `ret_lag_dif` ≠ 1 and daily returns with `ret_lag_dif` > 5 days. Before, the mispricing factors (monthly, daily, and the daily returns behind DISTRESS volatility) and the DHS monthly factors treated a return accumulated over a trading halt as a one-period return. DHS daily already applied the rule.

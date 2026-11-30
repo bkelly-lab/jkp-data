@@ -1089,6 +1089,8 @@ The abbreviation is used to refer to the accounting variable. A suffix of '\mbox
 	
 	Total Accruals & tacc\mbox{*} & We use OACC\mbox{*} + the yearly change in NFNA\mbox{*} \\
 	
+	Balance Sheet Accruals & acc\mbox{*} & We use the yearly change in COWC\mbox{*} + the yearly change in \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/TXP/}{TXP} - \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_incomestatementitems/DP/}{DP} \\
+	
 	Operating Cash Flow & ocf\mbox{*} & We prefer to use \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_cashflowitems/OANCF/}{OANCF}. If this is unavailable, we use NI\mbox{*}-OACC\mbox{*}. If this is unavailable, we use NI\mbox{*} + \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_incomestatementitems/DP/}{DP} - \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_global_daily_gfunda_dataitemsmz/WCAPT/}{WCAPT}. If WCAPT is missing, we use 0.\\
 	
 	Quarterly Operating Cash Flow & ocf\_qtr\mbox{*} & We use \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_cashflowitems/OANCF/}{OANCFQ}. If this is unavailable, then we use \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_incomestatementitems/IB/}{IBQ} + \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_incomestatementitems/DP/}{DPQ} - \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_cashflowitems/WCAPCH/}{WCAPTQ}. If WCAPTQ is unavailable, we set it to \\
@@ -1511,6 +1513,8 @@ The abbreviation is used to refer to the accounting variable. A suffix of '\mbox
 	Operating Accruals & oaccruals\_at &$\frac{OACC\mbox{*}_t}{AT\mbox{*}_t}$\\	
     
 	Percent Operating Accruals & oaccruals\_ni &$\frac{OACC\mbox{*}_t}{|NIX\mbox{*}_t|}$\\
+    
+	Balance Sheet Accruals scaled by Average Assets & accruals\_avgat &$\frac{ACC\mbox{*}_t}{(AT\mbox{*}_t+AT\mbox{*}_{t-12})/2}$\\
     
 	Total Accruals & taccruals\_at &$ \frac{TACC\mbox{*}_t}{AT\mbox{*}_t}$ \\	
     

@@ -4584,7 +4584,7 @@ def add_helper_vars(paths: DataPaths, data):
         1) Create a temp DuckDB; load data; build monthly grid from min/max datadate; left-join raw rows; deduplicate per date.
         2) Bring grid to Polars; sanitize key vars; construct building blocks (sale_x, debt_x, pstk_x, opex_x, etc.).
         3) Derive financial aggregates (seq_x, nwc_x, be_x/bev_x, ebitda_x/ebit_x/op_x/ope_x, oa_x/ol_x/noa_x, etc.).
-        4) Compute flows/changes (cowc_x, nncoa_x, oacc_x, tacc_x, netis_x, dbnetis_x) with 12-month diffs where available; guard with early-count rules.
+        4) Compute flows/changes (cowc_x, nncoa_x, oacc_x, acc_x, tacc_x, netis_x, dbnetis_x) with 12-month diffs where available; guard with early-count rules.
         5) Finalize financing/cashflow measures (ocf_x, cop_x, fcf_x, fincf_x); drop helpers.
 
     Output:
@@ -4807,6 +4807,9 @@ def add_helper_vars(paths: DataPaths, data):
                 )
             )
             .otherwise(fl_none()),
+            acc_x=pl.when(col("count") > 12)
+            .then(col("cowc_x").diff(n=12) + col("txp").diff(n=12) - col("dp"))
+            .otherwise(fl_none()),
             dltnetis_x=pl.when(c1)
             .then(fl_none())
             .otherwise(pl.coalesce([sub_sas("dltis", "dltr"), "ltdch", col("dltt").diff(n=12)])),
@@ -4957,6 +4960,23 @@ def chg_to_avgassets(var):
     num = col(var) - col(var).shift(12)
     den = col("at_x") + col("at_x").shift(12)
     return pl.when(c1 & c2).then(num / den).otherwise(fl_none()).alias(new_name)
+
+
+def scale_to_avgassets(var: str, name: str) -> pl.Expr:
+    """
+    Description:
+        var scaled by the average of current and 12-month lagged assets.
+
+    Steps:
+        1) Denominator = (at_x + at_x.shift(12)) / 2.
+        2) Return var / denominator when the denominator > 0 and count > 12.
+
+    Output:
+        Polars expression named `name`.
+    """
+    den = (col("at_x") + col("at_x").shift(12)) / 2
+    c1 = (den > 0) & (col("count") > 12)
+    return pl.when(c1).then(col(var) / den).otherwise(fl_none()).alias(name)
 
 
 def standardized_unexpected(df, var, qtrs, qtrs_min):
@@ -6634,6 +6654,7 @@ def create_acc_chars(
                 chg_to_lagassets(i) for i in ["noa_x", "ppeinv_x"]
             ]  # 1yr Change Scaled by Lagged Assets)
             + [chg_to_avgassets(i) for i in ["lnoa_x"]]  # 1yr Change Scaled by Average Assets
+            + [scale_to_avgassets("acc_x", "accruals_avgat")]  # Accruals over Average Assets
             + [var_growth(var_gr="capx", horizon=24)]
         )  # CAPEX growth over 2 years
         .sort(["gvkey", "curcd", "datadate"])
@@ -7999,51 +8020,35 @@ def _mp_rolling_calendar_sum(
     )
 
 
-def _mp_compute_accrual(raw_dir: Path, interim_dir: Path) -> pl.DataFrame:
+def _mp_compute_accrual(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFrame:
+    """ACCRUAL_ADJ = jkp's accruals_avgat (acc_x = change in cowc_x + change in txp - dp,
+    over the average of at_x and at_x 12 months earlier) from jkp's acc_std_ann, where last
+    year is the report 12 months earlier on jkp's monthly grid. Kept only when SY's items
+    are reported: act, che, lct, dlc and txp this year and 12 months earlier, dp this year,
+    and at > 0 in both years, so cowc_x's fallbacks for act, lct and dlc add no values. On
+    SY's annual timing (months 5-16 after datadate). Linked to permnos through world_msf;
+    USD rows win a currency tie."""
+    items = ["act", "che", "lct", "dlc", "txp"]
+    reported = pl.all_horizontal(
+        *[col(c).is_not_null() & col(c).shift(12).is_not_null() for c in items],
+        col("dp").is_not_null(),
+        col("at") > 0,
+        col("at").shift(12) > 0,
+    )
     ca = (
-        pl.read_parquet(interim_dir / "compustat_annual.parquet")
-        .filter(
-            col("permno").is_not_null()
-            & col("fyear").is_not_null()
-            & col("fyr").is_not_null()
-            & (col("fyr") > 0)
-            & (col("fyear") > 0)
-            & col("at").is_not_null()
-            & (col("at") > 0)
-            & col("act").is_not_null()
-            & col("che").is_not_null()
-            & col("lct").is_not_null()
-            & col("dlc").is_not_null()
-            & col("dp").is_not_null()
-        )
-        .select("permno", "gvkey", "datadate", "act", "at", "che", "lct", "dlc", "dp")
-        .join(
-            _mp_load_funda(raw_dir).select("gvkey", "datadate", "txp"),
-            on=["gvkey", "datadate"],
-            how="left",
-        )
-        .filter(col("txp").is_not_null())
-        .sort(["permno", "datadate", "gvkey"])
-        .unique(subset=["permno", "datadate"], keep="first", maintain_order=True)
+        pl.scan_parquet(jkp_interim_dir / "acc_std_ann.parquet")
+        .sort("gvkey", "curcd", "datadate")
+        .with_columns(count=col("gvkey").cum_count().over(["gvkey", "curcd"]))
         .with_columns(
-            col(c).shift(1).over("permno").alias(f"lag_{c}")
-            for c in ("act", "che", "lct", "dlc", "txp", "at")
+            accrual_adj=pl.when(reported).then(scale_to_avgassets("acc_x", "accrual_adj"))
         )
-        .with_columns(
-            accrual_adj=(
-                2
-                * (
-                    (col("act") - col("lag_act"))
-                    - (col("che") - col("lag_che"))
-                    - (col("lct") - col("lag_lct"))
-                    + (col("dlc") - col("lag_dlc"))
-                    + (col("txp") - col("lag_txp"))
-                    - col("dp")
-                )
-                / (col("at") + col("lag_at"))
-            )
-        )
+        .filter(col("source").is_not_null() & col("accrual_adj").is_not_null())
+        .select("gvkey", "curcd", "datadate", "accrual_adj", eom=col("datadate").dt.month_end())
+        .join(_mp_world_msf_link(jkp_interim_dir), on=["gvkey", "eom"])
+        .sort("permno", "datadate", col("curcd") != "USD")
+        .unique(["permno", "datadate"], keep="first", maintain_order=True)
         .select("permno", "datadate", "accrual_adj")
+        .collect()
     )
     out = _mp_expand_to_crsp_window(ca, "accrual_adj", interim_dir)
     out.write_parquet(interim_dir / "accrual_adj.parquet")
@@ -8722,11 +8727,11 @@ def _mp_compute_anomalies(
 ) -> dict[str, pl.DataFrame]:
     """US SY anomalies (incl. CHS DISTRESS) from the crsp_monthly, crsp_daily and
     compustat_annual/quarterly parquets in interim_dir, one parquet each there;
-    MOMENTUM and COMPOSITE_ISSUE from jkp's world_data_prelim, GP_ADJ, OSCORE,
+    MOMENTUM and COMPOSITE_ISSUE from jkp's world_data_prelim, ACCRUAL_ADJ, GP_ADJ, OSCORE,
     ASSET_GROWTH, INVASSET and NOA from jkp's acc_std_ann and ROA from jkp's acc_std_qtr in
     jkp_interim_dir.
     Returns the DISTRESS cross-sectional references used (_mp_compute_distress)."""
-    _mp_compute_accrual(raw_dir, interim_dir)
+    _mp_compute_accrual(interim_dir, jkp_interim_dir)
     _mp_compute_gross_profit(interim_dir, jkp_interim_dir)
     _mp_compute_oscore(interim_dir, jkp_interim_dir)
     _mp_compute_nsi(raw_dir, interim_dir)
@@ -10767,6 +10772,7 @@ def acc_chars_list():
         # Accruals
         "oaccruals_at",
         "oaccruals_ni",
+        "accruals_avgat",
         "taccruals_at",
         "taccruals_ni",
         "noa_at",

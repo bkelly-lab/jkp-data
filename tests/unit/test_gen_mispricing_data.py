@@ -4,7 +4,7 @@ Unit tests for Stambaugh-Yuan mispricing builder helpers in aux_functions.py.
 Covers helpers in the range ~7000-9456:
   - _mp_truncate_thin, _mp_filter_full_buckets
   - _mp_add_leg_score
-  - Per-anomaly computations: accrual, gross_profit, oscore, nsi, ag_inv_noa,
+  - Per-anomaly computations: accrual (jkp), gross_profit, oscore, nsi, ag_inv_noa,
     momentum, composite_issue, roa
   - CHS DISTRESS chain: market_inputs, book_equity_mb, quarterly_inputs,
     nimtaavg, exretavg, sigma, final_score
@@ -37,6 +37,7 @@ from jkp.data.aux_functions import (
     _mp_add_leg_score,
     _mp_anomaly_pct_panel,
     _mp_build_comp_us_inputs,
+    _mp_compute_accrual,
     _mp_compute_ag_inv_noa,
     _mp_compute_composite_issue,
     _mp_compute_gross_profit,
@@ -366,132 +367,72 @@ class TestMpAddLegScore:
 
 
 # ===========================================================================
-# TestAccrualFormula
+# TestAccrualJkp
 # ===========================================================================
 
 
-class TestAccrualFormula:
-    """Tests for the accrual_adj formula: 2*[(ΔACT-ΔCHE)-(ΔLCT-ΔDLC+ΔTX)-DP]/(AT+lag_AT)."""
+class TestAccrualJkp:
+    """US ACCRUAL_ADJ = jkp's acc_x over the average of at_x now and 12 months earlier on
+    jkp's monthly grid, months 5-16, kept only when SY's items are reported in both years.
+    Reports at 2009-12 and 2010-12 with at_x 100 and 140 and acc_x 6 in 2010-12, so the
+    value is 6 / 120 = 0.05; gvkey 002000 lacks txp in 2009-12: no value."""
 
-    def test_accrual_direct_formula(self, tolerance):
-        """Direct formula check with known values."""
-        # Δact=10, Δche=2, Δlct=3, Δdlc=1, Δtxp=0, dp=4, at=100, lag_at=90
-        d_act = 10.0
-        d_che = 2.0
-        d_lct = 3.0
-        d_dlc = 1.0
-        d_txp = 0.0
-        dp = 4.0
-        at = 100.0
-        lag_at = 90.0
-        # Formula: 2 * ((d_act - d_che) - (d_lct - d_dlc) - d_txp - dp) / (at + lag_at)
-        numerator = (d_act - d_che) - (d_lct - d_dlc) + d_txp - dp
-        expected = 2 * numerator / (at + lag_at)
-        # Compute using Polars expression to test formula fidelity
-        df = pl.DataFrame(
-            {
-                "act": [110.0],
-                "lag_act": [100.0],
-                "che": [12.0],
-                "lag_che": [10.0],
-                "lct": [23.0],
-                "lag_lct": [20.0],
-                "dlc": [6.0],
-                "lag_dlc": [5.0],
-                "txp": [5.0],
-                "lag_txp": [5.0],
-                "dp": [dp],
-                "at": [at],
-                "lag_at": [lag_at],
-            }
-        )
-        computed = df.with_columns(
-            accrual_adj=(
-                2
-                * (
-                    (pl.col("act") - pl.col("lag_act"))
-                    - (pl.col("che") - pl.col("lag_che"))
-                    - (pl.col("lct") - pl.col("lag_lct"))
-                    + (pl.col("dlc") - pl.col("lag_dlc"))
-                    + (pl.col("txp") - pl.col("lag_txp"))
-                    - pl.col("dp")
-                )
-                / (pl.col("at") + pl.col("lag_at"))
-            )
-        )["accrual_adj"][0]
-        np.testing.assert_allclose(computed, expected, **tolerance.TIGHT)
+    PERMNOS = {"001000": 10001, "002000": 10002}
 
-    def test_accrual_null_propagation(self):
-        """Null in any input produces null accrual (standard Polars null propagation)."""
-        df = pl.DataFrame(
-            {
-                "act": [None],
-                "lag_act": [100.0],
-                "che": [10.0],
-                "lag_che": [8.0],
-                "lct": [20.0],
-                "lag_lct": [18.0],
-                "dlc": [5.0],
-                "lag_dlc": [4.0],
-                "txp": [2.0],
-                "lag_txp": [2.0],
-                "dp": [3.0],
-                "at": [100.0],
-                "lag_at": [90.0],
-            }
-        )
-        result = df.with_columns(
-            accrual_adj=(
-                2
-                * (
-                    (pl.col("act") - pl.col("lag_act"))
-                    - (pl.col("che") - pl.col("lag_che"))
-                    - (pl.col("lct") - pl.col("lag_lct"))
-                    + (pl.col("dlc") - pl.col("lag_dlc"))
-                    + (pl.col("txp") - pl.col("lag_txp"))
-                    - pl.col("dp")
+    def _run(self, tmp_path) -> dict[tuple[int, date], float | None]:
+        grid = [_eom(2009, 12 + k) for k in range(13)]
+        rows = []
+        for gvkey in self.PERMNOS:
+            for d in grid:
+                report = d in (grid[0], grid[-1])
+                v = 1.0 if report else None
+                rows.append(
+                    {
+                        "gvkey": gvkey,
+                        "curcd": "USD",
+                        "datadate": d,
+                        "source": "NA" if report else None,
+                        "at_x": {grid[0]: 100.0, grid[-1]: 140.0}.get(d),
+                        "at": {grid[0]: 100.0, grid[-1]: 140.0}.get(d),
+                        "acc_x": 6.0 if d == grid[-1] else None,
+                        "act": v,
+                        "che": v,
+                        "lct": v,
+                        "dlc": v,
+                        "dp": v,
+                        "txp": None if (gvkey == "002000" and d == grid[0]) else v,
+                    }
                 )
-                / (pl.col("at") + pl.col("lag_at"))
-            )
-        )
-        assert result["accrual_adj"][0] is None
+        acc = pl.DataFrame(rows)
+        acc.write_parquet(tmp_path / "acc_std_ann.parquet")
+        acc.filter(pl.col("source").is_not_null()).select(
+            source_crsp=pl.lit(1),
+            gvkey="gvkey",
+            eom="datadate",
+            id=pl.col("gvkey").replace_strict(self.PERMNOS),
+        ).write_parquet(tmp_path / "world_msf.parquet")
+        months = [_eom(2011, m) for m in range(4, 13)] + [_eom(2012, m) for m in range(1, 6)]
+        pl.DataFrame(
+            {
+                "permno": [p for p in self.PERMNOS.values() for _ in months],
+                "eom": months * len(self.PERMNOS),
+            }
+        ).write_parquet(tmp_path / "crsp_monthly.parquet")
+        out = _mp_compute_accrual(tmp_path, tmp_path)
+        return {(p, e): v for p, e, v in out.select("permno", "eom", "accrual_adj").iter_rows()}
 
-    def test_accrual_zero_at_division(self):
-        """When at + lag_at = 0, result is inf or null (division by zero)."""
-        df = pl.DataFrame(
-            {
-                "act": [100.0],
-                "lag_act": [90.0],
-                "che": [10.0],
-                "lag_che": [8.0],
-                "lct": [20.0],
-                "lag_lct": [18.0],
-                "dlc": [5.0],
-                "lag_dlc": [4.0],
-                "txp": [2.0],
-                "lag_txp": [2.0],
-                "dp": [3.0],
-                "at": [0.0],
-                "lag_at": [0.0],
-            }
-        )
-        result = df.with_columns(
-            accrual_adj=(
-                2
-                * (
-                    (pl.col("act") - pl.col("lag_act"))
-                    - (pl.col("che") - pl.col("lag_che"))
-                    - (pl.col("lct") - pl.col("lag_lct"))
-                    + (pl.col("dlc") - pl.col("lag_dlc"))
-                    + (pl.col("txp") - pl.col("lag_txp"))
-                    - pl.col("dp")
-                )
-                / (pl.col("at") + pl.col("lag_at"))
-            )
-        )
-        # Result is inf or NaN — not finite
-        val = result["accrual_adj"][0]
-        assert val is None or (isinstance(val, float) and not math.isfinite(val))
+    def test_known_value_and_window(self, tmp_path, tolerance):
+        vals = self._run(tmp_path)
+        assert vals[(10001, _eom(2011, 4))] is None
+        assert vals[(10001, _eom(2012, 5))] is None
+        live = [vals[(10001, _eom(2011, m))] for m in range(5, 13)] + [
+            vals[(10001, _eom(2012, m))] for m in range(1, 5)
+        ]
+        np.testing.assert_allclose(live, [0.05] * 12, **tolerance.TIGHT)
+
+    def test_missing_sy_item_last_year_has_no_value(self, tmp_path):
+        vals = self._run(tmp_path)
+        assert vals[(10002, _eom(2011, 6))] is None
 
 
 # ===========================================================================
