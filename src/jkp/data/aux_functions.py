@@ -8175,7 +8175,8 @@ def _mp_compute_ag_inv_noa(interim_dir: Path, jkp_interim_dir: Path) -> None:
     formula does, although noa_x uses neither. Last year is the permno's linked report in
     the previous calendar year of datadate, the later one when that year has two, as for
     OSCORE's prior-year ni; a pre-listing year or a gap of more than one calendar year is
-    no lag. On SY's annual timing (months 5-16 after datadate)."""
+    no lag, so each change spans one year (SY take the previous report at any gap). On
+    SY's annual timing (months 5-16 after datadate)."""
     linked = (
         pl.scan_parquet(jkp_interim_dir / "acc_std_ann.parquet")
         .filter(pl.col("source").is_not_null())
