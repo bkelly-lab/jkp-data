@@ -4,7 +4,7 @@ Unit tests for Stambaugh-Yuan mispricing builder helpers in aux_functions.py.
 Covers helpers in the range ~7000-9456:
   - _mp_truncate_thin, _mp_filter_full_buckets
   - _mp_add_leg_score
-  - Per-anomaly computations: accrual, gross_profit, oscore, nsi_noa, ag_inv,
+  - Per-anomaly computations: accrual, gross_profit, oscore, nsi, ag_inv_noa,
     momentum, composite_issue, roa
   - CHS DISTRESS chain: market_inputs, book_equity_mb, quarterly_inputs,
     nimtaavg, exretavg, sigma, final_score
@@ -37,7 +37,7 @@ from jkp.data.aux_functions import (
     _mp_add_leg_score,
     _mp_anomaly_pct_panel,
     _mp_build_comp_us_inputs,
-    _mp_compute_ag_inv,
+    _mp_compute_ag_inv_noa,
     _mp_compute_composite_issue,
     _mp_compute_gross_profit,
     _mp_compute_momentum,
@@ -666,12 +666,12 @@ class TestOscoreFormula:
 
 
 # ===========================================================================
-# TestNsiFormula  (part of _mp_compute_nsi_noa)
+# TestNsiFormula  (part of _mp_compute_nsi)
 # ===========================================================================
 
 
 class TestNsiNoaFormulas:
-    """Tests for the 2 formulas inside _mp_compute_nsi_noa."""
+    """Tests for the NSI formula inside _mp_compute_nsi."""
 
     def test_nsi_log_share_growth(self, tolerance):
         """NSI = log(csho * adjex_c / lag_csho / lag_adjexc)."""
@@ -751,51 +751,11 @@ class TestNsiNoaFormulas:
         )["nsi"][0]
         assert result is None
 
-    def test_noa_formula(self, tolerance):
-        """NOA = [(at - che) - (at - dlc - dltt - mib - pstk - ceq)] / lag_at."""
-        at, che = 200.0, 20.0
-        dlc, dltt, mib, pstk, ceq = 10.0, 40.0, 5.0, 15.0, 60.0
-        lag_at = 180.0
-        operating_assets = at - che
-        operating_liabilities = at - dlc - dltt - mib - pstk - ceq
-        expected = (operating_assets - operating_liabilities) / lag_at
-
-        df = pl.DataFrame(
-            {
-                "at": [at],
-                "che": [che],
-                "dlc": [dlc],
-                "dltt": [dltt],
-                "mib": [mib],
-                "pstk": [pstk],
-                "ceq": [ceq],
-                "lag_at": [lag_at],
-            }
-        )
-        result = df.with_columns(
-            noa=pl.when(pl.col("lag_at") > 0)
-            .then(
-                (
-                    (pl.col("at") - pl.col("che"))
-                    - (
-                        pl.col("at")
-                        - pl.col("dlc")
-                        - pl.col("dltt")
-                        - pl.col("mib")
-                        - pl.col("pstk")
-                        - pl.col("ceq")
-                    )
-                )
-                / pl.col("lag_at")
-            )
-            .otherwise(None)
-        )["noa"][0]
-        np.testing.assert_allclose(result, expected, **tolerance.TIGHT)
-
 
 class TestAgInvJkp:
-    """US ASSET_GROWTH and INVASSET from acc_std_ann, last year = the permno's linked
-    report in the previous calendar year, months 5-16."""
+    """US ASSET_GROWTH, INVASSET and NOA from acc_std_ann, last year = the permno's linked
+    report in the previous calendar year, months 5-16. noa_x = 0.4 at_x and ivao = 2 on
+    every row, so NOA = (0.4 at_x + 2) / last year's at_x."""
 
     # gvkey -> permno; (datadate, curcd, source, at_x, ppeinv_x) per grid row
     ROWS = {
@@ -841,7 +801,9 @@ class TestAgInvJkp:
             schema=["gvkey", "permno", "datadate", "curcd", "source", "at_x", "ppeinv_x"],
             orient="row",
         )
-        acc.drop("permno").write_parquet(tmp_path / "acc_std_ann.parquet")
+        acc.drop("permno").with_columns(noa_x=0.4 * pl.col("at_x"), ivao=pl.lit(2.0)).write_parquet(
+            tmp_path / "acc_std_ann.parquet"
+        )
         unlisted = pl.DataFrame(list(self.UNLISTED), schema=["gvkey", "eom"], orient="row")
         acc.select(source_crsp=pl.lit(1), gvkey="gvkey", eom="datadate", id="permno").unique().join(
             unlisted, on=["gvkey", "eom"], how="anti"
@@ -851,10 +813,10 @@ class TestAgInvJkp:
         pl.DataFrame(
             {"permno": [p for p in permnos for _ in months], "eom": months * len(permnos)}
         ).write_parquet(tmp_path / "crsp_monthly.parquet")
-        _mp_compute_ag_inv(tmp_path, tmp_path)
+        _mp_compute_ag_inv_noa(tmp_path, tmp_path)
         return {
             (name, p, e): v
-            for name in ["asset_growth", "invasset"]
+            for name in ["asset_growth", "invasset", "noa"]
             for p, e, v in pl.read_parquet(tmp_path / f"{name}.parquet")
             .select("permno", "eom", name)
             .iter_rows()
@@ -862,7 +824,7 @@ class TestAgInvJkp:
 
     def test_known_values_window_and_usd_tie(self, tmp_path, tolerance):
         vals = self._run(tmp_path)
-        for name, expected in [("asset_growth", 0.1), ("invasset", 0.15)]:
+        for name, expected in [("asset_growth", 0.1), ("invasset", 0.15), ("noa", 0.46)]:
             assert vals[(name, 10001, _eom(2011, 4))] is None
             assert vals[(name, 10001, _eom(2012, 5))] is None
             live = [vals[(name, 10001, _eom(2011, m))] for m in range(5, 13)] + [

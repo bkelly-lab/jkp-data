@@ -8119,7 +8119,7 @@ def _mp_compute_oscore(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFrame
     return out
 
 
-def _mp_compute_nsi_noa(raw_dir: Path, interim_dir: Path) -> None:
+def _mp_compute_nsi(raw_dir: Path, interim_dir: Path) -> None:
     base = (
         pl.read_parquet(interim_dir / "compustat_annual.parquet")
         .filter(
@@ -8129,19 +8129,7 @@ def _mp_compute_nsi_noa(raw_dir: Path, interim_dir: Path) -> None:
             & (col("fyr") > 0)
             & (col("fyear") > 0)
         )
-        .select(
-            "permno",
-            "gvkey",
-            "datadate",
-            "csho",
-            "at",
-            "che",
-            "dlc",
-            "dltt",
-            "mib",
-            "pstk",
-            "ceq",
-        )
+        .select("permno", "gvkey", "datadate", "csho")
         .join(
             _mp_load_funda(raw_dir).select("gvkey", "datadate", "adjex_c"),
             on=["gvkey", "datadate"],
@@ -8152,9 +8140,7 @@ def _mp_compute_nsi_noa(raw_dir: Path, interim_dir: Path) -> None:
         .with_columns(
             lag_csho=col("csho").shift(1).over("permno"),
             lag_adjexc=col("adjex_c").shift(1).over("permno"),
-            lag_at=col("at").shift(1).over("permno"),
         )
-        .with_columns(col("mib").fill_null(0.0), col("pstk").fill_null(0.0))
         .with_columns(
             nsi=pl.when(
                 col("csho").is_null()
@@ -8170,36 +8156,23 @@ def _mp_compute_nsi_noa(raw_dir: Path, interim_dir: Path) -> None:
             .otherwise(
                 (col("csho") * col("adjex_c") / (col("lag_csho") * col("lag_adjexc"))).log()
             ),
-            noa=pl.when(col("lag_at") > 0)
-            .then(
-                safe_div(
-                    (col("at") - col("che"))
-                    - (
-                        col("at") - col("dlc") - col("dltt") - col("mib") - col("pstk") - col("ceq")
-                    ),
-                    col("lag_at"),
-                    "noa",
-                )
-            )
-            .otherwise(None),
         )
     )
-
-    for src_col, name in [("nsi", "stock_issue"), ("noa", "noa")]:
-        slice_df = base.select("permno", "datadate", col(src_col).alias(name))
-        _mp_expand_to_crsp_window(slice_df, name, interim_dir).write_parquet(
-            interim_dir / f"{name}.parquet"
-        )
+    slice_df = base.select("permno", "datadate", stock_issue="nsi")
+    _mp_expand_to_crsp_window(slice_df, "stock_issue", interim_dir).write_parquet(
+        interim_dir / "stock_issue.parquet"
+    )
 
 
-def _mp_compute_ag_inv(interim_dir: Path, jkp_interim_dir: Path) -> None:
-    """ASSET_GROWTH (at_x over last year's at_x, minus 1) and INVASSET (change in
-    ppeinv_x = ppegt + invt since last year, over last year's at_x) from jkp's acc_std_ann
-    reports linked to permnos through world_msf, USD rows winning a currency tie. Last year
-    is the permno's linked report in the previous calendar year of datadate, the later one
-    when that year has two, as for OSCORE's prior-year ni; a pre-listing year or a gap of
-    more than one calendar year is no lag. On SY's annual timing (months 5-16 after
-    datadate)."""
+def _mp_compute_ag_inv_noa(interim_dir: Path, jkp_interim_dir: Path) -> None:
+    """ASSET_GROWTH (at_x over last year's at_x, minus 1), INVASSET (change in ppeinv_x =
+    ppegt + invt since last year, over last year's at_x) and NOA (noa_x plus ivao, so
+    long-term investments stay in operating assets as in SY, over last year's at_x) from
+    jkp's acc_std_ann reports linked to permnos through world_msf, USD rows winning a
+    currency tie. Last year is the permno's linked report in the previous calendar year of
+    datadate, the later one when that year has two, as for OSCORE's prior-year ni; a
+    pre-listing year or a gap of more than one calendar year is no lag. On SY's annual
+    timing (months 5-16 after datadate)."""
     linked = (
         pl.scan_parquet(jkp_interim_dir / "acc_std_ann.parquet")
         .filter(pl.col("source").is_not_null())
@@ -8209,6 +8182,8 @@ def _mp_compute_ag_inv(interim_dir: Path, jkp_interim_dir: Path) -> None:
             "datadate",
             "at_x",
             "ppeinv_x",
+            "noa_x",
+            "ivao",
             eom=pl.col("datadate").dt.month_end(),
             cyear=pl.col("datadate").dt.year(),
         )
@@ -8227,10 +8202,11 @@ def _mp_compute_ag_inv(interim_dir: Path, jkp_interim_dir: Path) -> None:
             "datadate",
             asset_growth=safe_div("at_x", "at_lag", "asset_growth", 3) - 1,
             invasset=safe_div(pl.col("ppeinv_x") - pl.col("ppeinv_lag"), "at_lag", "invasset", 3),
+            noa=safe_div(pl.col("noa_x") + pl.col("ivao").fill_null(0.0), "at_lag", "noa", 3),
         )
         .collect()
     )
-    for name in ["asset_growth", "invasset"]:
+    for name in ["asset_growth", "invasset", "noa"]:
         _mp_expand_to_crsp_window(
             reports.select("permno", "datadate", name), name, interim_dir
         ).write_parquet(interim_dir / f"{name}.parquet")
@@ -8718,14 +8694,14 @@ def _mp_compute_anomalies(
     """US SY anomalies (incl. CHS DISTRESS) from the crsp_monthly, crsp_daily and
     compustat_annual/quarterly parquets in interim_dir, one parquet each there;
     MOMENTUM and COMPOSITE_ISSUE from jkp's world_data_prelim, GP_ADJ, OSCORE,
-    ASSET_GROWTH and INVASSET from jkp's acc_std_ann and ROA from jkp's acc_std_qtr in
+    ASSET_GROWTH, INVASSET and NOA from jkp's acc_std_ann and ROA from jkp's acc_std_qtr in
     jkp_interim_dir.
     Returns the DISTRESS cross-sectional references used (_mp_compute_distress)."""
     _mp_compute_accrual(raw_dir, interim_dir)
     _mp_compute_gross_profit(interim_dir, jkp_interim_dir)
     _mp_compute_oscore(interim_dir, jkp_interim_dir)
-    _mp_compute_nsi_noa(raw_dir, interim_dir)
-    _mp_compute_ag_inv(interim_dir, jkp_interim_dir)
+    _mp_compute_nsi(raw_dir, interim_dir)
+    _mp_compute_ag_inv_noa(interim_dir, jkp_interim_dir)
     _mp_compute_momentum(interim_dir, jkp_interim_dir)
     _mp_compute_composite_issue(interim_dir, jkp_interim_dir)
     _mp_compute_roa(mp_con, interim_dir, jkp_interim_dir)
