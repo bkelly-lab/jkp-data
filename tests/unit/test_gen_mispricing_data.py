@@ -757,7 +757,7 @@ class TestAgInvJkp:
     report in the previous calendar year, months 5-16. noa_x = 0.4 at_x and ivao = 2 on
     every row, so NOA = (0.4 at_x + 2) / last year's at_x, except for gvkey 003000, whose
     noa_x is null: NOA falls back to SY's -che + dlc + dltt + mib + pstk + ceq = 45 (mib
-    and pstk missing) over last year's at_x."""
+    and pstk missing) over last year's at_x, and gvkey 006000, whose ceq is null: no NOA."""
 
     # gvkey -> permno; (datadate, curcd, source, at_x, ppeinv_x) per grid row
     ROWS = {
@@ -788,6 +788,11 @@ class TestAgInvJkp:
             ((2008, 12), "USD", "NA", 100.0, 50.0),
             ((2010, 12), "USD", "NA", 110.0, 65.0),
         ],
+        # ceq missing: no NOA
+        ("006000", 10006): [
+            ((2009, 12), "USD", "NA", 100.0, 50.0),
+            ((2010, 12), "USD", "NA", 110.0, 65.0),
+        ],
     }
     # (gvkey, datadate) grid rows with no world_msf month (stock not yet listed)
     UNLISTED = {("004000", date(2009, 12, 31))}
@@ -811,7 +816,7 @@ class TestAgInvJkp:
             dltt=pl.lit(20.0),
             mib=pl.lit(None, dtype=pl.Float64),
             pstk=pl.lit(None, dtype=pl.Float64),
-            ceq=pl.lit(30.0),
+            ceq=pl.when(pl.col("gvkey") != "006000").then(30.0),
         ).write_parquet(tmp_path / "acc_std_ann.parquet")
         unlisted = pl.DataFrame(list(self.UNLISTED), schema=["gvkey", "eom"], orient="row")
         acc.select(source_crsp=pl.lit(1), gvkey="gvkey", eom="datadate", id="permno").unique().join(
@@ -853,6 +858,13 @@ class TestAgInvJkp:
     def test_noa_falls_back_to_sy_formula_without_noa_x(self, tmp_path, tolerance):
         vals = self._run(tmp_path)
         np.testing.assert_allclose(vals[("noa", 10003, _eom(2011, 6))], 0.45, **tolerance.TIGHT)
+
+    def test_noa_needs_ceq(self, tmp_path, tolerance):
+        vals = self._run(tmp_path)
+        assert vals[("noa", 10006, _eom(2011, 6))] is None
+        np.testing.assert_allclose(
+            vals[("asset_growth", 10006, _eom(2011, 6))], 0.1, **tolerance.TIGHT
+        )
 
     @pytest.mark.parametrize("permno", [10002, 10004, 10005])
     def test_zero_unlisted_or_gapped_lag_has_no_value(self, tmp_path, permno):
