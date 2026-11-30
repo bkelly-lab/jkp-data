@@ -8169,7 +8169,9 @@ def _mp_compute_ag_inv_noa(interim_dir: Path, jkp_interim_dir: Path) -> None:
     ppegt + invt since last year, over last year's at_x) and NOA (noa_x plus ivao, so
     long-term investments stay in operating assets as in SY, over last year's at_x) from
     jkp's acc_std_ann reports linked to permnos through world_msf, USD rows winning a
-    currency tie. Last year is the permno's linked report in the previous calendar year of
+    currency tie. noa_x is null whenever ca_x or cl_x is, although both cancel out of it;
+    NOA then falls back to SY's formula on the same report, (at_x - che) - (at_x - dlc -
+    dltt - mib - pstk - ceq), missing mib and pstk as zero. Last year is the permno's linked report in the previous calendar year of
     datadate, the later one when that year has two, as for OSCORE's prior-year ni; a
     pre-listing year or a gap of more than one calendar year is no lag. On SY's annual
     timing (months 5-16 after datadate)."""
@@ -8184,6 +8186,12 @@ def _mp_compute_ag_inv_noa(interim_dir: Path, jkp_interim_dir: Path) -> None:
             "ppeinv_x",
             "noa_x",
             "ivao",
+            "che",
+            "dlc",
+            "dltt",
+            "mib",
+            "pstk",
+            "ceq",
             eom=pl.col("datadate").dt.month_end(),
             cyear=pl.col("datadate").dt.year(),
         )
@@ -8202,7 +8210,24 @@ def _mp_compute_ag_inv_noa(interim_dir: Path, jkp_interim_dir: Path) -> None:
             "datadate",
             asset_growth=safe_div("at_x", "at_lag", "asset_growth", 3) - 1,
             invasset=safe_div(pl.col("ppeinv_x") - pl.col("ppeinv_lag"), "at_lag", "invasset", 3),
-            noa=safe_div(pl.col("noa_x") + pl.col("ivao").fill_null(0.0), "at_lag", "noa", 3),
+            noa=safe_div(
+                pl.coalesce(
+                    pl.col("noa_x") + pl.col("ivao").fill_null(0.0),
+                    pl.col("at_x")
+                    - pl.col("che")
+                    - (
+                        pl.col("at_x")
+                        - pl.col("dlc")
+                        - pl.col("dltt")
+                        - pl.col("mib").fill_null(0.0)
+                        - pl.col("pstk").fill_null(0.0)
+                        - pl.col("ceq")
+                    ),
+                ),
+                "at_lag",
+                "noa",
+                3,
+            ),
         )
         .collect()
     )
