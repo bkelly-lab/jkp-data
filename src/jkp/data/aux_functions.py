@@ -4962,23 +4962,6 @@ def chg_to_avgassets(var):
     return pl.when(c1 & c2).then(num / den).otherwise(fl_none()).alias(new_name)
 
 
-def scale_to_avgassets(var: str, name: str) -> pl.Expr:
-    """
-    Description:
-        var scaled by the average of current and 12-month lagged assets.
-
-    Steps:
-        1) Denominator = (at_x + at_x.shift(12)) / 2.
-        2) Return var / denominator when the denominator > 0 and count > 12.
-
-    Output:
-        Polars expression named `name`.
-    """
-    den = (col("at_x") + col("at_x").shift(12)) / 2
-    c1 = (den > 0) & (col("count") > 12)
-    return pl.when(c1).then(col(var) / den).otherwise(fl_none()).alias(name)
-
-
 def standardized_unexpected(df, var, qtrs, qtrs_min):
     """
     Description:
@@ -6654,7 +6637,7 @@ def create_acc_chars(
                 chg_to_lagassets(i) for i in ["noa_x", "ppeinv_x"]
             ]  # 1yr Change Scaled by Lagged Assets)
             + [chg_to_avgassets(i) for i in ["lnoa_x"]]  # 1yr Change Scaled by Average Assets
-            + [scale_to_avgassets("acc_x", "accruals_avgat")]  # Accruals over Average Assets
+            + [temp_rat_other("acc_x", "at_x", "acc_at")]  # Accruals over Average Assets
             + [var_growth(var_gr="capx", horizon=24)]
         )  # CAPEX growth over 2 years
         .sort(["gvkey", "curcd", "datadate"])
@@ -8021,7 +8004,7 @@ def _mp_rolling_calendar_sum(
 
 
 def _mp_compute_accrual(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFrame:
-    """ACCRUAL_ADJ = jkp's accruals_avgat (acc_x = change in cowc_x + change in txp - dp,
+    """ACCRUAL_ADJ = jkp's acc_at (acc_x = change in cowc_x + change in txp - dp,
     over the average of at_x and at_x 12 months earlier) from jkp's acc_std_ann, where last
     year is the report 12 months earlier on jkp's monthly grid. Kept only when SY's items
     are reported: act, che, lct, dlc and txp this year and 12 months earlier, dp this year,
@@ -8040,7 +8023,7 @@ def _mp_compute_accrual(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFram
         .sort("gvkey", "curcd", "datadate")
         .with_columns(count=col("gvkey").cum_count().over(["gvkey", "curcd"]))
         .with_columns(
-            accrual_adj=pl.when(reported).then(scale_to_avgassets("acc_x", "accrual_adj"))
+            accrual_adj=pl.when(reported).then(temp_rat_other("acc_x", "at_x", "accrual_adj"))
         )
         .filter(col("source").is_not_null() & col("accrual_adj").is_not_null())
         .select("gvkey", "curcd", "datadate", "accrual_adj", eom=col("datadate").dt.month_end())
@@ -10772,7 +10755,7 @@ def acc_chars_list():
         # Accruals
         "oaccruals_at",
         "oaccruals_ni",
-        "accruals_avgat",
+        "acc_at",
         "taccruals_at",
         "taccruals_ni",
         "noa_at",

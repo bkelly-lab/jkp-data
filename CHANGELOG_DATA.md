@@ -5,11 +5,12 @@ This repository ports the original SAS pipeline ([ReplicationCrisis](https://git
 
 ## 30-11-2026
 __Changes__:
-- New characteristic `accruals_avgat`: balance-sheet accruals over the average of total assets now and 12 months earlier. It uses the new helper `acc_x` = yearly change in `cowc_x` + yearly change in `txp` - `dp`, the accruals of Sloan (1996) that Stambaugh and Yuan use.
-- US Stambaugh-Yuan ACCRUAL_ADJ now comes from `accruals_avgat`, kept only when `act`, `che`, `lct`, `dlc` and `txp` are reported this year and 12 months earlier, `dp` this year, and total assets are positive in both years. Before, it was computed with Stambaugh and Yuan's code on their own Compustat extract, with the previous annual report as last year at any gap.
+- New characteristic `acc_at`: balance-sheet accruals over the average of total assets now and 12 months earlier. It uses the new helper `acc_x` = yearly change in `cowc_x` + yearly change in `txp` - `dp`, the accruals of Sloan (1996) that Stambaugh and Yuan use.
+- US Stambaugh-Yuan ACCRUAL_ADJ now comes from `acc_at`, kept only when `act`, `che`, `lct`, `dlc` and `txp` are reported this year and 12 months earlier, `dp` this year, and total assets are positive in both years. Before, it was computed with Stambaugh and Yuan's code on their own Compustat extract, with the previous annual report as last year at any gap.
 
 __Impact__:
-- To be measured.
+- `acc_at` is a new column in the characteristics output.
+- US ACCRUAL_ADJ, 1963-2016: 2,022,308 stock-months with a value, against 1,897,459 before (147,003 new, 22,154 dropped); 99.35% of the stock-months in both are unchanged. US MGMT averages 6.85% a year, against 6.82% before and 6.92% for Stambaugh and Yuan's series; its correlation with their series is 0.9976 (0.9977 before). SMB and PERF are unchanged.
 
 ## 08-11-2026
 __Changes__:
