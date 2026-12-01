@@ -384,7 +384,7 @@ MP_CHS_DECAY = 2.0 ** (-1.0 / 3.0)
 # Direction follows MisprProject's MP_POSITIVE_ANOMALIES convention
 # (those anomalies bucketed descending so "bigger pct = more overpriced").
 MP_WORLD_JKP_CHAR = {
-    "ACCRUAL_ADJ": "oaccruals_at",  # higher accruals -> overpriced (asc)
+    "ACCRUAL_ADJ": "acc_at",  # higher accruals -> overpriced (asc)
     "ASSET_GROWTH": "at_gr1",  # higher growth -> overpriced (asc)
     "GP_ADJ": "gp_at",  # higher GP -> underpriced; flip -> descending sort
     "INVASSET": "ppeinv_gr1a",  # higher invest -> overpriced (asc)
