@@ -8109,10 +8109,10 @@ def _mp_compute_oscore(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFrame
 
 def _mp_compute_nsi(interim_dir: Path, jkp_interim_dir: Path) -> None:
     """STOCK_ISSUE = log(1 + csho_gr1) from jkp's acc_std_ann reports: the change in split-adjusted
-    Compustat shares since the report one fiscal year earlier, missing when either share count is
-    not positive. As in SY's extract, which holds only reports linked to the permno, a permno's
-    first linked report has no value. On SY's annual timing (months 5-16 after datadate). Linked
-    to permnos through world_msf; USD rows win a currency tie."""
+    Compustat shares since the report one fiscal year earlier. As in SY's extract, which holds only
+    reports linked to the permno, a permno's first linked report has no value; on later reports a
+    missing csho_gr1 is 0, as in SY's code. On SY's annual timing (months 5-16 after datadate).
+    Linked to permnos through world_msf; USD rows win a currency tie."""
     ns = (
         pl.scan_parquet(jkp_interim_dir / "acc_std_ann.parquet")
         .filter(col("source").is_not_null())
@@ -8120,8 +8120,14 @@ def _mp_compute_nsi(interim_dir: Path, jkp_interim_dir: Path) -> None:
         .join(_mp_world_msf_link(jkp_interim_dir), on=["gvkey", "eom"])
         .sort("permno", "datadate", col("curcd") != "USD")
         .unique(["permno", "datadate"], keep="first", maintain_order=True)
-        .filter((col("permno").cum_count().over("permno") > 1) & (1 + col("csho_gr1") > 0))
-        .select("permno", "datadate", stock_issue=(1 + col("csho_gr1")).log())
+        .filter(col("permno").cum_count().over("permno") > 1)
+        .select(
+            "permno",
+            "datadate",
+            stock_issue=pl.when(1 + col("csho_gr1") > 0)
+            .then((1 + col("csho_gr1")).log())
+            .otherwise(0.0),
+        )
         .collect()
     )
     _mp_expand_to_crsp_window(ns, "stock_issue", interim_dir).write_parquet(
