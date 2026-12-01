@@ -8107,47 +8107,28 @@ def _mp_compute_oscore(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFrame
     return out
 
 
-def _mp_compute_nsi(raw_dir: Path, interim_dir: Path) -> None:
-    base = (
-        pl.read_parquet(interim_dir / "compustat_annual.parquet")
-        .filter(
-            col("permno").is_not_null()
-            & col("fyear").is_not_null()
-            & col("fyr").is_not_null()
-            & (col("fyr") > 0)
-            & (col("fyear") > 0)
+def _mp_compute_nsi(interim_dir: Path, jkp_interim_dir: Path) -> None:
+    """STOCK_ISSUE = log(1 + csho_gr1) from jkp's acc_std_ann reports: the change in split-adjusted
+    Compustat shares since the report one fiscal year earlier, missing when either share count is
+    not positive. On SY's annual timing (months 5-16 after datadate). Linked to permnos through
+    world_msf; USD rows win a currency tie."""
+    ns = (
+        pl.scan_parquet(jkp_interim_dir / "acc_std_ann.parquet")
+        .filter(col("source").is_not_null() & (1 + col("csho_gr1") > 0))
+        .select(
+            "gvkey",
+            "curcd",
+            "datadate",
+            stock_issue=(1 + col("csho_gr1")).log(),
+            eom=col("datadate").dt.month_end(),
         )
-        .select("permno", "gvkey", "datadate", "csho")
-        .join(
-            _mp_load_funda(raw_dir).select("gvkey", "datadate", "adjex_c"),
-            on=["gvkey", "datadate"],
-            how="left",
-        )
-        .sort(["permno", "datadate", "gvkey"])
-        .unique(subset=["permno", "datadate"], keep="first", maintain_order=True)
-        .with_columns(
-            lag_csho=col("csho").shift(1).over("permno"),
-            lag_adjexc=col("adjex_c").shift(1).over("permno"),
-        )
-        .with_columns(
-            nsi=pl.when(
-                col("csho").is_null()
-                | (col("csho") == 0)
-                | col("adjex_c").is_null()
-                | (col("adjex_c") == 0)
-                | (col("lag_csho") == 0)
-                | (col("lag_adjexc") == 0)
-            )
-            .then(0.0)
-            .when(col("lag_csho").is_null() | col("lag_adjexc").is_null())
-            .then(None)
-            .otherwise(
-                (col("csho") * col("adjex_c") / (col("lag_csho") * col("lag_adjexc"))).log()
-            ),
-        )
+        .join(_mp_world_msf_link(jkp_interim_dir), on=["gvkey", "eom"])
+        .sort("permno", "datadate", col("curcd") != "USD")
+        .unique(["permno", "datadate"], keep="first", maintain_order=True)
+        .select("permno", "datadate", "stock_issue")
+        .collect()
     )
-    slice_df = base.select("permno", "datadate", stock_issue="nsi")
-    _mp_expand_to_crsp_window(slice_df, "stock_issue", interim_dir).write_parquet(
+    _mp_expand_to_crsp_window(ns, "stock_issue", interim_dir).write_parquet(
         interim_dir / "stock_issue.parquet"
     )
 
@@ -8717,7 +8698,7 @@ def _mp_compute_anomalies(
     _mp_compute_accrual(interim_dir, jkp_interim_dir)
     _mp_compute_gross_profit(interim_dir, jkp_interim_dir)
     _mp_compute_oscore(interim_dir, jkp_interim_dir)
-    _mp_compute_nsi(raw_dir, interim_dir)
+    _mp_compute_nsi(interim_dir, jkp_interim_dir)
     _mp_compute_ag_inv_noa(interim_dir, jkp_interim_dir)
     _mp_compute_momentum(interim_dir, jkp_interim_dir)
     _mp_compute_composite_issue(interim_dir, jkp_interim_dir)
