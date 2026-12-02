@@ -7800,7 +7800,7 @@ def _mp_load_funda(raw_dir: Path) -> pl.DataFrame:
     numeric = [
         "act", "at", "ceq", "che", "cogs", "csho", "dlc", "dltt", "dp", "ib",
         "invt", "lct", "lt", "mib", "oancf", "ppegt", "pstk", "sale", "seq",
-        "txditc", "xint", "prcc_f", "adjex_c", "revt", "ni", "pi", "txp",
+        "txditc", "xint", "prcc_f", "revt", "ni", "pi", "txp",
     ]  # fmt: skip
     df = pl.read_parquet(raw_dir / "comp_funda.parquet").filter(_compustat_na_filter())
     return df.with_columns(
@@ -8158,47 +8158,24 @@ def _mp_compute_oscore(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFrame
     return out
 
 
-def _mp_compute_nsi(raw_dir: Path, interim_dir: Path) -> None:
-    base = (
-        pl.read_parquet(interim_dir / "compustat_annual.parquet")
-        .filter(
-            col("permno").is_not_null()
-            & col("fyear").is_not_null()
-            & col("fyr").is_not_null()
-            & (col("fyr") > 0)
-            & (col("fyear") > 0)
-        )
-        .select("permno", "gvkey", "datadate", "csho")
-        .join(
-            _mp_load_funda(raw_dir).select("gvkey", "datadate", "adjex_c"),
-            on=["gvkey", "datadate"],
-            how="left",
-        )
-        .sort(["permno", "datadate", "gvkey"])
-        .unique(subset=["permno", "datadate"], keep="first", maintain_order=True)
-        .with_columns(
-            lag_csho=col("csho").shift(1).over("permno"),
-            lag_adjexc=col("adjex_c").shift(1).over("permno"),
-        )
-        .with_columns(
-            nsi=pl.when(
-                col("csho").is_null()
-                | (col("csho") == 0)
-                | col("adjex_c").is_null()
-                | (col("adjex_c") == 0)
-                | (col("lag_csho") == 0)
-                | (col("lag_adjexc") == 0)
-            )
-            .then(0.0)
-            .when(col("lag_csho").is_null() | col("lag_adjexc").is_null())
-            .then(None)
-            .otherwise(
-                (col("csho") * col("adjex_c") / (col("lag_csho") * col("lag_adjexc"))).log()
-            ),
-        )
+def _mp_compute_nsi(interim_dir: Path, jkp_interim_dir: Path) -> None:
+    """STOCK_ISSUE = log(1 + ncsho_gr1) from jkp's acc_std_ann reports: the change in Compustat
+    shares, adjusted with SY's adjex_c, since the report one fiscal year earlier. SY's extract
+    holds only reports linked to the permno, so a permno's first linked report has no value;
+    otherwise missing where ncsho_gr1 is missing. On SY's annual timing (months 5-16 after
+    datadate). Linked to permnos through world_msf; USD rows win a currency tie."""
+    ns = (
+        pl.scan_parquet(jkp_interim_dir / "acc_std_ann.parquet")
+        .filter(col("source").is_not_null())
+        .select("gvkey", "curcd", "datadate", "ncsho_gr1", eom=col("datadate").dt.month_end())
+        .join(_mp_world_msf_link(jkp_interim_dir), on=["gvkey", "eom"])
+        .sort("permno", "datadate", col("curcd") != "USD")
+        .unique(["permno", "datadate"], keep="first", maintain_order=True)
+        .filter((col("permno").cum_count().over("permno") > 1) & (1 + col("ncsho_gr1") > 0))
+        .select("permno", "datadate", stock_issue=(1 + col("ncsho_gr1")).log())
+        .collect()
     )
-    slice_df = base.select("permno", "datadate", stock_issue="nsi")
-    _mp_expand_to_crsp_window(slice_df, "stock_issue", interim_dir).write_parquet(
+    _mp_expand_to_crsp_window(ns, "stock_issue", interim_dir).write_parquet(
         interim_dir / "stock_issue.parquet"
     )
 
@@ -8762,13 +8739,13 @@ def _mp_compute_anomalies(
     """US SY anomalies (incl. CHS DISTRESS) from the crsp_monthly, crsp_daily and
     compustat_annual/quarterly parquets in interim_dir, one parquet each there;
     MOMENTUM and COMPOSITE_ISSUE from jkp's world_data_prelim, ACCRUAL_ADJ, GP_ADJ, OSCORE,
-    ASSET_GROWTH, INVASSET and NOA from jkp's acc_std_ann and ROA from jkp's acc_std_qtr in
+    STOCK_ISSUE, ASSET_GROWTH, INVASSET and NOA from jkp's acc_std_ann and ROA from jkp's acc_std_qtr in
     jkp_interim_dir.
     Returns the DISTRESS cross-sectional references used (_mp_compute_distress)."""
     _mp_compute_accrual(interim_dir, jkp_interim_dir)
     _mp_compute_gross_profit(interim_dir, jkp_interim_dir)
     _mp_compute_oscore(interim_dir, jkp_interim_dir)
-    _mp_compute_nsi(raw_dir, interim_dir)
+    _mp_compute_nsi(interim_dir, jkp_interim_dir)
     _mp_compute_ag_inv_noa(interim_dir, jkp_interim_dir)
     _mp_compute_momentum(interim_dir, jkp_interim_dir)
     _mp_compute_composite_issue(interim_dir, jkp_interim_dir)

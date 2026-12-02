@@ -42,6 +42,7 @@ from jkp.data.aux_functions import (
     _mp_compute_composite_issue,
     _mp_compute_gross_profit,
     _mp_compute_momentum,
+    _mp_compute_nsi,
     _mp_compute_oscore,
     _mp_compute_roa,
     _mp_daily_vw_returns,
@@ -607,90 +608,63 @@ class TestOscoreFormula:
 
 
 # ===========================================================================
-# TestNsiFormula  (part of _mp_compute_nsi)
+# TestNsiJkp
 # ===========================================================================
 
 
-class TestNsiNoaFormulas:
-    """Tests for the NSI formula inside _mp_compute_nsi."""
+class TestNsiJkp:
+    """US STOCK_ISSUE = log(1 + ncsho_gr1) from acc_std_ann reports, months 5-16. Permno
+    10001 has reports at 2009-12 (ncsho_gr1 0.5, its first linked report: no value) and
+    2010-12 (0.1: log 1.1); permno 10002's 2010-12 ncsho_gr1 is missing: no value, not 0."""
 
-    def test_nsi_log_share_growth(self, tolerance):
-        """NSI = log(csho * adjex_c / lag_csho / lag_adjexc)."""
-        df = pl.DataFrame(
+    PERMNOS = {"001000": 10001, "002000": 10002}
+
+    def _run(self, tmp_path) -> dict[tuple[int, date], float | None]:
+        d0, d1 = _eom(2009, 12), _eom(2010, 12)
+        acc = pl.DataFrame(
             {
-                "csho": [110.0],
-                "adjex_c": [1.0],
-                "lag_csho": [100.0],
-                "lag_adjexc": [1.0],
+                "gvkey": ["001000", "001000", "002000", "002000"],
+                "curcd": ["USD"] * 4,
+                "datadate": [d0, d1, d0, d1],
+                "source": ["NA"] * 4,
+                "ncsho_gr1": [0.5, 0.1, 0.2, None],
             }
         )
-        result = df.with_columns(
-            nsi=(
-                pl.col("csho") * pl.col("adjex_c") / (pl.col("lag_csho") * pl.col("lag_adjexc"))
-            ).log()
-        )["nsi"][0]
-        expected = math.log(1.1)
-        np.testing.assert_allclose(result, expected, **tolerance.TIGHT)
-
-    def test_nsi_zero_shares_returns_zero(self):
-        """csho=0 → nsi=0.0 (guard branch)."""
-        df = pl.DataFrame(
+        acc.write_parquet(tmp_path / "acc_std_ann.parquet")
+        acc.select(
+            source_crsp=pl.lit(1),
+            gvkey="gvkey",
+            eom="datadate",
+            id=pl.col("gvkey").replace_strict(self.PERMNOS),
+        ).write_parquet(tmp_path / "world_msf.parquet")
+        months = [_eom(y, m) for y in (2010, 2011, 2012) for m in range(1, 13)]
+        pl.DataFrame(
             {
-                "csho": [0.0],
-                "adjex_c": [1.0],
-                "lag_csho": [100.0],
-                "lag_adjexc": [1.0],
+                "permno": [p for p in self.PERMNOS.values() for _ in months],
+                "eom": months * len(self.PERMNOS),
             }
-        )
-        result = df.with_columns(
-            nsi=pl.when(
-                pl.col("csho").is_null()
-                | (pl.col("csho") == 0)
-                | pl.col("adjex_c").is_null()
-                | (pl.col("adjex_c") == 0)
-                | (pl.col("lag_csho") == 0)
-                | (pl.col("lag_adjexc") == 0)
-            )
-            .then(0.0)
-            .when(pl.col("lag_csho").is_null() | pl.col("lag_adjexc").is_null())
-            .then(None)
-            .otherwise(
-                (
-                    pl.col("csho") * pl.col("adjex_c") / (pl.col("lag_csho") * pl.col("lag_adjexc"))
-                ).log()
-            )
-        )["nsi"][0]
-        assert result == 0.0
+        ).write_parquet(tmp_path / "crsp_monthly.parquet")
+        _mp_compute_nsi(tmp_path, tmp_path)
+        out = pl.read_parquet(tmp_path / "stock_issue.parquet")
+        return {(p, e): v for p, e, v in out.select("permno", "eom", "stock_issue").iter_rows()}
 
-    def test_nsi_null_lag_returns_none(self):
-        """lag_csho=null → nsi=None (missing lag branch)."""
-        df = pl.DataFrame(
-            {
-                "csho": [100.0],
-                "adjex_c": [1.0],
-                "lag_csho": [None],
-                "lag_adjexc": [1.0],
-            }
-        )
-        result = df.with_columns(
-            nsi=pl.when(
-                pl.col("csho").is_null()
-                | (pl.col("csho") == 0)
-                | pl.col("adjex_c").is_null()
-                | (pl.col("adjex_c") == 0)
-                | (pl.col("lag_csho") == 0)
-                | (pl.col("lag_adjexc") == 0)
-            )
-            .then(0.0)
-            .when(pl.col("lag_csho").is_null() | pl.col("lag_adjexc").is_null())
-            .then(None)
-            .otherwise(
-                (
-                    pl.col("csho") * pl.col("adjex_c") / (pl.col("lag_csho") * pl.col("lag_adjexc"))
-                ).log()
-            )
-        )["nsi"][0]
-        assert result is None
+    def test_known_value_and_window(self, tmp_path, tolerance):
+        vals = self._run(tmp_path)
+        assert vals.get((10001, _eom(2011, 4))) is None
+        assert vals.get((10001, _eom(2012, 5))) is None
+        live = [vals[(10001, _eom(2011, m))] for m in range(5, 13)] + [
+            vals[(10001, _eom(2012, m))] for m in range(1, 5)
+        ]
+        np.testing.assert_allclose(live, [np.log(1.1)] * 12, **tolerance.TIGHT)
+
+    def test_first_linked_report_has_no_value(self, tmp_path):
+        vals = self._run(tmp_path)
+        assert vals.get((10001, _eom(2010, 6))) is None
+        assert vals.get((10002, _eom(2010, 6))) is None
+
+    def test_missing_ncsho_gr1_is_not_filled(self, tmp_path):
+        vals = self._run(tmp_path)
+        assert vals.get((10002, _eom(2011, 6))) is None
 
 
 class TestAgInvJkp:
