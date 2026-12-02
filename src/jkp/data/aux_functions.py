@@ -8259,19 +8259,22 @@ def _mp_compute_ag_inv_noa(interim_dir: Path, jkp_interim_dir: Path) -> None:
 
 def _mp_compute_momentum(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFrame:
     """MOMENTUM(t) = jkp's ret_12_1 at t-1, the compound return over t-12..t-2, as in
-    the world branch (_mp_world_compute_momentum). Kept only when all 11 months of the
-    window have a return: ret_12_1 counts a missing month as a zero return. A return
-    spanning a gap (ret_lag_dif != 1) counts as missing. Keyed onto interim_dir's
-    crsp_monthly, whose permno column holds the jkp id."""
+    the world branch (_mp_world_compute_momentum), from jkp's market_chars_m. Kept only
+    when all 11 months of the window have a return in jkp's world_msf: ret_12_1 counts a
+    missing month as a zero return. A return spanning a gap (ret_lag_dif != 1) counts as
+    missing. Keyed onto interim_dir's crsp_monthly, whose permno column holds the jkp id."""
     src = (
-        pl.scan_parquet(jkp_interim_dir / "world_data_prelim.parquet")
+        pl.scan_parquet(jkp_interim_dir / "world_msf.parquet")
         .filter(col("excntry") == US_EXCNTRY)
-        .select(
-            col("id").cast(pl.Int64).alias("permno"),
-            "eom",
-            "ret_12_1",
-            ret=pl.when(col("ret_lag_dif") == 1).then(col("ret")),
+        .select("id", "eom", ret=pl.when(col("ret_lag_dif") == 1).then(col("ret")))
+        .join(
+            pl.scan_parquet(jkp_interim_dir / "market_chars_m.parquet").select(
+                "id", "eom", "ret_12_1"
+            ),
+            on=["id", "eom"],
+            how="left",
         )
+        .select(col("id").cast(pl.Int64).alias("permno"), "eom", "ret_12_1", "ret")
         .collect()
     )
     # r is non-null only when all 11 returns over [s-11, s-1] are present
@@ -8293,12 +8296,20 @@ def _mp_compute_momentum(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFra
 
 
 def _mp_compute_composite_issue(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFrame:
-    """COMPOSITE_ISSUE(t) = -eqnpo_12m at t-5 from jkp's world_data_prelim (12-month
-    growth in market equity minus the 12-month log return), as in the world branch.
-    Keyed onto interim_dir's crsp_monthly, whose permno column holds the jkp id."""
+    """COMPOSITE_ISSUE(t) = -eqnpo_12m at t-5 from jkp's market_chars_m (12-month growth
+    in market equity minus the 12-month log return), as in the world branch; US stocks
+    of jkp's world_msf only. Keyed onto interim_dir's crsp_monthly, whose permno column
+    holds the jkp id."""
     src = (
-        pl.scan_parquet(jkp_interim_dir / "world_data_prelim.parquet")
+        pl.scan_parquet(jkp_interim_dir / "world_msf.parquet")
         .filter(col("excntry") == US_EXCNTRY)
+        .select("id", "eom")
+        .join(
+            pl.scan_parquet(jkp_interim_dir / "market_chars_m.parquet").select(
+                "id", "eom", "eqnpo_12m"
+            ),
+            on=["id", "eom"],
+        )
         .select(
             col("id").cast(pl.Int64).alias("permno"),
             col("eom").alias("eom_src"),
@@ -8738,7 +8749,7 @@ def _mp_compute_anomalies(
 ) -> dict[str, pl.DataFrame]:
     """US SY anomalies (incl. CHS DISTRESS) from the crsp_monthly, crsp_daily and
     compustat_annual/quarterly parquets in interim_dir, one parquet each there;
-    MOMENTUM and COMPOSITE_ISSUE from jkp's world_data_prelim, ACCRUAL_ADJ, GP_ADJ, OSCORE,
+    MOMENTUM and COMPOSITE_ISSUE from jkp's market_chars_m and world_msf, ACCRUAL_ADJ, GP_ADJ, OSCORE,
     STOCK_ISSUE, ASSET_GROWTH, INVASSET and NOA from jkp's acc_std_ann and ROA from jkp's acc_std_qtr in
     jkp_interim_dir.
     Returns the DISTRESS cross-sectional references used (_mp_compute_distress)."""

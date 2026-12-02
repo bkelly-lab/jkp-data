@@ -950,7 +950,8 @@ class TestRollingCalendarSum:
 
 
 class TestMomentumFormula:
-    """US momentum: jkp's ret_12_1 at t-1, kept only with all 11 window returns."""
+    """US momentum: jkp's ret_12_1 (market_chars_m) at t-1, kept only with all 11 window
+    returns in world_msf."""
 
     def _run(self, tmp_path, rets: list[float | None], lag_dif: list[int]) -> pl.DataFrame:
         # 14 months for one security; ret_12_1 at month 13 covers months 2..12
@@ -965,10 +966,13 @@ class TestMomentumFormula:
                 "eom": eoms,
                 "ret": rets,
                 "ret_lag_dif": lag_dif,
-                "ret_12_1": ret_12_1,
             },
-            schema_overrides={"ret": pl.Float64, "ret_12_1": pl.Float64},
-        ).write_parquet(tmp_path / "world_data_prelim.parquet")
+            schema_overrides={"ret": pl.Float64},
+        ).write_parquet(tmp_path / "world_msf.parquet")
+        pl.DataFrame(
+            {"id": [10001] * 14, "eom": eoms, "ret_12_1": ret_12_1},
+            schema_overrides={"ret_12_1": pl.Float64},
+        ).write_parquet(tmp_path / "market_chars_m.parquet")
         pl.DataFrame({"permno": [10001] * 14, "eom": eoms}).write_parquet(
             tmp_path / "crsp_monthly.parquet"
         )
@@ -1000,7 +1004,7 @@ class TestMomentumFormula:
 
 
 class TestCompositeIssueFormula:
-    """US COMPOSITE_ISSUE: -eqnpo_12m from world_data_prelim at t-5."""
+    """US COMPOSITE_ISSUE: -eqnpo_12m from market_chars_m at t-5, US stocks of world_msf."""
 
     def test_value_from_five_months_earlier(self, tmp_path, tolerance):
         eoms = [_eom(2020, m) for m in range(1, 9)]
@@ -1010,9 +1014,11 @@ class TestCompositeIssueFormula:
                 "id": [10001] * 8 + [20001],
                 "excntry": ["USA"] * 8 + ["GBR"],
                 "eom": eoms + [eoms[0]],
-                "eqnpo_12m": eqnpo + [9.0],
             }
-        ).write_parquet(tmp_path / "world_data_prelim.parquet")
+        ).write_parquet(tmp_path / "world_msf.parquet")
+        pl.DataFrame(
+            {"id": [10001] * 8 + [20001], "eom": eoms + [eoms[0]], "eqnpo_12m": eqnpo + [9.0]}
+        ).write_parquet(tmp_path / "market_chars_m.parquet")
         pl.DataFrame({"permno": [10001] * 8 + [20001], "eom": eoms + [eoms[5]]}).write_parquet(
             tmp_path / "crsp_monthly.parquet"
         )
