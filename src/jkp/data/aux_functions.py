@@ -8667,6 +8667,7 @@ def _mp_compute_distress(
     mp_con: duckdb.DuckDBPyConnection,
     raw_dir: Path,
     interim_dir: Path,
+    jkp_interim_dir: Path,
     refs: dict[str, pl.DataFrame] | None = None,
 ) -> dict[str, pl.DataFrame]:
     """Writes distress.parquet (CHS DISTRESS on the crsp_monthly keys).
@@ -8686,7 +8687,21 @@ def _mp_compute_distress(
         .with_columns(eom=col("caldt").dt.month_end())
         .select("eom", "totval", "sprtrn")
     )
+    jkp_items = {
+        "niq": col("ni_qtr")
+    }  # experiment: SY quarterly item -> JKP acc_std_qtr expression
     compustat_quarterly = pl.read_parquet(interim_dir / "compustat_quarterly.parquet")
+    if jkp_items:
+        jkp_q = (
+            pl.scan_parquet(jkp_interim_dir / "acc_std_qtr.parquet")
+            .sort("gvkey", "datadate", col("curcd") != "USD")
+            .unique(["gvkey", "datadate"], keep="first", maintain_order=True)
+            .select("gvkey", "datadate", **jkp_items)
+            .collect()
+        )
+        compustat_quarterly = compustat_quarterly.drop(list(jkp_items)).join(
+            jkp_q, on=["gvkey", "datadate"], how="left"
+        )
     cq_base = compustat_quarterly.select(
         "permno",
         "gvkey",
@@ -8761,7 +8776,7 @@ def _mp_compute_anomalies(
     _mp_compute_momentum(interim_dir, jkp_interim_dir)
     _mp_compute_composite_issue(interim_dir, jkp_interim_dir)
     _mp_compute_roa(mp_con, interim_dir, jkp_interim_dir)
-    return _mp_compute_distress(mp_con, raw_dir, interim_dir, distress_refs)
+    return _mp_compute_distress(mp_con, raw_dir, interim_dir, jkp_interim_dir, distress_refs)
 
 
 def _mp_build_comp_us_inputs(raw_dir: Path, interim_dir: Path, out_dir: Path) -> None:
