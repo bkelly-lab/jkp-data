@@ -4089,27 +4089,36 @@ def apply_indfmt_filter(df: pl.LazyFrame, keys: list[str]) -> pl.LazyFrame:
 def add_csho_gr1(df: pl.LazyFrame) -> pl.LazyFrame:
     """
     Description:
-        Add csho_gr1, the one-year growth in split-adjusted shares outstanding (csho_adj), within
-        one source's annual reports. NA and Global count shares in different units for some
-        firms (ADR units vs home-market shares), so the growth is taken before prefer_global
-        combines the two sources. Assumes one report per (gvkey, datadate) in df: the read
-        filters fix the rest of Compustat's key, and Global keeps one format per date.
+        Add csho_gr1 and ncsho_gr1, the one-year growth in split-adjusted shares outstanding,
+        within one source's annual reports. csho_gr1 adjusts with Compustat's ajex (csho_adj),
+        ncsho_gr1 with adjex_c (ncsho_adj), the factor Stambaugh and Yuan (2017) use; Global
+        has no adjex_c, so there ncsho_adj is csho_adj. NA and Global count shares in different
+        units for some firms (ADR units vs home-market shares), so the growth is taken before
+        prefer_global combines the two sources. Assumes one report per (gvkey, datadate) in df:
+        the read filters fix the rest of Compustat's key, and Global keeps one format per date.
 
     Steps:
         1) Sort by [gvkey, datadate]; the previous report is used only if its fyear is exactly
            one lower.
-        2) csho_gr1 = csho_adj / previous csho_adj - 1 when both are positive.
-        3) Drop the inputs csho_adj and fyear.
+        2) csho_gr1 = csho_adj / previous csho_adj - 1 when both are positive; ncsho_gr1 the
+           same from ncsho_adj.
+        3) Drop the inputs csho_adj, ncsho_adj and fyear.
 
     Output:
-        df with csho_gr1 in place of csho_adj and fyear.
+        df with csho_gr1 and ncsho_gr1 in place of csho_adj, ncsho_adj and fyear.
     """
     consecutive = pl.col("fyear").diff().over("gvkey") == 1
+    shares = {"csho_gr1": "csho_adj", "ncsho_gr1": "ncsho_adj"}
     return (
         df.sort(["gvkey", "datadate"])
-        .with_columns(csho_lag=pl.when(consecutive).then(pl.col("csho_adj").shift(1).over("gvkey")))
-        .with_columns(csho_gr1=safe_div("csho_adj", "csho_lag", "csho_gr1", 8) - 1)
-        .drop(["csho_adj", "fyear", "csho_lag"])
+        .with_columns(
+            pl.when(consecutive).then(pl.col(adj).shift(1).over("gvkey")).alias(f"{adj}_lag")
+            for adj in shares.values()
+        )
+        .with_columns(
+            (safe_div(adj, f"{adj}_lag", name, 8) - 1).alias(name) for name, adj in shares.items()
+        )
+        .drop(["fyear", *shares.values(), *(f"{adj}_lag" for adj in shares.values())])
     )
 
 
@@ -4192,7 +4201,8 @@ def standardized_accounting_data(
     Steps:
         1) Inspect FUNDQ schemas; define target income/CF/BS/other vars; collect quarterly suffix vars (…q/…y).
         2) Load & filter raw GLOBAL and/or NA (annual/quarterly) via helper; add computed fields (e.g., ni, niq, ppegtq); drop vars as needed; apply INDFMT resolver;
-           add annual csho_gr1 (add_csho_gr1), which needs the same source's previous report.
+           add annual csho_gr1 and ncsho_gr1 (add_csho_gr1), which need the same source's
+           previous report.
         3) If world: concat NA+GLOBAL; where both report the same firm-period (annual: gvkey, datadate;
            quarterly: gvkey, fyr, fyearq, fqtr), keep the GLOBAL row.
         4) If convert_to_usd: join FX and convert listed vars (annual & quarterly).
@@ -4328,8 +4338,10 @@ def standardized_accounting_data(
                 ni=(col("ib") + pl.coalesce("xi", 0) + pl.coalesce("do", 0)).cast(pl.Float64),
                 csho_adj=(pl.col("cshoi") * pl.col("ajexi")).cast(pl.Float64),
             )
+            .with_columns(ncsho_adj=col("csho_adj"))
             .select(
-                ["gvkey", "datadate", "n", "indfmt", "curcd", "source", "ni", "fyear", "csho_adj"]
+                ["gvkey", "datadate", "n", "indfmt", "curcd", "source", "ni", "fyear"]
+                + ["csho_adj", "ncsho_adj"]
                 + [fl_none().alias(i) for i in ["gp", "pstkrv", "pstkl", "itcb", "xad", "txbcof"]]
                 + query_vars
             )
@@ -4401,9 +4413,12 @@ def standardized_accounting_data(
             paths.raw_tables_dir / "comp_funda.parquet", start_date, "NA", 2
         )
         __funda = (
-            funda.with_columns(csho_adj=(pl.col("csho") * pl.col("ajex")).cast(pl.Float64))
+            funda.with_columns(
+                csho_adj=(pl.col("csho") * pl.col("ajex")).cast(pl.Float64),
+                ncsho_adj=(pl.col("csho") * pl.col("adjex_c")).cast(pl.Float64),
+            )
             .select(
-                ["gvkey", "datadate", "n", "curcd", "source", "fyear", "csho_adj"]
+                ["gvkey", "datadate", "n", "curcd", "source", "fyear", "csho_adj", "ncsho_adj"]
                 + [fl_none().alias(i) for i in ["wcapt", "ltdch", "purtshr"]]
                 + query_vars
             )
@@ -4589,6 +4604,7 @@ def standardized_accounting_data(
                     "xlr",
                     "emp",
                     "csho_gr1",
+                    "ncsho_gr1",
                 ]
             ]
         )
