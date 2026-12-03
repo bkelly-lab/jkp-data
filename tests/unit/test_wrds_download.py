@@ -488,77 +488,70 @@ class TestDateRangeSplitting:
         assert "dlycaldt >= '2020-01-01'" in copy_sql
         assert "dlycaldt <= '2025-12-31'" in copy_sql
 
-    def test_balanced_chunks_cover_and_balance(self):
-        from jkp.data.aux_functions import _balanced_year_chunks
-
-        # Increasing rows per year (recent years denser), like the real daily tables.
-        hist = [(y, y - 1924) for y in range(1925, 2026)]
-        end = dt.date(2025, 12, 31)
-        ranges = _balanced_year_chunks(hist, 6, end)
-
-        assert len(ranges) == 6
-        assert ranges[0][0] is None  # unbounded below
-        assert ranges[-1][1] == end  # last bounded by overall end_date
-        # Contiguous and non-overlapping (year boundaries line up).
-        for (_s1, e1), (s2, _e2) in zip(ranges[:-1], ranges[1:], strict=True):
-            assert s2.year == e1.year + 1
-
-        def rows(start, end_):
-            return sum(n for y, n in hist if (start is None or y >= start.year) and y <= end_.year)
-
-        sizes = [rows(s, e) for s, e in ranges]
-        assert sum(sizes) == sum(n for _, n in hist)  # complete coverage, no double count
-        target = sum(sizes) / 6
-        assert max(sizes) <= 1.5 * target  # reasonably balanced
-
-    def test_balanced_chunks_degenerate_cases(self):
-        from jkp.data.aux_functions import _balanced_year_chunks
+    def test_year_chunks_cover_every_year_once(self):
+        from jkp.data.aux_functions import _year_chunks
+        from jkp.data.config import DOWNLOAD_SPLIT_FIRST_YEAR
 
         end = dt.date(2025, 12, 31)
-        assert _balanced_year_chunks([], 6, end) == [(None, end)]
-        assert _balanced_year_chunks([(2025, 100)], 6, end) == [(None, end)]  # single year
-        assert _balanced_year_chunks([(y, 1) for y in range(2000, 2010)], 1, end) == [(None, end)]
+        ranges = _year_chunks(end)
 
-    def test_build_tasks_splits_only_split_tables(self):
+        # One open-start chunk for rows before the first year, then one chunk per year.
+        assert len(ranges) == 1 + (end.year - DOWNLOAD_SPLIT_FIRST_YEAR + 1)
+        assert ranges[0] == (None, dt.date(DOWNLOAD_SPLIT_FIRST_YEAR - 1, 12, 31))
+        assert ranges[-1] == (dt.date(2025, 1, 1), end)
+        for (_s1, e1), (s2, e2) in zip(ranges[:-1], ranges[1:], strict=True):
+            assert s2 == e1 + dt.timedelta(days=1)  # contiguous, no gap or overlap
+            assert s2.year == e2.year  # each chunk is one calendar year
+
+    def test_year_chunks_stop_at_end_date(self):
+        from jkp.data.aux_functions import _year_chunks
+
+        end = dt.date(2025, 6, 30)
+        assert _year_chunks(end)[-1] == (dt.date(2025, 1, 1), end)
+
+    def test_build_tasks_order_longest_first(self):
         from jkp.data.aux_functions import _build_download_tasks
 
         end = dt.date(2025, 12, 31)
-        hist = [(y, 10) for y in range(2010, 2022)]  # 12 equal years
-        tables = ["ff.factors_monthly", "crsp.dsf_v2"]
-        filenames = {
-            "ff.factors_monthly": "/o/ff_factors_monthly.parquet",
-            "crsp.dsf_v2": "/o/crsp_dsf_v2.parquet",
+        tables = ["ff.factors_monthly", "crsp.dsf_v2", "comp.funda", "comp.secd"]
+        filenames = {t: f"/o/{t.replace('.', '_')}.parquet" for t in tables}
+        date_columns = {
+            "crsp.dsf_v2": "dlycaldt",
+            "comp.funda": "datadate",
+            "comp.secd": "datadate",
         }
         tasks, concat_map = _build_download_tasks(
-            tables,
-            filenames,
-            {"crsp.dsf_v2": "dlycaldt"},
-            end,
-            frozenset({"crsp.dsf_v2"}),
-            4,
-            {"crsp.dsf_v2": hist},
+            tables, filenames, date_columns, end, frozenset({"crsp.dsf_v2", "comp.secd"})
         )
 
-        ff = [t for t in tasks if t.table == "ff.factors_monthly"]
-        dsf = [t for t in tasks if t.table == "crsp.dsf_v2"]
-        assert len(ff) == 1 and ff[0].out == filenames["ff.factors_monthly"]
-        assert len(dsf) == 4  # split into 4 chunks
-        assert all(".part" in t.out for t in dsf)
-        assert dsf[0].start_date is None and dsf[-1].end_date == end
-        assert concat_map[filenames["crsp.dsf_v2"]] == [t.out for t in dsf]
+        # 1) whole dated tables, 2) year chunks newest first, 3) undated tables.
+        assert tasks[0].table == "comp.funda" and tasks[0].out == filenames["comp.funda"]
+        assert tasks[-1].table == "ff.factors_monthly"
+        chunks = tasks[1:-1]
+        assert [(t.table, t.end_date) for t in chunks[:2]] == [
+            ("crsp.dsf_v2", end),
+            ("comp.secd", end),
+        ]
+        assert [t.end_date for t in chunks] == sorted((t.end_date for t in chunks), reverse=True)
+        assert chunks[-1].start_date is None  # rows before the first split year go last
 
-    def test_build_tasks_no_split_without_histogram(self):
+        for table in ("crsp.dsf_v2", "comp.secd"):
+            own = [t for t in chunks if t.table == table]
+            assert all(".part" in t.out for t in own)
+            # concat_map lists the chunk files in chronological order.
+            assert concat_map[filenames[table]] == [
+                t.out for t in sorted(own, key=lambda t: t.end_date)
+            ]
+
+    def test_build_tasks_no_split_without_end_date(self):
         from jkp.data.aux_functions import _build_download_tasks
 
-        # No histogram (e.g. end_date was None upstream) -> single whole-table task, no concat.
         tasks, concat_map = _build_download_tasks(
             ["crsp.dsf_v2"],
             {"crsp.dsf_v2": "/o/crsp_dsf_v2.parquet"},
             {"crsp.dsf_v2": "dlycaldt"},
             None,
             frozenset({"crsp.dsf_v2"}),
-            4,
-            {},
         )
         assert len(tasks) == 1
         assert tasks[0].out == "/o/crsp_dsf_v2.parquet"
@@ -587,29 +580,27 @@ class TestDateRangeSplitting:
 
         final = tmp_path / "crsp_dsf_v2.parquet"
         final.write_bytes(b"keep")
-        (tmp_path / "crsp_dsf_v2.part00.parquet").write_bytes(b"x")
-        (tmp_path / "crsp_dsf_v2.part09.parquet").write_bytes(b"x")  # high index from a prior run
+        (tmp_path / "crsp_dsf_v2.part000.parquet").write_bytes(b"x")
+        (tmp_path / "crsp_dsf_v2.part100.parquet").write_bytes(b"x")  # high index from a prior run
         (tmp_path / "crsp_dsf_v2.partial.parquet").write_bytes(b"nope")  # must NOT be swept
-        (tmp_path / "comp_secd.part00.parquet").write_bytes(b"other")  # different table
+        (tmp_path / "comp_secd.part000.parquet").write_bytes(b"other")  # different table
 
         _remove_chunk_parts(str(final))
 
-        assert not (tmp_path / "crsp_dsf_v2.part00.parquet").exists()
-        assert not (tmp_path / "crsp_dsf_v2.part09.parquet").exists()
+        assert not (tmp_path / "crsp_dsf_v2.part000.parquet").exists()
+        assert not (tmp_path / "crsp_dsf_v2.part100.parquet").exists()
         assert final.exists()  # the final (non-part) file is left untouched
-        assert (tmp_path / "crsp_dsf_v2.partial.parquet").exists()  # `part[0-9][0-9]` excludes this
-        assert (tmp_path / "comp_secd.part00.parquet").exists()  # other tables untouched
+        assert (tmp_path / "crsp_dsf_v2.partial.parquet").exists()  # digit-only glob excludes this
+        assert (tmp_path / "comp_secd.part000.parquet").exists()  # other tables untouched
 
     @patch("jkp.data.aux_functions._concat_chunks")
-    @patch("jkp.data.aux_functions._compute_histograms")
     @patch("jkp.data.aux_functions.download_wrds_table_attached")
     def test_parallel_download_aggregates_concat_failures(
-        self, mock_dl, mock_hist, mock_concat, mock_duckdb_multi, test_paths
+        self, mock_dl, mock_concat, mock_duckdb_multi, test_paths
     ):
         """A concat failure surfaces as one aggregated error, not a raw first-failure exception."""
-        from jkp.data.aux_functions import SPLIT_TABLES, download_raw_data_tables
+        from jkp.data.aux_functions import download_raw_data_tables
 
-        mock_hist.return_value = dict.fromkeys(SPLIT_TABLES, [(y, 10) for y in range(2010, 2022)])
         mock_concat.side_effect = RuntimeError("disk full")
 
         with pytest.raises(RuntimeError, match="concatenation"):
@@ -618,17 +609,15 @@ class TestDateRangeSplitting:
             )
 
     @patch("jkp.data.aux_functions._concat_chunks")
-    @patch("jkp.data.aux_functions._compute_histograms")
     @patch("jkp.data.aux_functions.download_wrds_table_attached")
     def test_parallel_download_splits_giant_tables(
-        self, mock_dl, mock_hist, mock_concat, mock_duckdb_multi, test_paths
+        self, mock_dl, mock_concat, mock_duckdb_multi, test_paths
     ):
-        """End-to-end (mocked): with an end_date, the giant tables expand into max_workers chunks."""
-        from jkp.data.aux_functions import SPLIT_TABLES, download_raw_data_tables
+        """End-to-end (mocked): with an end_date, the giant tables expand into one chunk per year."""
+        from jkp.data.aux_functions import SPLIT_TABLES, _year_chunks, download_raw_data_tables
 
-        hist = [(y, 10) for y in range(2010, 2022)]
-        mock_hist.return_value = dict.fromkeys(SPLIT_TABLES, hist)
-
+        end = dt.date(2025, 12, 31)
+        n_chunks = len(_year_chunks(end))
         recorded: list[str] = []
         lock = threading.Lock()
 
@@ -638,63 +627,36 @@ class TestDateRangeSplitting:
 
         mock_dl.side_effect = record
 
-        download_raw_data_tables(
-            test_paths, "user", "pass", end_date=dt.date(2025, 12, 31), max_workers=4
-        )
+        download_raw_data_tables(test_paths, "user", "pass", end_date=end, max_workers=4)
 
         counts = Counter(recorded)
         for split_table in SPLIT_TABLES:
-            assert counts[split_table] == 4, (
-                f"{split_table}: expected 4 chunks, got {counts[split_table]}"
+            assert counts[split_table] == n_chunks, (
+                f"{split_table}: expected {n_chunks} chunks, got {counts[split_table]}"
             )
         assert counts["ff.factors_monthly"] == 1  # non-split table downloaded once
 
-    def test_balanced_chunks_skewed_distribution(self):
-        # One year dwarfs the rest (its count exceeds the per-chunk target): chunks must still
-        # cover everything exactly once with contiguous, non-empty year ranges.
-        from jkp.data.aux_functions import _balanced_year_chunks
-
-        end = dt.date(2025, 12, 31)
-        hist = [(2000, 1), (2001, 1), (2002, 1000), (2003, 1), (2004, 1)]
-        ranges = _balanced_year_chunks(hist, 4, end)
-
-        assert ranges[0][0] is None
-        assert ranges[-1][1] == end
-        for (_s1, e1), (s2, _e2) in zip(ranges[:-1], ranges[1:], strict=True):
-            assert s2.year == e1.year + 1  # contiguous, non-overlapping
-        for s, e in ranges:
-            if s is not None:
-                assert s <= e  # no empty/inverted spans
-
-        def rows(start, end_):
-            return sum(n for y, n in hist if (start is None or y >= start.year) and y <= end_.year)
-
-        assert sum(rows(s, e) for s, e in ranges) == sum(n for _, n in hist)  # complete coverage
-
     @patch("jkp.data.aux_functions._concat_chunks")
-    @patch("jkp.data.aux_functions._compute_histograms")
     @patch("jkp.data.aux_functions.download_wrds_table_attached")
     def test_parallel_download_concatenates_each_split_table(
-        self, mock_dl, mock_hist, mock_concat, mock_duckdb_multi, test_paths
+        self, mock_dl, mock_concat, mock_duckdb_multi, test_paths
     ):
         """The concat_map -> ThreadPoolExecutor wiring invokes _concat_chunks once per split table."""
-        from jkp.data.aux_functions import SPLIT_TABLES, download_raw_data_tables
+        from jkp.data.aux_functions import SPLIT_TABLES, _year_chunks, download_raw_data_tables
 
-        mock_hist.return_value = dict.fromkeys(SPLIT_TABLES, [(y, 10) for y in range(2010, 2022)])
-        download_raw_data_tables(
-            test_paths, "user", "pass", end_date=dt.date(2025, 12, 31), max_workers=4
-        )
+        end = dt.date(2025, 12, 31)
+        download_raw_data_tables(test_paths, "user", "pass", end_date=end, max_workers=4)
 
         assert mock_concat.call_count == len(SPLIT_TABLES)
         for call in mock_concat.call_args_list:
             _final_file, chunk_files = call.args
-            assert len(chunk_files) == 4
-            assert chunk_files == sorted(chunk_files)  # chunks concatenated in part00..part03 order
+            assert len(chunk_files) == len(_year_chunks(end))
+            assert chunk_files == sorted(chunk_files)  # concatenated in part000, part001, ... order
             assert all(".part" in cf for cf in chunk_files)
 
 
 class TestMapInterruptible:
-    """The interrupt-responsive concurrent map used by the histogram and concat phases."""
+    """The interrupt-responsive concurrent map used by the concat phase."""
 
     def test_preserves_order_and_returns_results(self):
         from jkp.data.aux_functions import _map_interruptible
