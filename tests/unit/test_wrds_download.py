@@ -451,7 +451,7 @@ class TestParallelDownload:
 
 
 class TestDateRangeSplitting:
-    """Tests for splitting the giant daily tables into row-balanced date-range chunks."""
+    """Tests for splitting the giant daily tables into one date-range chunk per calendar year."""
 
     def test_date_where_clause(self):
         from jkp.data.aux_functions import _date_where
@@ -508,6 +508,13 @@ class TestDateRangeSplitting:
 
         end = dt.date(2025, 6, 30)
         assert _year_chunks(end)[-1] == (dt.date(2025, 1, 1), end)
+
+    def test_year_chunks_end_date_before_first_year(self):
+        from jkp.data.aux_functions import _year_chunks
+        from jkp.data.config import DOWNLOAD_SPLIT_FIRST_YEAR
+
+        end = dt.date(DOWNLOAD_SPLIT_FIRST_YEAR - 1, 6, 30)
+        assert _year_chunks(end) == [(None, end)]  # no overlap, nothing past end_date
 
     def test_build_tasks_order_longest_first(self):
         from jkp.data.aux_functions import _build_download_tasks
@@ -575,6 +582,30 @@ class TestDateRangeSplitting:
         assert out["a"].to_list() == [1, 2, 3]  # chunk order preserved
         assert not c0.exists() and not c1.exists()  # chunks cleaned up
 
+    def test_concat_chunks_with_empty_chunk(self, tmp_path):
+        """Year chunks with no rows (e.g. comp.secd before 1983) are written by DuckDB COPY as
+        zero-row files; concatenation must keep the schema and the other chunks' rows."""
+        import duckdb
+        import polars as pl
+
+        from jkp.data.aux_functions import _concat_chunks
+
+        c0 = tmp_path / "t.part000.parquet"
+        c1 = tmp_path / "t.part001.parquet"
+        with duckdb.connect() as con:
+            con.execute("CREATE TABLE src AS SELECT 1::BIGINT AS a, DATE '2020-01-02' AS d")
+            con.execute(
+                f"COPY (SELECT * FROM src WHERE d < DATE '1990-01-01') TO '{c0}' (FORMAT PARQUET)"
+            )
+            con.execute(f"COPY (SELECT * FROM src) TO '{c1}' (FORMAT PARQUET)")
+        final = tmp_path / "t.parquet"
+
+        _concat_chunks(str(final), [str(c0), str(c1)])
+
+        out = pl.read_parquet(final)
+        assert out.schema == pl.Schema({"a": pl.Int64, "d": pl.Date})
+        assert out["a"].to_list() == [1]
+
     def test_remove_chunk_parts(self, tmp_path):
         from jkp.data.aux_functions import _remove_chunk_parts
 
@@ -585,8 +616,11 @@ class TestDateRangeSplitting:
         (tmp_path / "crsp_dsf_v2.partial.parquet").write_bytes(b"nope")  # must NOT be swept
         (tmp_path / "comp_secd.part000.parquet").write_bytes(b"other")  # different table
 
+        (tmp_path / "crsp_dsf_v2.part05.parquet").write_bytes(b"x")  # two-digit name, older version
+
         _remove_chunk_parts(str(final))
 
+        assert not (tmp_path / "crsp_dsf_v2.part05.parquet").exists()
         assert not (tmp_path / "crsp_dsf_v2.part000.parquet").exists()
         assert not (tmp_path / "crsp_dsf_v2.part100.parquet").exists()
         assert final.exists()  # the final (non-part) file is left untouched

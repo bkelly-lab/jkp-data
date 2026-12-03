@@ -794,9 +794,12 @@ def _year_chunks(end_date: date) -> list[tuple[date | None, date]]:
     """Inclusive (start, end) date ranges, one per calendar year, covering every row up to end_date.
 
     The first range has no start and holds every row before DOWNLOAD_SPLIT_FIRST_YEAR; each later
-    range is one calendar year, and the last one ends at end_date. Ranges are chronological.
+    range is one calendar year, and the last one ends at end_date. Ranges are chronological. An
+    end_date before DOWNLOAD_SPLIT_FIRST_YEAR gives the single range (None, end_date).
     """
     first = DOWNLOAD_SPLIT_FIRST_YEAR
+    if end_date.year < first:
+        return [(None, end_date)]
     ranges: list[tuple[date | None, date]] = [(None, date(first - 1, 12, 31))]
     ranges += [(date(y, 1, 1), date(y, 12, 31)) for y in range(first, end_date.year)]
     ranges.append((date(end_date.year, 1, 1), end_date))
@@ -813,7 +816,9 @@ def _build_download_tasks(
     """Expand the table list into download tasks, in the order the workers should take them.
 
     Tables in ``split_tables`` become one task per calendar year (see _year_chunks); they are
-    split only when end_date is set. The workers pull tasks from a queue in list order, so the
+    split only when end_date is set. Without an end_date they are downloaded whole, in
+    table_names order with the other dated tables, so the longest-first order below does not
+    hold. The workers pull tasks from a queue in list order, so the
     order puts the longest tasks first and the shortest last, leaving no long task to start
     after the others are done:
       1) whole tables with a date column (the large accounting and monthly tables, which can't
@@ -858,15 +863,17 @@ def _remove_chunk_parts(filename: str) -> None:
     """Delete any existing chunk-part files for ``filename`` (see _chunk_path).
 
     A prior interrupted run may have written chunk parts that were never concatenated — possibly
-    with a different worker count, hence different indices — so clear them all before writing fresh
-    ones. The final (non-part) file itself is left untouched.
+    with a different end_date, hence a different number of parts — so clear them all before writing
+    fresh ones. The final (non-part) file itself is left untouched.
     """
     p = Path(filename)
-    # Match exactly what _chunk_path writes (.part000..part999) rather than `part*`, which would also
-    # sweep an unrelated file like `<stem>.partial.parquet`.
-    for f in p.parent.glob(f"{p.stem}.part[0-9][0-9][0-9]{p.suffix}"):
-        with contextlib.suppress(FileNotFoundError):
-            f.unlink()
+    # Match exactly what _chunk_path writes (.part000..part999), plus the two-digit .part00..part99
+    # names of earlier versions, rather than `part*`, which would also sweep an unrelated file like
+    # `<stem>.partial.parquet`.
+    for digits in ("[0-9][0-9]", "[0-9][0-9][0-9]"):
+        for f in p.parent.glob(f"{p.stem}.part{digits}{p.suffix}"):
+            with contextlib.suppress(FileNotFoundError):
+                f.unlink()
 
 
 def _attach_download_worker(
@@ -956,7 +963,7 @@ def _download_tables_parallel(
     )
 
     # Clear any stale chunk parts left by a prior interrupted run before the workers write fresh
-    # ones, so leftover parts (e.g. from a run with a different worker count) can't linger
+    # ones, so leftover parts (e.g. from a run with a different end_date) can't linger
     # un-concatenated alongside this run's output.
     for table in table_names:
         if table in split_tables:
