@@ -298,3 +298,35 @@ LOW_PRICE_COUNTRIES = ["BRA", "IDN", "NGA", "TUR"]
 # Drop the first observation after a calendar gap wider than this many trading
 # days (~11 months; converted to calendar days at 365/252).
 FILTER_GAP_TRADING_DAYS = 231
+
+# Campbell, Hilscher and Szilagyi (2008) distress score (`distress`, chs_distress), as
+# computed by Stambaugh and Yuan (2017): CHS Table IV coefficients for the 12-month horizon.
+DISTRESS_BETAS = {
+    "intercept": -9.164,
+    "NIMTAAVG": -20.264,
+    "TLMTA": 1.416,
+    "EXRETAVG": -7.129,
+    "SIGMA": 1.411,
+    "RSIZE": -0.045,
+    "CASHMTA": -2.132,
+    "MB": 0.075,
+    "PRICE": -0.058,
+}
+# Geometric decay of the NIMTA and EXRET averages, 2^(-1/3), with the weights of Stambaugh
+# and Yuan's code.
+DISTRESS_DECAY = 2.0 ** (-1.0 / 3.0)
+# Each input except PRICE is winsorized at these percentiles of its (excntry, eom) cross-section.
+DISTRESS_WINSOR = (0.05, 0.95)
+# PRICE is log(min(price, cap)), price in USD.
+DISTRESS_PRICE_CAP = 15.0
+# A cross-sectional mean fill or winsorization bound needs this many stocks in the
+# (excntry, eom) group, as in mispricing_factors and quality_minus_junk; below it the
+# stocks get no distress score.
+DISTRESS_MIN_STOCKS = 10
+# Adjusted book equity below zero is set to $1,000 ($ millions), Stambaugh and Yuan's floor.
+DISTRESS_MIN_ADJ_BE = 0.001
+# MB, TLMTA and CASHMTA carry the previous month's value unless the gap is this many months or more.
+DISTRESS_LAG_MAX_GAP_MONTHS = 6
+# Countries whose distress inputs come from quarterly reports only, as in Stambaugh and Yuan;
+# elsewhere annual reports fill in where they are fresher or there is no quarterly report.
+DISTRESS_QUARTERLY_ONLY_COUNTRIES = ["USA"]

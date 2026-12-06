@@ -39,6 +39,14 @@ from .config import (
     CMP_SIZE_GROUPS,
     CORRECTION_SPILL_COMPRESSION,
     DAILY_TURNOVER_FIXED_POINT_SCALE,
+    DISTRESS_BETAS,
+    DISTRESS_DECAY,
+    DISTRESS_LAG_MAX_GAP_MONTHS,
+    DISTRESS_MIN_ADJ_BE,
+    DISTRESS_MIN_STOCKS,
+    DISTRESS_PRICE_CAP,
+    DISTRESS_QUARTERLY_ONLY_COUNTRIES,
+    DISTRESS_WINSOR,
     END_DATE,
     MAIN_FILTERS,
     NI_AT_MIN_STD,
@@ -6697,6 +6705,7 @@ def create_acc_chars(
     __keep_vars,
     me_data_path,
     suffix,
+    quarterly: bool = False,
 ):
     """
     Description:
@@ -6709,7 +6718,7 @@ def create_acc_chars(
         4) Add changes/growth (NOA, PPE+Inv, LNOA, CAPEX 2y); quarterly profitability (saleq_gr1, NIQ/BE, NIQ/AT) and their 1y deltas.
         5) RD capital-to-assets (5y decay); Abarbanell–Bushee changes; standardized surprises for sales/NI; abnormal CAPEX; lagged-profit ratios.
         6) Add core ratios (pi_nix, ocf_at, op_at, at_be, ROE/OCF per quarter); tangibility, ALIQ/AT; OCF_AT 1y change.
-        7) Append volatility & composite metrics (misc cols 2); compute earnings persistence and expand to monthly public_date.
+        7) Append volatility & composite metrics (misc cols 2) and the distress score's accounting inputs (add_distress_acc_inputs; quarterly selects its net income); compute earnings persistence and expand to monthly public_date.
         8) Convert key raw vars to USD; join ME; compute ME/MEV/MAT scales and equity duration.
         9) Rename selected columns with mapping, select keep-vars (+ ids), optional suffix, dedupe, and write parquet.
 
@@ -6826,6 +6835,7 @@ def create_acc_chars(
             .otherwise(fl_none())
         )
         .pipe(add_accounting_misc_cols_2)
+        .pipe(add_distress_acc_inputs, quarterly=quarterly)
         .pipe(
             functools.partial(add_earnings_persistence_and_expand, paths),
             data_path=data_path,
@@ -6900,6 +6910,364 @@ def combine_ann_qtr_chars(
             )
             TO '{(paths.interim_dir / "acc_chars_world.parquet").as_posix()}' (FORMAT PARQUET);
         """)
+
+
+def distress_acc_inputs() -> list[str]:
+    """Accounting inputs of the distress score that create_acc_chars writes for chs_distress."""
+    return ["chs_nimta", "chs_tlmta", "chs_cashmta", "chs_mb"]
+
+
+def add_distress_acc_inputs(df: pl.LazyFrame, quarterly: bool) -> pl.LazyFrame:
+    """
+    Description:
+        Accounting inputs of the Campbell, Hilscher and Szilagyi (2008) distress score per report,
+        as Stambaugh and Yuan (2017) compute them: scaled by the market value of total assets at
+        the fiscal period end, MTA = lt + me_fiscal.
+    Steps:
+        1) Book equity: seq, else ceq + pstk, else at - lt; minus preferred stock pstk (0 if
+           missing). Adjusted BE = BE + 0.1 * (ME - BE), set to DISTRESS_MIN_ADJ_BE when negative.
+        2) Net income: the quarter's nix_qtr in quarterly data, a quarter of the fiscal year's
+           nix_x in annual data.
+        3) chs_nimta = NI / MTA, chs_tlmta = lt / MTA, chs_cashmta = che / MTA,
+           chs_mb = me_fiscal / adjusted BE.
+    Output:
+        df with the columns of distress_acc_inputs().
+    """
+    pstk = pl.coalesce(pl.col("pstk"), pl.lit(0.0))
+    be = (
+        pl.when(pl.col("seq").is_not_null())
+        .then(pl.col("seq") - pstk)
+        .when(pl.col("ceq").is_not_null() & pl.col("pstk").is_not_null())
+        .then(pl.col("ceq") + pl.col("pstk") - pstk)
+        .when(pl.col("at").is_not_null() & pl.col("lt").is_not_null())
+        .then(pl.col("at") - pl.col("lt") - pstk)
+    )
+    adj_be = be + 0.1 * (pl.col("me_fiscal") - be)
+    return (
+        df.with_columns(
+            __chs_mta=pl.col("lt") + pl.col("me_fiscal"),
+            __chs_ni=pl.col("nix_qtr") if quarterly else pl.col("nix_x") / 4,
+            __chs_adj_be=pl.when(adj_be < 0).then(pl.lit(DISTRESS_MIN_ADJ_BE)).otherwise(adj_be),
+        )
+        .with_columns(
+            safe_div("__chs_ni", "__chs_mta", "chs_nimta"),
+            safe_div("lt", "__chs_mta", "chs_tlmta"),
+            safe_div("che", "__chs_mta", "chs_cashmta"),
+            safe_div("me_fiscal", "__chs_adj_be", "chs_mb"),
+        )
+        .drop("__chs_mta", "__chs_ni", "__chs_adj_be")
+    )
+
+
+def _month_diff(a: pl.Expr, b: pl.Expr) -> pl.Expr:
+    """Whole calendar months from b to a."""
+    return (a.dt.year() - b.dt.year()) * 12 + (a.dt.month() - b.dt.month())
+
+
+def _distress_market_panel(msf: pl.LazyFrame, market_ret: pl.LazyFrame) -> pl.LazyFrame:
+    """
+    Description:
+        Market inputs of the distress score per (gvkey, eom), from the firm's primary security.
+    Steps:
+        1) Universe: primary, common, main-exchange, main-observation securities with a gvkey and
+           me > 0; the country's total ME per month sums them.
+        2) Keep months with a one-month return and a positive price (Stambaugh and Yuan's CRSP
+           screens); one security per (gvkey, eom), the largest.
+        3) EXRET = log(1 + ret) - log(1 + mkt_vw), RSIZE = log(me / total ME),
+           PRICE = log(min(prc, DISTRESS_PRICE_CAP)), all in USD.
+        4) Lag the three one month; null when the previous row is not the previous month.
+    Output:
+        LazyFrame [gvkey, id, excntry, eom, EXRET, RSIZE, PRICE].
+    """
+    universe = msf.filter(
+        pl.col("gvkey").is_not_null()
+        & (pl.col("primary_sec") == 1)
+        & (pl.col("common") == 1)
+        & (pl.col("exch_main") == 1)
+        & (pl.col("obs_main") == 1)
+        & (pl.col("me") > 0)
+    )
+    lagged = ["EXRET", "RSIZE", "PRICE"]
+    return (
+        universe.filter(
+            pl.col("ret").is_not_null() & (pl.col("ret_lag_dif") == 1) & (pl.col("prc") > 0)
+        )
+        .join(
+            universe.group_by("excntry", "eom").agg(__me_total=pl.col("me").sum()),
+            on=["excntry", "eom"],
+        )
+        .join(market_ret.select("excntry", "eom", "mkt_vw"), on=["excntry", "eom"], how="left")
+        .sort(["gvkey", "eom", "me", "id"], descending=[False, False, True, False])
+        .unique(["gvkey", "eom"], keep="first", maintain_order=True)
+        .with_columns(
+            EXRET=(1 + pl.col("ret")).log() - (1 + pl.col("mkt_vw")).log(),
+            RSIZE=(pl.col("me") / pl.col("__me_total")).log(),
+            PRICE=pl.col("prc").clip(upper_bound=DISTRESS_PRICE_CAP).log(),
+        )
+        .with_columns(
+            __gap=_month_diff(pl.col("eom"), pl.col("eom").shift(1).over("gvkey")),
+            **{c: pl.col(c).shift(1).over("gvkey") for c in lagged},
+        )
+        .with_columns(pl.when(pl.col("__gap") == 1).then(pl.col(c)).alias(c) for c in lagged)
+        .select("gvkey", "id", "excntry", "eom", *lagged)
+    )
+
+
+def _distress_sigma(dsf: pl.LazyFrame) -> pl.LazyFrame:
+    """
+    Description:
+        SIGMA, the annualized root mean square of daily returns over the three calendar months
+        before eom, as in Stambaugh and Yuan's code.
+    Steps:
+        1) Per (id, month): sum of squared daily USD returns and their count, for main-universe
+           securities.
+        2) For each (id, eom) with daily data, sum both over months eom-1 to eom-3;
+           SIGMA = sqrt(252 / count * sum), null without returns in the window.
+    Output:
+        LazyFrame [id, eom, SIGMA], one row per (id, eom) with daily data.
+    """
+    monthly = (
+        dsf.filter(
+            (pl.col("primary_sec") == 1)
+            & (pl.col("common") == 1)
+            & (pl.col("exch_main") == 1)
+            & (pl.col("obs_main") == 1)
+        )
+        .group_by("id", "eom")
+        .agg(__ss=(pl.col("ret") ** 2).sum(), __n=pl.col("ret").is_not_null().sum())
+    )
+    window = (
+        pl.concat(
+            monthly.with_columns(pl.col("eom").dt.offset_by(f"{k}mo").dt.month_end())
+            for k in (1, 2, 3)
+        )
+        .group_by("id", "eom")
+        .agg(pl.col("__ss").sum(), pl.col("__n").sum())
+    )
+    return (
+        monthly.select("id", "eom")
+        .join(window, on=["id", "eom"], how="left")
+        .with_columns(
+            SIGMA=pl.when(pl.col("__n") > 0).then((252.0 / pl.col("__n") * pl.col("__ss")).sqrt())
+        )
+        .select("id", "eom", "SIGMA")
+    )
+
+
+def _distress_acc_panel(ann_path: Path, qtr_path: Path, q_suffix: str) -> pl.LazyFrame:
+    """
+    Description:
+        Accounting inputs per (gvkey, public_date) from the annual and quarterly panels of
+        create_acc_chars, before the country rule of _distress_inputs picks one of them.
+    Output:
+        LazyFrame [gvkey, eom, __dd_a, __dd_q, <input>, __q_<input> for each input].
+    """
+    inputs = distress_acc_inputs()
+    ann = pl.scan_parquet(ann_path).select(
+        "gvkey", "public_date", pl.col("datadate").alias("__dd_a"), *inputs
+    )
+    qtr = pl.scan_parquet(qtr_path).select(
+        "gvkey",
+        "public_date",
+        pl.col("datadate").alias("__dd_q"),
+        *[pl.col(f"{i}{q_suffix}").alias(f"__q_{i}") for i in inputs],
+    )
+    return ann.join(qtr, on=["gvkey", "public_date"], how="full", coalesce=True).rename(
+        {"public_date": "eom"}
+    )
+
+
+def _cs_mean(df: pl.DataFrame, value: str) -> pl.DataFrame:
+    """Mean of `value` per (excntry, eom) where at least DISTRESS_MIN_STOCKS stocks have it."""
+    return (
+        df.filter(pl.col(value).is_not_null())
+        .group_by("excntry", "eom")
+        .agg(pl.col(value).mean().alias(f"__mean_{value}"), __n=pl.len())
+        .filter(pl.col("__n") >= DISTRESS_MIN_STOCKS)
+        .drop("__n")
+    )
+
+
+def _fill_cs_mean(df: pl.DataFrame, value: str) -> pl.DataFrame:
+    """Fill a missing `value` with its (excntry, eom) mean (_cs_mean)."""
+    return (
+        df.join(_cs_mean(df, value), on=["excntry", "eom"], how="left")
+        .with_columns(pl.coalesce(value, f"__mean_{value}").alias(value))
+        .drop(f"__mean_{value}")
+    )
+
+
+def _decayed_average(value: str, lags: list[int], scale: float) -> pl.Expr:
+    """scale * sum_j DECAY^j * value lagged lags[j] rows within gvkey; null unless every lag is
+    present and exactly that many months back (rows sorted by gvkey, eom)."""
+    ok = pl.lit(True)
+    total = pl.lit(0.0)
+    for j, lag in enumerate(lags):
+        lagged = pl.col(value).shift(lag).over("gvkey")
+        back = _month_diff(pl.col("eom"), pl.col("eom").shift(lag).over("gvkey"))
+        ok = ok & lagged.is_not_null() & (back == lag)
+        total = total + lagged * DISTRESS_DECAY**j
+    return pl.when(ok).then(scale * total)
+
+
+def _distress_inputs(market: pl.DataFrame, acc: pl.DataFrame, sigma: pl.DataFrame) -> pl.DataFrame:
+    """
+    Description:
+        The eight distress inputs per (gvkey, eom), before winsorization.
+    Steps:
+        1) Accounting inputs: quarterly only in DISTRESS_QUARTERLY_ONLY_COUNTRIES; elsewhere
+           the quarterly value when the annual is missing or the quarterly report is later, the
+           rule of combine_ann_qtr_chars.
+        2) NIMTA and EXRET filled with their (excntry, eom) means. NIMTAAVG weights NIMTA 0, 3, 6
+           and 9 months back by DECAY^0..3 and EXRETAVG the last 12 EXRET by DECAY^0..11, scaled
+           as in Stambaugh and Yuan's code.
+        3) SIGMA filled with its (excntry, eom) mean where the stock has daily data that month.
+        4) MB, TLMTA and CASHMTA from the previous row, null after a gap of
+           DISTRESS_LAG_MAX_GAP_MONTHS or more.
+    Output:
+        DataFrame [gvkey, excntry, eom, NIMTAAVG, TLMTA, EXRETAVG, SIGMA, RSIZE, CASHMTA, MB, PRICE].
+    """
+    names = {"chs_nimta": "NIMTA", "chs_tlmta": "TLMTA", "chs_cashmta": "CASHMTA", "chs_mb": "MB"}
+    q_only = pl.col("excntry").is_in(DISTRESS_QUARTERLY_ONLY_COUNTRIES)
+    q_later = pl.col("__dd_q") > pl.col("__dd_a")
+    panel = (
+        market.join(acc, on=["gvkey", "eom"], how="left")
+        .with_columns(
+            pl.when(q_only | pl.col(i).is_null() | (pl.col(f"__q_{i}").is_not_null() & q_later))
+            .then(pl.col(f"__q_{i}"))
+            .otherwise(pl.col(i))
+            .alias(n)
+            for i, n in names.items()
+        )
+        .join(sigma.with_columns(__daily=pl.lit(True)), on=["id", "eom"], how="left")
+        .sort("gvkey", "eom")
+    )
+    panel = _fill_cs_mean(_fill_cs_mean(panel, "NIMTA"), "EXRET")
+    sigma_mean = _cs_mean(panel, "SIGMA")
+    scale_n = (1 - DISTRESS_DECAY**3) / (1 - DISTRESS_DECAY**12)
+    scale_e = (1 - DISTRESS_DECAY) / (1 - DISTRESS_DECAY**12)
+    gap = _month_diff(pl.col("eom"), pl.col("eom").shift(1).over("gvkey"))
+    return (
+        panel.join(sigma_mean, on=["excntry", "eom"], how="left")
+        .sort("gvkey", "eom")
+        .with_columns(
+            NIMTAAVG=_decayed_average("NIMTA", [0, 3, 6, 9], scale_n),
+            EXRETAVG=_decayed_average("EXRET", list(range(12)), scale_e),
+            SIGMA=pl.when(pl.col("__daily")).then(pl.coalesce("SIGMA", "__mean_SIGMA")),
+            **{
+                c: pl.when(gap < DISTRESS_LAG_MAX_GAP_MONTHS).then(pl.col(c).shift(1).over("gvkey"))
+                for c in ["MB", "TLMTA", "CASHMTA"]
+            },
+        )
+        .select(
+            "gvkey",
+            "excntry",
+            "eom",
+            "NIMTAAVG",
+            "TLMTA",
+            "EXRETAVG",
+            "SIGMA",
+            "RSIZE",
+            "CASHMTA",
+            "MB",
+            "PRICE",
+        )
+    )
+
+
+def _distress_score(inputs: pl.DataFrame) -> pl.DataFrame:
+    """
+    Description:
+        Winsorize and score the distress inputs (_distress_inputs).
+    Steps:
+        1) Per (excntry, eom), the DISTRESS_WINSOR percentiles of every input except PRICE
+           (QUANTILE_DISC, as in Stambaugh and Yuan's code); a bound needs DISTRESS_MIN_STOCKS
+           values.
+        2) Clip each input to its bounds; keep rows with every input and every bound.
+        3) distress = DISTRESS_BETAS["intercept"] + sum of DISTRESS_BETAS[input] * input.
+    Output:
+        DataFrame [gvkey, eom, distress].
+    """
+    wins = ["NIMTAAVG", "TLMTA", "EXRETAVG", "SIGMA", "RSIZE", "CASHMTA", "MB"]
+    lo, hi = DISTRESS_WINSOR
+    ctx = pl.SQLContext(src=inputs.lazy())
+    bounds = ctx.execute(
+        "SELECT excntry, eom, "
+        + ", ".join(
+            f"quantile_disc({c}, {lo}) AS __lo_{c}, quantile_disc({c}, {hi}) AS __hi_{c}, "
+            f"count({c}) AS __n_{c}"
+            for c in wins
+        )
+        + " FROM src GROUP BY excntry, eom"
+    ).collect()
+    bounds = bounds.with_columns(
+        pl.when(pl.col(f"__n_{c}") >= DISTRESS_MIN_STOCKS)
+        .then(pl.col(f"__{b}_{c}"))
+        .alias(f"__{b}_{c}")
+        for c in wins
+        for b in ("lo", "hi")
+    )
+    complete = pl.all_horizontal(
+        [pl.col(c).is_not_null() for c in [*wins, "PRICE"]]
+        + [pl.col(f"__{b}_{c}").is_not_null() for c in wins for b in ("lo", "hi")]
+    )
+    return (
+        inputs.join(bounds, on=["excntry", "eom"], how="left")
+        .filter(complete)
+        .with_columns(pl.col(c).clip(pl.col(f"__lo_{c}"), pl.col(f"__hi_{c}")) for c in wins)
+        .select(
+            "gvkey",
+            "eom",
+            distress=pl.lit(DISTRESS_BETAS["intercept"])
+            + pl.sum_horizontal([DISTRESS_BETAS[c] * pl.col(c) for c in [*wins, "PRICE"]]),
+        )
+    )
+
+
+@measure_time
+def chs_distress(
+    paths: DataPaths,
+    ann_path: Path,
+    qtr_path: Path,
+    q_suffix: str,
+    msf_path: Path,
+    dsf_path: Path,
+    market_ret_path: Path,
+) -> None:
+    """
+    Description:
+        Campbell, Hilscher and Szilagyi (2008) distress score per firm-month, as Stambaugh and
+        Yuan (2017) compute it, added to acc_chars_world as `distress`.
+    Steps:
+        1) Accounting inputs from the annual and quarterly panels of create_acc_chars
+           (_distress_acc_panel; add_distress_acc_inputs), on JKP's public dates.
+        2) Market inputs from the firm's primary security (_distress_market_panel) and SIGMA
+           from its daily returns (_distress_sigma).
+        3) Combine, average, fill and lag (_distress_inputs); winsorize and score
+           (_distress_score).
+        4) Left-join `distress` to acc_chars_world on (gvkey, public_date) and rewrite it.
+    Output:
+        acc_chars_world.parquet with a `distress` column.
+    """
+    market = _distress_market_panel(
+        pl.scan_parquet(msf_path), pl.scan_parquet(market_ret_path)
+    ).collect()
+    sigma = (
+        _distress_sigma(pl.scan_parquet(dsf_path))
+        .join(market.lazy().select("id").unique(), on="id")
+        .collect(engine="streaming")
+    )
+    acc = _distress_acc_panel(ann_path, qtr_path, q_suffix).collect()
+    distress = _distress_score(_distress_inputs(market, acc, sigma))
+    out = paths.interim_dir / "acc_chars_world.parquet"
+    tmp = paths.interim_dir / "__acc_chars_world_distress.parquet"
+    pl.scan_parquet(out).join(
+        distress.lazy().rename({"eom": "public_date"}),
+        on=["gvkey", "public_date"],
+        how="left",
+        maintain_order="left",
+    ).sink_parquet(tmp)
+    os.replace(tmp, out)
 
 
 def seasonality(data, ret_x, start_year, end_year):
