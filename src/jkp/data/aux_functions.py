@@ -41,7 +41,6 @@ from .config import (
     DISTRESS_BETAS,
     DISTRESS_DECAY,
     DISTRESS_LAG_MAX_GAP_MONTHS,
-    DISTRESS_MIN_ADJ_BE,
     DISTRESS_MIN_STOCKS,
     DISTRESS_PRICE_CAP,
     DISTRESS_QUARTERLY_ONLY_COUNTRIES,
@@ -6880,57 +6879,37 @@ def combine_ann_qtr_chars(paths: DataPaths, ann_df_path, qtr_df_path, char_vars,
 
 def distress_acc_inputs() -> list[str]:
     """Accounting inputs of the distress score that create_acc_chars writes for chs_distress."""
-    return ["chs_nimta", "chs_tlmta", "chs_cashmta", "chs_mb", "chs_mb_bex"]
+    return ["chs_nimta", "chs_tlmta", "chs_cashmta", "chs_mb"]
 
 
 def add_distress_acc_inputs(df: pl.LazyFrame, quarterly: bool) -> pl.LazyFrame:
     """
     Description:
         Accounting inputs of the Campbell, Hilscher and Szilagyi (2008) distress score per report,
-        as Stambaugh and Yuan (2017) compute them: scaled by the market value of total assets at
-        the fiscal period end, MTA = lt + me_fiscal.
+        as Stambaugh and Yuan (2017) compute them but with jkp's book equity be_x: scaled by the
+        market value of total assets at the fiscal period end, MTA = lt + me_fiscal.
     Steps:
-        1) Book equity: seq, else ceq + pstk, else at - lt; minus preferred stock pstk (0 if
-           missing). Adjusted BE = BE + 0.1 * (ME - BE), set to DISTRESS_MIN_ADJ_BE when negative.
+        1) Adjusted book equity = be_x + 0.1 * (me_fiscal - be_x); be_x is positive or null.
         2) Net income: the quarter's nix_qtr in quarterly data, a quarter of the fiscal year's
            nix_x in annual data.
         3) chs_nimta = NI / MTA, chs_tlmta = lt / MTA, chs_cashmta = che / MTA,
-           chs_mb = me_fiscal / adjusted BE.
-        4) chs_mb_bex: the same ratio with jkp's be_x as BE (used outside
-           DISTRESS_QUARTERLY_ONLY_COUNTRIES; null when be_x is, i.e. when it is not positive).
+           chs_mb = me_fiscal / adjusted book equity.
     Output:
         df with the columns of distress_acc_inputs().
     """
-    pstk = pl.coalesce(pl.col("pstk"), pl.lit(0.0))
-    be = (
-        pl.when(pl.col("seq").is_not_null())
-        .then(pl.col("seq") - pstk)
-        .when(pl.col("ceq").is_not_null() & pl.col("pstk").is_not_null())
-        .then(pl.col("ceq") + pl.col("pstk") - pstk)
-        .when(pl.col("at").is_not_null() & pl.col("lt").is_not_null())
-        .then(pl.col("at") - pl.col("lt") - pstk)
-    )
-    adj_be = be + 0.1 * (pl.col("me_fiscal") - be)
     return (
         df.with_columns(
             __chs_mta=pl.col("lt") + pl.col("me_fiscal"),
             __chs_ni=pl.col("nix_qtr") if quarterly else pl.col("nix_x") / 4,
-            __chs_adj_be=pl.when(adj_be < 0).then(pl.lit(DISTRESS_MIN_ADJ_BE)).otherwise(adj_be),
+            __chs_adj_be=pl.col("be_x") + 0.1 * (pl.col("me_fiscal") - pl.col("be_x")),
         )
         .with_columns(
             safe_div("__chs_ni", "__chs_mta", "chs_nimta"),
             safe_div("lt", "__chs_mta", "chs_tlmta"),
             safe_div("che", "__chs_mta", "chs_cashmta"),
             safe_div("me_fiscal", "__chs_adj_be", "chs_mb"),
-            __chs_adj_bex=pl.col("be_x") + 0.1 * (pl.col("me_fiscal") - pl.col("be_x")),
         )
-        .with_columns(
-            __chs_adj_bex=pl.when(pl.col("__chs_adj_bex") < 0)
-            .then(pl.lit(DISTRESS_MIN_ADJ_BE))
-            .otherwise(pl.col("__chs_adj_bex"))
-        )
-        .with_columns(safe_div("me_fiscal", "__chs_adj_bex", "chs_mb_bex"))
-        .drop("__chs_mta", "__chs_ni", "__chs_adj_be", "__chs_adj_bex")
+        .drop("__chs_mta", "__chs_ni", "__chs_adj_be")
     )
 
 
@@ -7107,7 +7086,6 @@ def _distress_inputs(market: pl.DataFrame, acc: pl.DataFrame, sigma: pl.DataFram
         "chs_tlmta": "TLMTA",
         "chs_cashmta": "CASHMTA",
         "chs_mb": "MB",
-        "chs_mb_bex": "MB_BEX",
     }
     q_only = pl.col("excntry").is_in(DISTRESS_QUARTERLY_ONLY_COUNTRIES)
     q_later = pl.col("__dd_q") > pl.col("__dd_a")
@@ -7123,10 +7101,6 @@ def _distress_inputs(market: pl.DataFrame, acc: pl.DataFrame, sigma: pl.DataFram
         .join(sigma.with_columns(__daily=pl.lit(True)), on=["id", "eom"], how="left")
         .sort("gvkey", "eom")
     )
-    # MB: Stambaugh and Yuan's book equity in the quarterly-only (US) countries, be_x elsewhere
-    panel = panel.with_columns(
-        MB=pl.when(q_only).then(pl.col("MB")).otherwise(pl.col("MB_BEX"))
-    ).drop("MB_BEX")
     panel = _fill_cs_mean(_fill_cs_mean(panel, "NIMTA"), "EXRET")
     sigma_mean = _cs_mean(panel, "SIGMA")
     scale_n = (1 - DISTRESS_DECAY**3) / (1 - DISTRESS_DECAY**12)

@@ -460,8 +460,6 @@ DISTRESS_PRICE_CAP = 15.0
 # (excntry, eom) group, as in mispricing_factors and quality_minus_junk; below it the
 # stocks get no distress score.
 DISTRESS_MIN_STOCKS = 10
-# Adjusted book equity below zero is set to $1,000 ($ millions), Stambaugh and Yuan's floor.
-DISTRESS_MIN_ADJ_BE = 0.001
 # MB, TLMTA and CASHMTA carry the previous month's value unless the gap is this many months or more.
 DISTRESS_LAG_MAX_GAP_MONTHS = 6
 # Countries whose distress inputs come from quarterly reports only, as in Stambaugh and Yuan;
