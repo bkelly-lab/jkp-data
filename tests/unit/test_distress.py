@@ -28,6 +28,7 @@ def _report(**kw: float | None) -> pl.LazyFrame:
         "me_fiscal": 100.0,
         "nix_qtr": 4.0,
         "nix_x": 12.0,
+        "be_x": 60.0,
     }
     base.update(kw)
     return pl.LazyFrame({k: [v] for k, v in base.items()}, schema=dict.fromkeys(base, pl.Float64))
@@ -41,6 +42,11 @@ class TestAccountingInputs:
         assert out["chs_tlmta"] == pytest.approx(200 / 300)
         assert out["chs_cashmta"] == pytest.approx(20 / 300)
         assert out["chs_mb"] == pytest.approx(100 / 50.5)
+
+    def test_mb_with_be_x(self) -> None:
+        out = af.add_distress_acc_inputs(_report(), quarterly=True).collect()
+        # adjusted be_x = 60 + 0.1 * (100 - 60) = 64
+        assert out["chs_mb_bex"].item() == pytest.approx(100 / 64)
 
     def test_annual_uses_a_quarter_of_nix(self) -> None:
         out = af.add_distress_acc_inputs(_report(), quarterly=False).collect()
