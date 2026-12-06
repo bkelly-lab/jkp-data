@@ -6964,26 +6964,13 @@ def _month_diff(a: pl.Expr, b: pl.Expr) -> pl.Expr:
     return (a.dt.year() - b.dt.year()) * 12 + (a.dt.month() - b.dt.month())
 
 
-def _distress_universe() -> pl.Expr:
-    """Securities whose stock-months form the distress cross-section: in the US the CRSP
-    sample (CRSP common stock on NYSE, AMEX or NASDAQ, every share class), as in Stambaugh
-    and Yuan; elsewhere jkp's main sample (primary, common, main-exchange, main-observation
-    securities)."""
-    main = (pl.col("primary_sec") == 1) & (pl.col("obs_main") == 1)
-    return (
-        (pl.col("common") == 1)
-        & (pl.col("exch_main") == 1)
-        & pl.when(pl.col("excntry") == "USA").then(pl.col("source_crsp") == 1).otherwise(main)
-    )
-
-
 def _distress_market_panel(msf: pl.LazyFrame, market_ret: pl.LazyFrame) -> pl.LazyFrame:
     """
     Description:
-        Market inputs of the distress score per (gvkey, eom), from the firm's largest security.
+        Market inputs of the distress score per (gvkey, eom), from the firm's primary security.
     Steps:
-        1) Universe: _distress_universe() securities with a gvkey and me > 0; the country's
-           total ME per month sums them.
+        1) Universe: primary, common, main-exchange, main-observation securities with a gvkey and
+           me > 0; the country's total ME per month sums them.
         2) Keep months with a one-month return and a positive price (Stambaugh and Yuan's CRSP
            screens); one security per (gvkey, eom), the largest.
         3) EXRET = log(1 + ret) - log(1 + mkt_vw), RSIZE = log(me / total ME),
@@ -6992,7 +6979,14 @@ def _distress_market_panel(msf: pl.LazyFrame, market_ret: pl.LazyFrame) -> pl.La
     Output:
         LazyFrame [gvkey, id, excntry, eom, EXRET, RSIZE, PRICE].
     """
-    universe = msf.filter(pl.col("gvkey").is_not_null() & _distress_universe() & (pl.col("me") > 0))
+    universe = msf.filter(
+        pl.col("gvkey").is_not_null()
+        & (pl.col("primary_sec") == 1)
+        & (pl.col("common") == 1)
+        & (pl.col("exch_main") == 1)
+        & (pl.col("obs_main") == 1)
+        & (pl.col("me") > 0)
+    )
     lagged = ["EXRET", "RSIZE", "PRICE"]
     return (
         universe.filter(
@@ -7025,15 +7019,20 @@ def _distress_sigma(dsf: pl.LazyFrame) -> pl.LazyFrame:
         SIGMA, the annualized root mean square of daily returns over the three calendar months
         before eom, as in Stambaugh and Yuan's code.
     Steps:
-        1) Per (id, month): sum of squared daily USD returns and their count, for
-           _distress_universe() securities.
+        1) Per (id, month): sum of squared daily USD returns and their count, for main-universe
+           securities.
         2) For each (id, eom) with daily data, sum both over months eom-1 to eom-3;
            SIGMA = sqrt(252 / count * sum), null without returns in the window.
     Output:
         LazyFrame [id, eom, SIGMA], one row per (id, eom) with daily data.
     """
     monthly = (
-        dsf.filter(_distress_universe())
+        dsf.filter(
+            (pl.col("primary_sec") == 1)
+            & (pl.col("common") == 1)
+            & (pl.col("exch_main") == 1)
+            & (pl.col("obs_main") == 1)
+        )
         .group_by("id", "eom")
         .agg(__ss=(pl.col("ret") ** 2).sum(), __n=pl.col("ret").is_not_null().sum())
     )
