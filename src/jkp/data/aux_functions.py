@@ -30,8 +30,9 @@ import numpy as np
 from numba import get_num_threads, njit, prange
 
 from .compustat_correction import (
+    apply_screen,
     correct_decimal_errors,
-    drop_unreliable_observations,
+    screen_stock_months,
 )
 from .config import (
     BE_DEFERRED_TAX_END_YEAR,
@@ -39,6 +40,7 @@ from .config import (
     CMP_MIN_STD,
     CMP_SIZE_GROUPS,
     CORRECTION_SPILL_COMPRESSION,
+    CRSP_V_PRICE_CHANGE_TOL,
     DAILY_TURNOVER_FIXED_POINT_SCALE,
     DFF_BE_FIRST_YEAR,
     END_DATE,
@@ -561,11 +563,13 @@ def gen_crsp_sf(paths: DataPaths, freq):
         sf = paths.interim_dir / "raw_data_dfs" / "crsp_msf_v2_aug.parquet"
         p, high, low = "mth", "mthaskhi", "mthbidlo"
         prc_open = prc_close = "NULL"
+        prc_prev = "s.mthprevprc"
     elif freq == "d":
         sf = paths.raw_tables_dir / "crsp_dsf_v2.parquet"
         p, high, low = "dly", "dlyhigh", "dlylow"
         prc_open = "CASE WHEN s.dlyprc > 0 AND s.dlyopen > 0 THEN s.dlyopen END"
         prc_close = "CASE WHEN s.dlyprc > 0 AND s.dlyclose > 0 THEN s.dlyclose END"
+        prc_prev = "NULL"
     else:
         raise ValueError(f"Unknown freq: {freq}")
     senames = (paths.raw_tables_dir / "crsp_stksecurityinfohist.parquet").as_posix()
@@ -583,6 +587,8 @@ def gen_crsp_sf(paths: DataPaths, freq):
                 s.{p}prc AS prc,
                 {prc_open} AS prc_open,
                 {prc_close} AS prc_close,
+                -- monthly: the price MthRetX starts from; tests MthDelFlg V in prepare_crsp_sf
+                {prc_prev} AS prc_prev,
                 s.shrout / 1000 AS shrout,
                 s.{p}ret AS ret,
                 s.{p}retx AS retx,
@@ -1568,8 +1574,11 @@ def gen_comp_dsf(
         8) Compute USD variables: prc, prc_high, prc_low, market cap (me), USD turnover (dolvol),
         USD return index (ri), dividends (split into total/cash/special); derive month-end eom.
         Keep one row per security-date (drop_duplicate_security_dates).
-        9) If apply_correction, drop unreliable observations from the USD data.
-        10) Drop intermediates and write __comp_dsf.parquet.
+        9) Build SECM monthly records (gen_secm_data).
+        10) If apply_correction, screen stock-months (_screen_panel,
+        screen_stock_months): drop unreliable months and rescale shares and market value
+        at jumps, in the daily data and in secm_data.parquet alike.
+        11) Drop intermediates and write __comp_dsf.parquet.
 
     Args:
         apply_correction: Whether to apply the Compustat return corrections
@@ -1579,7 +1588,8 @@ def gen_comp_dsf(
             or 'interpolation' geometric mean of clean endpoints).
 
     Output:
-        Parquet: __comp_dsf.parquet (daily Compustat security observations in USD).
+        Parquet: __comp_dsf.parquet (daily Compustat security observations in USD) and
+        secm_data.parquet.
     """
     # Repair decimal-shift errors in the raw data (local currency)
     if apply_correction:
@@ -1666,7 +1676,7 @@ def gen_comp_dsf(
                      COALESCE(div, 0) > 0 OR COALESCE(divd, 0) > 0 OR COALESCE(divsp, 0) > 0
                  ) OVER (PARTITION BY gvkey, iid)
                  THEN 1 ELSE NULL END) AS ri_local,
-        curcddv, div, divd, divsp
+        curcddv, div, divd, divsp, qunit
     FROM comp_g_secd;
 
     CREATE VIEW __comp_dsf_na AS
@@ -1760,22 +1770,26 @@ def gen_comp_dsf(
         else:
             merged_path = paths.interim_dir / "__comp_dsf.parquet"
             con.execute(f"""
-        COPY (SELECT * FROM __comp_dsf3) TO '{merged_path.as_posix()}' (FORMAT PARQUET);
+        COPY (SELECT * EXCLUDE (qunit) FROM __comp_dsf3) TO '{merged_path.as_posix()}' (FORMAT PARQUET);
             """)
 
     drop_duplicate_security_dates(paths, merged_path)
+    gen_secm_data(paths)
 
-    # Drop unreliable observations from the USD-converted data
+    # Screen stock-months; daily rows and SECM rows follow their month's decision
     if apply_correction:
-        df = drop_unreliable_observations(
-            pl.scan_parquet(unfiltered_path),
-            group_cols=["gvkey", "iid"],
-            sort_col="datadate",
-            country_col="excntry",
-            spill_dir=paths.interim_dir,
+        decisions_path = paths.interim_dir / "__corr_screen.parquet"
+        screen_stock_months(
+            pl.scan_parquet(unfiltered_path), _screen_panel(paths, unfiltered_path)
+        ).write_parquet(decisions_path)
+        decisions = pl.scan_parquet(decisions_path)
+        apply_screen(pl.scan_parquet(unfiltered_path), decisions).drop("qunit").sink_parquet(
+            paths.interim_dir / "__comp_dsf.parquet"
         )
-
-        df.sink_parquet(paths.interim_dir / "__comp_dsf.parquet")
+        secm_path = paths.interim_dir / "secm_data.parquet"
+        screened_secm = paths.interim_dir / "__corr_secm_screened.parquet"
+        apply_screen(pl.scan_parquet(secm_path), decisions).sink_parquet(screened_secm)
+        screened_secm.replace(secm_path)
 
         # Clean up temp files
         for f in paths.interim_dir.glob("__corr_*.parquet"):
@@ -1854,14 +1868,16 @@ def drop_duplicate_security_dates(paths: DataPaths, file_path: Path) -> None:
     deduped.replace(file_path)
 
 
-def gen_secd_data(paths: DataPaths):
+def gen_secd_data(
+    paths: DataPaths, dsf_path: Path | None = None, out_path: Path | None = None
+) -> None:
     """
     Description:
         Aggregate daily Compustat (__comp_dsf) to month-end security data (SECD-like monthly),
         resolving multiple daily rows and computing monthly highs/lows/divs/volume.
 
     Steps:
-        1) Read __comp_dsf.parquet in place with DuckDB.
+        1) Read dsf_path (default __comp_dsf.parquet) in place with DuckDB.
         2) Compute monthly aggregates per {gvkey, iid, eom} over all daily rows, at adjusted units:
         - prc_highm/prc_lowm: month max/min using pre-adjusted local price with ajexdi.
         - div_*m: sum of monthly dividends (by type) adjusted.
@@ -1869,13 +1885,13 @@ def gen_secd_data(paths: DataPaths):
         3) Keep valid rows (local price/currency present, prcstd in {3,4,10}) on the last valid
         datadate in the month; scale the aggregates by each row's ajexdi.
         - source=1 to mark SECD pipeline.
-        4) Write to secd_data.parquet, sorted by gvkey, iid, eom.
+        4) Write to out_path (default secd_data.parquet), sorted by gvkey, iid, eom.
 
     Output:
         Parquet: secd_data.parquet (monthly aggregates from daily Compustat pipeline).
     """
-    dsf = (paths.interim_dir / "__comp_dsf.parquet").as_posix()
-    out = (paths.interim_dir / "secd_data.parquet").as_posix()
+    dsf = (dsf_path or paths.interim_dir / "__comp_dsf.parquet").as_posix()
+    out = (out_path or paths.interim_dir / "secd_data.parquet").as_posix()
     valid = "prc_local IS NOT NULL AND curcdd IS NOT NULL AND prcstd IN (3, 4, 10)"
     with _duckdb_connect(paths) as con:
         con.execute(f"""
@@ -1998,19 +2014,37 @@ def gen_comp_msf(paths: DataPaths):
         Prefer SECD (source=1) when both sources exist for the same {gvkey,iid,eom}.
 
     Steps:
-        1) Ensure secd_data.parquet and secm_data.parquet exist (run gen_secd_data/gen_secm_data).
-        2) Read both in place; select a common column set and cast types consistently.
-        3) UNION the two sources; for each {gvkey,iid,eom} window count n rows.
-        4) Keep either the single row (n=1) or, if n=2, prefer source=1 (SECD).
-        5) Drop helper columns and deduplicate on {gvkey, iid, eom}, keeping the
-           row with the latest datadate (closest to month-end), then the highest prcstd.
-        6) Write to __comp_msf.parquet.
+        1) Build secd_data.parquet from the daily data (gen_secd_data); secm_data.parquet
+           comes from gen_comp_dsf.
+        2) Merge the two (_merge_secd_secm).
 
     Output:
         Parquet: __comp_msf.parquet (monthly Compustat security master in USD).
     """
     gen_secd_data(paths)
-    gen_secm_data(paths)
+    _merge_secd_secm(
+        paths,
+        paths.interim_dir / "secd_data.parquet",
+        paths.interim_dir / "secm_data.parquet",
+        paths.interim_dir / "__comp_msf.parquet",
+    )
+
+
+def _merge_secd_secm(paths: DataPaths, secd_path: Path, secm_path: Path, out_path: Path) -> None:
+    """
+    Description:
+        Merge SECD-based and SECM-based monthly records, one row per {gvkey, iid, eom}.
+
+    Steps:
+        1) Read both in place; select a common column set and cast types consistently.
+        2) UNION the two sources; for each {gvkey,iid,eom} window count n rows.
+        3) Keep either the single row (n=1) or, if n=2, prefer source=1 (SECD).
+        4) Drop helper columns and deduplicate on {gvkey, iid, eom}, keeping the
+           row with the latest datadate (closest to month-end), then the highest prcstd.
+
+    Output:
+        Parquet at out_path.
+    """
     common_vars = [
         "gvkey",
         "iid",
@@ -2040,9 +2074,9 @@ def gen_comp_msf(paths: DataPaths):
     cols = ", ".join(
         f"CAST({c} AS DOUBLE) AS {c}" if c in ("ajexdi", "prc_local") else c for c in common_vars
     )
-    secd = (paths.interim_dir / "secd_data.parquet").as_posix()
-    secm = (paths.interim_dir / "secm_data.parquet").as_posix()
-    out = (paths.interim_dir / "__comp_msf.parquet").as_posix()
+    secd = secd_path.as_posix()
+    secm = secm_path.as_posix()
+    out = out_path.as_posix()
     # Deterministic dedup (issue #69): keep the latest datadate per {gvkey, iid, eom},
     # then the highest prcstd, the prepare_comp_sf rule.
     with _duckdb_connect(paths) as con:
@@ -2064,6 +2098,38 @@ def gen_comp_msf(paths: DataPaths):
             ) = 1
         ) TO '{out}' (FORMAT PARQUET)
         """)
+
+
+def _screen_panel(paths: DataPaths, daily_path: Path) -> pl.LazyFrame:
+    """
+    Description:
+        The stock-months the Compustat correction screens: the month-end rows comp_msf would
+        hold if daily_path were the daily data, with QUNIT and the exchange country.
+
+    Steps:
+        1) Month-end rows of daily_path (gen_secd_data), merged with secm_data.parquet
+           (_merge_secd_secm).
+        2) Attach QUNIT from the daily month-end row (null for SECM rows and North
+           America) and excntry from the exchange.
+
+    Output:
+        LazyFrame over interim scratch files (removed with the __corr_* spill files).
+    """
+    secd = paths.interim_dir / "__corr_monthly_secd.parquet"
+    merged = paths.interim_dir / "__corr_monthly_panel.parquet"
+    gen_secd_data(paths, daily_path, secd)
+    _merge_secd_secm(paths, secd, paths.interim_dir / "secm_data.parquet", merged)
+    keys = ["gvkey", "iid", "datadate"]
+    return (
+        pl.scan_parquet(merged)
+        .join(pl.scan_parquet(secd).select(*keys, "qunit"), on=keys, how="left", nulls_equal=True)
+        .with_columns(pl.col("exchg").cast(pl.Int64))
+        .join(
+            comp_exchanges(paths).lazy().select(pl.col("exchg").cast(pl.Int64), "excntry"),
+            on="exchg",
+            how="left",
+        )
+    )
 
 
 def comp_exchanges(paths: DataPaths):
@@ -2600,6 +2666,7 @@ def prepare_crsp_sf(paths: DataPaths, freq):
                     "prc_low",
                     "prc_open",
                     "prc_close",
+                    "prc_prev",
                 ]
             ]
             + [col("vol").cast(pl.Int64)]
@@ -2647,7 +2714,10 @@ def prepare_crsp_sf(paths: DataPaths, freq):
     # CIZ flag-conditional delisting-return adjustment (Xia 2026, SSRN 7243220).
     #
     # Monthly — MthDelFlg (propagated as del_flag), per CRSP's flag metadata:
-    #   A/P/V — delisting return already included in MthRet → skip compounding
+    #   A/P/V — delisting return already included in MthRet → skip compounding,
+    #           except a V month whose MthRetX is just the price change to the
+    #           delisting date (MthPrc / MthPrevPrc - 1): the delisting return is
+    #           missing from it, so it is compounded as for G
     #   M     — excluded because the delisting return is missing → compound
     #           (+ −0.30 imputation for bad-delist buckets)
     #   G     — excluded because it is more than 10 days from the delisting
@@ -2739,7 +2809,13 @@ def prepare_crsp_sf(paths: DataPaths, freq):
 
     # Compound unless MthDelFlg says the delisting return is already in MthRet;
     # a null flag compounds (a no-op when no sedelist row joins).
-    needs_compound = ~col("del_flag").is_in(["A", "P", "V"]).fill_null(False)
+    price_change = col("prc").abs() / col("prc_prev").abs() - 1
+    v_without_delret = (col("del_flag") == "V") & (
+        (col("retx") - price_change).abs() < CRSP_V_PRICE_CHANGE_TOL
+    )
+    needs_compound = ~col("del_flag").is_in(["A", "P", "V"]).fill_null(False) | (
+        v_without_delret.fill_null(False)
+    )
     __crsp_sf = (
         __crsp_sf
         # impute missing delret to -0.30 for "bad delist" buckets
@@ -2748,7 +2824,7 @@ def prepare_crsp_sf(paths: DataPaths, freq):
         )
         # if ret missing but delret exists, set ret=0 so compounding works
         .with_columns(ret=pl.when(needs_compound & c7).then(pl.lit(0.0)).otherwise(col("ret")))
-        # compound ret with delret unless MthDelFlg is A/P/V
+        # compound ret with delret unless MthDelFlg says MthRet includes it
         .with_columns(
             ret=pl.when(needs_compound)
             .then((col("ret") + 1) * (pl.coalesce(["delret", 0.0]) + 1) - 1)
@@ -2799,6 +2875,7 @@ def prepare_crsp_sf(paths: DataPaths, freq):
         "t30ret",
         "merge_aux",
         "del_flag",
+        "prc_prev",
         "delret",
         "delreasontype",
         "delactiontype",
@@ -9126,10 +9203,13 @@ def merge_qmj_to_world_data(paths: DataPaths):
     """
     a = pl.scan_parquet(paths.interim_dir / "world_data_-1.parquet")
     b = pl.scan_parquet(paths.interim_dir / "qmj.parquet")
-    result = (
-        a.join(b, how="left", on=["excntry", "id", "eom"]).unique(["id", "eom"]).sort(["id", "eom"])
+    (
+        a.join(b, how="left", on=["excntry", "id", "eom"])
+        # unique() on this ~450-column join peaks near 450 GiB; this filter reads only the keys
+        .filter(pl.struct("id", "eom").is_first_distinct())
+        .sort(["id", "eom"])
+        .sink_parquet(paths.interim_dir / "world_data.parquet")
     )
-    result.collect().write_parquet(paths.interim_dir / "world_data.parquet")
 
 
 @measure_time
@@ -9999,25 +10079,28 @@ def _add_ff_contiguous(
     )
 
 
-def _ff_us_listed(listed: pl.Expr, freq: Literal["monthly", "daily"]) -> pl.Expr:
+def in_sample_at_period_start_or_end(
+    listed: pl.Expr, freq: Literal["monthly", "daily"], by: str
+) -> pl.Expr:
     """
     Description:
-        A US sample flag (common share, US-incorporated, on N/A/Q) as the FF universe
-        applies it. Daily, the row's own flag. Monthly, the row's or the class's
-        previous month's: CRSP sets the flags as of month end, so a class that
-        delists or leaves N/A/Q mid-month would otherwise lose the month's return,
-        which it earned from the start of the month.
+        Whether a security meets a sample condition at the start or the end of the
+        period. Daily, the row's own flag. Monthly, the row's (the month end) or the
+        security's previous month's (the month start): sample flags are set as of
+        month end, so a security that delists or leaves the sample mid-month would
+        otherwise lose the month's return, which it earned from the start of the
+        month.
     Steps:
-        1) Monthly: true when the row's flag is, or the permno's row of the previous
-           month has it.
+        1) Monthly: true when the row's flag is, or the row of the previous month
+           in `by` has it.
     Output:
         Boolean expression; a null flag counts as false.
     """
     listed = listed.fill_null(False)
     if freq == "daily":
         return listed
-    prev_month = year_month() - year_month().shift(1).over("permno", order_by="date") == 1
-    return listed | (listed.shift(1).over("permno", order_by="date") & prev_month).fill_null(False)
+    prev_month = year_month() - year_month().shift(1).over(by, order_by="date") == 1
+    return listed | (listed.shift(1).over(by, order_by="date") & prev_month).fill_null(False)
 
 
 def _add_ff_us_bp_screen(raw: pl.LazyFrame, paths: DataPaths) -> pl.LazyFrame:
@@ -10063,9 +10146,9 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
         - US: JKP's CRSP common-share rows of US-incorporated companies on NYSE,
           AMEX or NASDAQ; the raw CIZ files add only what the world files don't
           carry, usincflg and, daily, primaryexch and permco. Monthly, a class keeps
-          a month in which it was in the sample at the start (_ff_us_listed), so a
-          mid-month delisting keeps its last return; bp_pool reads the month-end
-          exchange. The unit (id) is the
+          a month in which it was in the sample at the start
+          (in_sample_at_period_start_or_end), so a mid-month delisting keeps its
+          last return; bp_pool reads the month-end exchange. The unit (id) is the
           company, the CRSP permco, as it is (Fama and French split some permcos
           by hand: group stocks, tracking stocks, relistings); the holding (sec) is the
           class, the CRSP permno. w_cls, the class's ME at t-1 from its CRSP
@@ -10081,7 +10164,11 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
           file's, as in every country: JKP sets it to 1 on every CRSP row, so the
           gap rule never nulls a US return.
         - Elsewhere: JKP's main sample (common stock, main observation, primary
-          security, main exchange); the unit and the holding (sec) are the
+          security, main exchange). Monthly, as in the US, a security keeps a month
+          in which it was common, main observation and on the main exchange at the
+          start (in_sample_at_period_start_or_end); primary security is the
+          month's own, JKP's choice of the company's security, not a listing
+          event. The unit and the holding (sec) are the
           security; last_day_prc and bp_screen are true. size_grp small, large or
           mega forms the breakpoint pool (daily rows take it from the previous
           month's world_msf row, the latest known on every day of the month).
@@ -10090,8 +10177,10 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
     Steps:
         1) US: world CRSP common-share rows joined to raw CIZ rows with usincflg Y,
            on N, A or Q, each flag the row's or, monthly, the previous month's
-           (_ff_us_listed); id = permco.
-        2) Elsewhere: world rows in JKP's main sample.
+           (in_sample_at_period_start_or_end); id = permco.
+        2) Elsewhere: world rows that are the primary security and common, main
+           observation and on the main exchange, each the row's or, monthly, the
+           previous month's.
         3) Both with the rule columns, concatenated.
     Output:
         Lazy [excntry, id, sec, date, ret, me, me_company, prc, ret_lag_dif, w_cls,
@@ -10153,18 +10242,22 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
         )
     us = (
         us.filter(pl.col("source_crsp") == 1)
-        .filter(_ff_us_listed(pl.col("common") == 1, freq))
+        .filter(in_sample_at_period_start_or_end(pl.col("common") == 1, freq, "permno"))
         .sort("permno", "date")
         .pipe(_add_ff_contiguous, freq, ["permno"])
         .with_columns(w_cls=pl.when("contiguous").then(pl.col("me").shift(1).over("permno")))
         .join(
-            raw.filter(_ff_us_listed(pl.col("usincflg") == "Y", freq)).pipe(
-                _add_ff_us_bp_screen, paths
-            ),
+            raw.filter(
+                in_sample_at_period_start_or_end(pl.col("usincflg") == "Y", freq, "permno")
+            ).pipe(_add_ff_us_bp_screen, paths),
             on=["permno", "date"],
             how="inner",
         )
-        .filter(_ff_us_listed(pl.col("primaryexch").is_in(["N", "A", "Q"]), freq))
+        .filter(
+            in_sample_at_period_start_or_end(
+                pl.col("primaryexch").is_in(["N", "A", "Q"]), freq, "permno"
+            )
+        )
         .with_columns(id=pl.col("permco").cast(pl.Int64))
         .select(
             "excntry",
@@ -10182,12 +10275,11 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
             last_day_prc="last_day_prc",
         )
     )
-    other = world.filter(
-        (pl.col("excntry") != US_EXCNTRY)
-        & (pl.col("common") == 1)
-        & (pl.col("obs_main") == 1)
-        & (pl.col("primary_sec") == 1)
-        & (pl.col("exch_main") == 1)
+    listed = (pl.col("common") == 1) & (pl.col("obs_main") == 1) & (pl.col("exch_main") == 1)
+    other = (
+        world.filter(pl.col("excntry") != US_EXCNTRY)
+        .filter(in_sample_at_period_start_or_end(listed, freq, "id"))
+        .filter(pl.col("primary_sec") == 1)
     )
     if not monthly:
         other = other.join(
@@ -10262,16 +10354,14 @@ def build_ff_firm_panel(paths: DataPaths, freq: Literal["monthly", "daily"]) -> 
     )
 
 
-def add_ff_buy_and_hold_weights(
-    holdings: pl.LazyFrame | pl.DataFrame, freq: Literal["monthly", "daily"]
-) -> pl.DataFrame:
+def add_ff_buy_and_hold_weights(holdings: pl.LazyFrame | pl.DataFrame) -> pl.DataFrame:
     """
     Description:
-        The rows the June portfolios hold, with FF value weights; the same rule in
+        The monthly rows the June portfolios hold, with FF value weights (the daily
+        rows are these holdings, build_ff_daily_holdings); the same rule in
         every country. The holding is the security: a US firm's classes are held
         separately, so the firm's weight is the sum of its classes' and a class that
-        leaves takes its value with it (compute_ff_june_exits). A return spanning a gap (ret_lag_dif over one month, or
-        FF_RET_MAX_GAP_DAYS days) is nulled, not row-dropped, so the row's ME still
+        leaves takes its value with it (compute_ff_june_exits). A return spanning a gap (ret_lag_dif over one month) is nulled, not row-dropped, so the row's ME still
         serves formation and the weight lags. Fama and French hold each portfolio from
         July to June, so a stock's weight is its ME at the end of June grown by its
         total return since then (buy-and-hold): share issues, buybacks and share-count
@@ -10292,9 +10382,11 @@ def add_ff_buy_and_hold_weights(
     yp = [*k, "period"]
     return (
         holdings.lazy()
-        .with_columns(ret=pl.when(pl.col("ret_lag_dif") <= _ff_max_gap(freq)).then(pl.col("ret")))
+        .with_columns(
+            ret=pl.when(pl.col("ret_lag_dif") <= _ff_max_gap("monthly")).then(pl.col("ret"))
+        )
         .sort([*k, "date"])
-        .pipe(_add_ff_contiguous, freq, k)
+        .pipe(_add_ff_contiguous, "monthly", k)
         .with_columns(
             period=july_june_year(),
             lag_me=pl.col("me").shift(1).over(k),
@@ -10320,30 +10412,74 @@ def build_ff_daily_holdings(paths: DataPaths, monthly_return_data: pl.DataFrame)
     Description:
         The daily rows of the June portfolios: the monthly holdings, so the daily
         portfolio returns compound to the monthly ones. A holding with a monthly
-        return and weight is held on every trading day of its country that month (a
-        date with a daily FF-universe row in the country), at its monthly weight grown
-        by its daily returns since the start of the month. A day without a row or a
-        return earns 0, so a stock that stops trading mid-month is held at its last
-        price to month end, as its monthly return is; a return spanning days without
-        a row is kept whole.
+        return and weight is held on every trading day of its country that month,
+        at its monthly weight grown by its daily returns since the start of the
+        month. The returns are the security's world_dsf rows, whatever its daily
+        flags: the monthly holdings already decide what is held, and a US class kept
+        on its previous month's flags (in_sample_at_period_start_or_end) earns its
+        returns to month end.
+        The trading days are JKP's daily market-return dates
+        (market_returns, drop_non_trading_days), so the factors share the market
+        factor's calendar. A return on another date compounds into the month's next
+        trading day, or its last when none follows, so no return is lost. A day
+        without a return earns 0: a stock that stops trading mid-month is held at
+        its last price to month end, as its monthly return is, and a return spanning
+        days without a row is kept whole.
     Steps:
-        1) The country's trading days of each month.
-        2) The monthly rows with a return and a positive weight, on each trading day
-           of their month, with the daily universe's return (0 when missing).
-        3) w = the monthly weight x the month's cumulative (1 + ret) up to the
-           previous day.
+        1) The monthly rows with a return and a positive weight; world_dsf rows of
+           those securities in those months.
+        2) Map each of their dates to a trading day of its country and month: the
+           date itself or the next one, else the month's last.
+        3) Daily returns compounded per security and trading day.
+        4) The held rows on each trading day of their month, with that return (0
+           when missing).
+        5) w = the monthly weight x the month's cumulative (1 + ret) up to the
+           previous trading day.
     Output:
         Eager [excntry, id, sec, date, ret, w].
     """
     k = ["excntry", "id", "sec"]
-    daily = load_ff_universe(paths, "daily").select(*k, "date", "ret")
-    days = daily.select("excntry", "date").unique().with_columns(eom=pl.col("date").dt.month_end())
-    return (
+    month = pl.col("date").dt.month_end()
+    days = pl.scan_parquet(paths.interim_dir / "market_returns_daily.parquet").select(
+        "excntry", "date", eom=month
+    )
+    held = (
         monthly_return_data.lazy()
         .filter(pl.col("ret").is_not_null() & (pl.col("w") > 0))
         .select(*k, eom="date", w_month="w")
-        .join(days, on=["excntry", "eom"])
-        .join(daily, on=[*k, "date"], how="left")
+    )
+    daily = (
+        pl.scan_parquet(paths.interim_dir / "world_dsf.parquet")
+        .select("excntry", "date", "ret", sec=pl.col("id").cast(pl.Int64), eom=month)
+        .join(held.select("excntry", "sec", "eom"), on=["excntry", "sec", "eom"], how="semi")
+        .drop("eom")
+    )
+    trading_day = (
+        daily.select("excntry", "date")
+        .unique()
+        .with_columns(eom=month)
+        .sort("date")
+        .join_asof(
+            days.select("excntry", "eom", trading_date="date").sort("trading_date"),
+            left_on="date",
+            right_on="trading_date",
+            by=["excntry", "eom"],
+            strategy="forward",
+        )
+        .join(
+            days.group_by("excntry", "eom").agg(last=pl.col("date").max()),
+            on=["excntry", "eom"],
+        )
+        .select("excntry", "date", trading_date=pl.coalesce("trading_date", "last"))
+    )
+    rets = (
+        daily.join(trading_day, on=["excntry", "date"])
+        .group_by("excntry", "sec", date="trading_date")
+        .agg(ret=(1.0 + pl.col("ret").fill_null(0.0)).product() - 1.0)
+    )
+    return (
+        held.join(days, on=["excntry", "eom"])
+        .join(rets, on=["excntry", "sec", "date"], how="left")
         .with_columns(ret=pl.col("ret").fill_null(0.0))
         .select(
             *k,
@@ -11239,7 +11375,7 @@ def gen_ff_data(
     june_assignments = build_ff_june_assignments(paths, monthly_panel)
     monthly_momentum_assignments = build_ff_momentum_assignments(monthly_panel, "monthly")
     del monthly_panel
-    monthly_return_data = add_ff_buy_and_hold_weights(load_ff_universe(paths, "monthly"), "monthly")
+    monthly_return_data = add_ff_buy_and_hold_weights(load_ff_universe(paths, "monthly"))
     june_exits = compute_ff_june_exits(monthly_return_data)
     compute_ff_factor_returns(
         monthly_return_data,

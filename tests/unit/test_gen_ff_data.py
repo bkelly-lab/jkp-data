@@ -988,6 +988,29 @@ class TestLoadFFUniverse:
         assert out.filter(pl.col("date") == months[1])["bp_pool"].to_list() == [False]
         assert out.filter(pl.col("date") == months[3])["w_cls"].to_list() == [32.0]
 
+    def test_other_country_month_kept_from_previous_month(self, test_paths):
+        """As in the US: in June, security 11 is off the main exchange and 12 no
+        longer common, each in the sample in May, so each keeps June. 13 is no
+        longer the primary security, which is the month's own: it drops. 14 is off
+        the main exchange after a gap (no May row) and 15 with no row before: both drop."""
+        apr, may, jun = date(2020, 4, 30), date(2020, 5, 31), date(2020, 6, 30)
+        _write_raw_msf(test_paths, [])
+        gbr = {"excntry": "GBR", "source_crsp": 0}
+        _write_world_msf(
+            test_paths,
+            [{"id": i, "eom": may, **gbr} for i in (11, 12, 13)]
+            + [
+                {"id": 11, "eom": jun, "exch_main": 0, **gbr},
+                {"id": 12, "eom": jun, "common": 0, **gbr},
+                {"id": 13, "eom": jun, "primary_sec": 0, **gbr},
+                {"id": 14, "eom": apr, **gbr},
+                {"id": 14, "eom": jun, "exch_main": 0, **gbr},
+                {"id": 15, "eom": jun, "exch_main": 0, **gbr},
+            ],
+        )
+        out = load_ff_universe(test_paths, "monthly").filter(pl.col("date") == jun).collect()
+        assert out["id"].sort().to_list() == [11, 12]
+
     def test_us_delisting_month_kept_from_previous_month(self, test_paths):
         """CRSP's flags are as of month end. In June, class 1 is off N/A/Q (X), class 2
         no longer US-incorporated and class 3 no longer common: each was in the sample
@@ -1319,7 +1342,7 @@ class TestBuildFFFirmPanel:
         assert panel["id"].to_list() == [1, 2]
         assert panel["me"].to_list() == [100.0, None]
         assert panel["prc"].to_list() == [8.0, 7.0]
-        held = add_ff_buy_and_hold_weights(load_ff_universe(test_paths, "monthly"), "monthly")
+        held = add_ff_buy_and_hold_weights(load_ff_universe(test_paths, "monthly"))
         assert held["id"].sort().to_list() == [1, 2]
 
 
@@ -1344,9 +1367,9 @@ def _factor_panel(rows: list[tuple]) -> pl.DataFrame:
     ).with_columns(sec=pl.col("id"), ret_lag_dif=pl.lit(0))
 
 
-def _weights(rows: list[tuple], freq: str = "monthly") -> dict[tuple[int, date], float | None]:
+def _weights(rows: list[tuple]) -> dict[tuple[int, date], float | None]:
     """add_ff_buy_and_hold_weights on (excntry, id, date, ret, me) rows -> {(id, date): w}."""
-    out = add_ff_buy_and_hold_weights(_factor_panel(rows), freq)
+    out = add_ff_buy_and_hold_weights(_factor_panel(rows))
     return {(i, d): w for i, d, w in out.select("id", "date", "w").iter_rows()}
 
 
@@ -1386,9 +1409,7 @@ class TestAddFFBuyAndHoldWeights:
                 ("USA", 1, date(2020, 8, 31), 0.0, 40.0),
             ]
         ).with_columns(sec=pl.Series([10, 10, 10, 11, 11, 11]))
-        out = add_ff_buy_and_hold_weights(panel, "monthly").filter(
-            pl.col("date") == date(2020, 8, 31)
-        )
+        out = add_ff_buy_and_hold_weights(panel).filter(pl.col("date") == date(2020, 8, 31))
         assert dict(out.select("sec", "w").iter_rows()) == pytest.approx({10: 110.0, 11: 40.0})
 
     def test_new_year_restarts_from_june(self):
@@ -1419,20 +1440,14 @@ class TestAddFFBuyAndHoldWeights:
         assert w[(1, date(2020, 10, 31))] == pytest.approx(110.0)
 
     def test_market_closure_is_not_a_gap(self):
-        """Daily: a stock whose previous row is the market's previous trading date
-        keeps its weight even 7 days later (an exchange closure)."""
-        w = _weights(
-            [
-                ("USA", 1, date(2001, 6, 29), 0.0, 100.0),
-                ("USA", 1, date(2001, 9, 10), 0.0, 100.0),
-                ("USA", 1, date(2001, 9, 17), -0.05, 95.0),
-                ("USA", 2, date(2001, 9, 10), 0.0, 50.0),
-                ("USA", 2, date(2001, 9, 17), -0.05, 47.5),
-            ],
-            freq="daily",
+        """Daily: a row whose previous row is the market's previous trading date is
+        contiguous even 7 days later (an exchange closure)."""
+        rows = [(1, date(2001, 9, 10)), (1, date(2001, 9, 17)), (2, date(2001, 9, 17))]
+        lf = pl.LazyFrame(
+            {"excntry": "USA", "id": [i for i, _ in rows], "date": [d for _, d in rows]}
         )
-        assert w[(1, date(2001, 9, 17))] == 100.0
-        assert w[(2, date(2001, 9, 17))] is None  # no June row: first row's base is null
+        out = af._add_ff_contiguous(lf, "daily", ["id"]).collect()
+        assert out["contiguous"].to_list() == [None, True, None]
 
     def test_nonpositive_lagged_me_nulls_weight(self):
         w = _weights(
@@ -1467,20 +1482,7 @@ class TestAddFFBuyAndHoldWeights:
                 ("GBR", 1, date(2020, 8, 31), 0.1, 110.0),
             ]
         ).with_columns(ret_lag_dif=pl.Series([0, lag_dif]))
-        out = add_ff_buy_and_hold_weights(panel, "monthly")
-        assert out["id"].to_list() == [1, 1]
-        assert (out["ret"][1] is not None) is kept
-
-    @pytest.mark.parametrize(("lag_dif", "kept"), [(5, True), (6, False)])
-    def test_gap_spanning_return_nulled_daily(self, lag_dif, kept):
-        """Daily: more than 5 days nulls the return."""
-        panel = _factor_panel(
-            [
-                ("GBR", 1, date(2020, 6, 30), 0.0, 100.0),
-                ("GBR", 1, date(2020, 7, 7), 0.1, 110.0),
-            ]
-        ).with_columns(ret_lag_dif=pl.Series([0, lag_dif]))
-        out = add_ff_buy_and_hold_weights(panel, "daily")
+        out = add_ff_buy_and_hold_weights(panel)
         assert out["id"].to_list() == [1, 1]
         assert (out["ret"][1] is not None) is kept
 
@@ -1493,7 +1495,14 @@ class TestAddFFBuyAndHoldWeights:
                 ("USA", 3, date(2020, 7, 31), 0.0, None),
             ]
         )
-        assert add_ff_buy_and_hold_weights(panel, "monthly")["id"].sort().to_list() == [1, 2, 3]
+        assert add_ff_buy_and_hold_weights(panel)["id"].sort().to_list() == [1, 2, 3]
+
+
+def _write_market_days(test_paths, excntry: str, days: list[date]) -> None:
+    """market_returns_daily rows, the trading days build_ff_daily_holdings reads."""
+    pl.DataFrame({"excntry": [excntry] * len(days), "date": days}).write_parquet(
+        test_paths.interim_dir / "market_returns_daily.parquet"
+    )
 
 
 class TestBuildFFDailyHoldings:
@@ -1502,19 +1511,18 @@ class TestBuildFFDailyHoldings:
 
     def test_held_every_trading_day_from_monthly_weight(self, test_paths):
         """GBR trades on July 1, 2 and 3. Stock 1 has no July 2 row and a July 3 return
-        over two days, kept whole; stock 2 stops after July 1 and earns 0 to month
-        end; stock 3 has no monthly return, so it isn't held (its rows only make
-        July 2 a trading day), and stock 4 has no monthly weight."""
+        over two days, kept whole, on a day it is off the main exchange; stock 2
+        stops after July 1 and earns 0 to month end; stock 3 has no monthly return,
+        so it isn't held, and stock 4 has no monthly weight."""
         jul = [date(2020, 7, d) for d in (1, 2, 3)]
         eom = date(2020, 7, 31)
         gbr = {"excntry": "GBR", "source_crsp": 0, "eom": eom}
-        _write_raw_dsf(test_paths, jul[0], ["N"])
-        _write_world_msf(test_paths, [{"id": 1, "eom": date(2020, 6, 30), **gbr}])
+        _write_market_days(test_paths, "GBR", jul)
         _write_world_dsf(
             test_paths,
             [
                 {"id": 1, "date": jul[0], "ret": 0.1, **gbr},
-                {"id": 1, "date": jul[2], "ret": 0.2, "ret_lag_dif": 2, **gbr},
+                {"id": 1, "date": jul[2], "ret": 0.2, "ret_lag_dif": 2, "exch_main": 0, **gbr},
                 {"id": 2, "date": jul[0], "ret": -0.5, **gbr},
                 {"id": 3, "date": jul[1], "ret": 0.0, **gbr},
                 {"id": 4, "date": jul[2], "ret": 0.0, **gbr},
@@ -1536,6 +1544,39 @@ class TestBuildFFDailyHoldings:
         assert out["date"].to_list() == jul * 2
         assert out["ret"].to_list() == pytest.approx([0.1, 0.0, 0.2, -0.5, 0.0, 0.0])
         assert out["w"].to_list() == pytest.approx([100.0, 110.0, 110.0, 50.0, 25.0, 25.0])
+
+    def test_return_off_the_calendar_rolls_to_a_trading_day(self, test_paths):
+        """July 1 and 3 are trading days. Stock 1's July 2 return compounds into July 3,
+        and its July 6 return, after the month's last trading day, into July 3 too.
+        Stock 2 trades only on July 2: its return lands on July 3."""
+        jul = [date(2020, 7, d) for d in (1, 2, 3, 6)]
+        eom = date(2020, 7, 31)
+        gbr = {"excntry": "GBR", "source_crsp": 0, "eom": eom}
+        _write_market_days(test_paths, "GBR", [jul[0], jul[2]])
+        _write_world_dsf(
+            test_paths,
+            [
+                {"id": 1, "date": d, "ret": r, **gbr}
+                for d, r in zip(jul, (0.1, 0.5, 0.2, 0.1), strict=True)
+            ]
+            + [{"id": 2, "date": jul[1], "ret": -0.5, **gbr}],
+        )
+        monthly = pl.DataFrame(
+            {
+                "excntry": ["GBR"] * 2,
+                "id": [1, 2],
+                "sec": [1, 2],
+                "date": [eom] * 2,
+                "ret": [1.1 * 1.5 * 1.2 * 1.1 - 1, -0.5],
+                "w": [100.0, 50.0],
+            }
+        )
+        out = build_ff_daily_holdings(test_paths, monthly).sort("id", "date")
+        assert out["date"].to_list() == [jul[0], jul[2]] * 2
+        assert out["ret"].to_list() == pytest.approx([0.1, 1.5 * 1.2 * 1.1 - 1, 0.0, -0.5])
+        assert out["w"].to_list() == pytest.approx([100.0, 110.0, 50.0, 50.0])
+        compounded = out.group_by("id").agg(ret=(1 + pl.col("ret")).product() - 1).sort("id")
+        assert compounded["ret"].to_list() == pytest.approx(monthly["ret"].to_list())
 
 
 # =============================================================================
