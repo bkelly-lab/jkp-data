@@ -69,7 +69,7 @@ Jensen is at Yale School of Management; \url{www.tijensen.com}. Kelly is at AQR 
 	year = {2023}
 }	
 	\end{verbatim}
-	\item The Global Factor Data includes 407 characteristics and their associated factor portfolios (no factor portfolio is constructed for \texttt{eqnpo\_60m}).  This is a superset of the 153 factors analyzed in Jensen, Kelly, and Pedersen (2023).
+	\item The Global Factor Data includes 408 characteristics and their associated factor portfolios (no factor portfolio is constructed for \texttt{eqnpo\_60m}).  This is a superset of the 153 factors analyzed in Jensen, Kelly, and Pedersen (2023).
         \item This documentation is grouped into sections covering data downloads, identifier variables, industry identifiers, helper functions, accounting characteristics, market-based characteristics, detailed characteristic construction, FX conversion rate construction, and factor details and citations.
             \begin{itemize}
                 \item Data downloads describe the files available on jkpfactors.com/factor-returns and their columns.
@@ -1874,6 +1874,8 @@ The abbreviation is used to refer to the accounting variable. A suffix of '\mbox
     
     \hypertarget{alt2}{Altman Z-Score} & z\_score & Outlined in detail \hyperlink{alt}{here} \\
     
+    \hypertarget{chs2}{Campbell-Hilscher-Szilagyi Distress Score} & distress & Outlined in detail \hyperlink{chs}{here} \\
+    
     \hypertarget{kap2}{Kaplan-Zingales Index} & kz\_index & Outlined in detail \hyperlink{kap}{here} \\
     
     \hypertarget{intval2}{Intrinsic Value} & intrinsic\_value & Outlined in detail \hyperlink{intval}{here} \\
@@ -2479,6 +2481,34 @@ $\\
                     \begin{equation*}
                         z\_score_t = 1.2 \times \_z\_wc_t + 1.4 \times \_z\_re_t + 3.3 \times \_z\_eb_t + 0.6 \times \_z\_me_t + 1.0 \times \_z\_sa_t
                     \end{equation*}
+            \end{itemize}
+
+        \item \hyperlink{chs2}{\hypertarget{chs}{Campbell-Hilscher-Szilagyi Distress Score}}, computed as in the code of \citeA{stambaugh2017}
+            \begin{itemize}
+                \item Accounting inputs, per report, with $MTA_t = LT_t + ME\_FISCAL_t$:
+                    \begin{align*}
+                        BE_t &= SEQ_t, \text{ else } CEQ_t + PSTK_t, \text{ else } AT_t - LT_t; \text{ minus } PSTK_t \text{ (0 if missing)} \\
+                        ABE_t &= BE_t + 0.1 \times (ME\_FISCAL_t - BE_t), \text{ set to } 0.001 \text{ if negative} \\
+                        NIMTA_t &= \frac{NI_t}{MTA_t}, \quad TLMTA_t = \frac{LT_t}{MTA_t}, \quad CASHMTA_t = \frac{CHE_t}{MTA_t}, \quad MB_t = \frac{ME\_FISCAL_t}{ABE_t}
+                    \end{align*}
+                    $NI_t$ is the quarter's net income including extraordinary items (NIX\_QTR\mbox{*}) in quarterly data and NIX\mbox{*}$_t / 4$ in annual data. The inputs follow the public date of their report. In the United States they come from quarterly reports only; elsewhere the quarterly value is used when the annual one is missing or the quarterly report is later.
+                \item Market inputs, per month, from the firm's primary security in the main universe, all in USD and taken from the previous month:
+                    \begin{align*}
+                        EXRET_t &= \log(1 + RET_t) - \log(1 + MKT\_VW_t) \\
+                        RSIZE_t &= \log\left(\frac{ME_t}{\sum ME_t \text{ in the country}}\right) \\
+                        PRICE_t &= \log(\min(PRC_t, 15))
+                    \end{align*}
+                    $SIGMA_t = \sqrt{252 / N \times \sum r_d^2}$ over the $N$ daily returns $r_d$ of the three calendar months before month $t$.
+                \item Averages, with $\phi = 2^{-1/3}$, each requiring every term and consecutive months:
+                    \begin{align*}
+                        NIMTAAVG_t &= \frac{1 - \phi^3}{1 - \phi^{12}} \left(NIMTA_t + \phi NIMTA_{t-3} + \phi^2 NIMTA_{t-6} + \phi^3 NIMTA_{t-9}\right) \\
+                        EXRETAVG_t &= \frac{1 - \phi}{1 - \phi^{12}} \sum_{j=0}^{11} \phi^j EXRET_{t-j}
+                    \end{align*}
+                \item Missing $NIMTA$, $EXRET$ and $SIGMA$ (the latter only for stocks with daily data in the month) are set to their country-month mean. $MB$, $TLMTA$ and $CASHMTA$ take the previous month's value, missing after a gap of 6 months or more. Every input except $PRICE$ is winsorized at the 5th and 95th percentiles of its country-month. A mean or a percentile needs at least 10 stocks; otherwise the score is missing.
+                \item Characteristic:
+                    \begin{align*}
+                        distress_t =& -9.164 - 20.264 \times NIMTAAVG_t + 1.416 \times TLMTA_t - 7.129 \times EXRETAVG_t + 1.411 \times SIGMA_t - \\ &0.045 \times RSIZE_t - 2.132 \times CASHMTA_t + 0.075 \times MB_t - 0.058 \times PRICE_t
+                    \end{align*}
             \end{itemize}
 
         \item \hyperlink{kap2}{\hypertarget{kap}{Kaplan-Zingales Index}}

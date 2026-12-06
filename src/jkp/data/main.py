@@ -5,6 +5,7 @@ from .aux_functions import (
     add_ret_exc_wins,
     ap_factor_model_data,
     bidask_hl,
+    chs_distress,
     classify_stocks_size_groups,
     combine_ann_qtr_chars,
     combine_crsp_comp_sf,
@@ -12,6 +13,7 @@ from .aux_functions import (
     create_acc_chars,
     create_world_data_prelim,
     crsp_industry,
+    distress_acc_inputs,
     download_raw_data_tables,
     ff_ind_class,
     filter_dsf,
@@ -151,7 +153,7 @@ def run_pipeline(
         interim / "achars_world.parquet",
         4,
         18,
-        acc_chars_list(),
+        acc_chars_list() + distress_acc_inputs(),
         interim / "world_msf.parquet",
         "",
     )
@@ -161,9 +163,10 @@ def run_pipeline(
         interim / "qchars_world.parquet",
         4,
         18,
-        acc_chars_list(),
+        acc_chars_list() + distress_acc_inputs(),
         interim / "world_msf.parquet",
         "_qitem",
+        quarterly=True,
     )
     combine_ann_qtr_chars(
         paths,
@@ -171,6 +174,15 @@ def run_pipeline(
         interim / "qchars_world.parquet",
         acc_chars_list(),
         "_qitem",
+    )
+    chs_distress(
+        paths,
+        interim / "achars_world.parquet",
+        interim / "qchars_world.parquet",
+        "_qitem",
+        interim / "world_msf.parquet",
+        interim / "world_dsf.parquet",
+        interim / "market_returns.parquet",
     )
     market_chars_monthly(paths, interim / "world_msf.parquet", interim / "market_returns.parquet")
     create_world_data_prelim(
