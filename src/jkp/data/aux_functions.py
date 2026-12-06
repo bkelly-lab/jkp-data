@@ -4115,7 +4115,8 @@ def standardized_accounting_data(
         2) Load & filter raw GLOBAL and/or NA (annual/quarterly) via helper; add computed fields (e.g., ni, niq, ppegtq); drop vars as needed; apply INDFMT resolver;
            add annual csho_gr1 and ncsho_gr1 (add_csho_gr1), which need the same source's
            previous report.
-        3) If world: concat NA+GLOBAL and break ties per key by preferring NA.
+        3) If world: concat NA+GLOBAL; where both report the same firm-period (annual: gvkey, datadate;
+           quarterly: gvkey, fyr, fyearq, fqtr), keep the GLOBAL row.
         4) If convert_to_usd: join FX and convert listed vars (annual & quarterly).
         5) Load ME and join to annual/quarterly panels.
         6) Quarterly: quarterize …y → …y_q, coalesce to …q; create ni_qtr/nix_qtr/sale_qtr/ocf_qtr; cumulate 4Q flows with continuity checks; normalize currency codes; de-dupe, prefer later/NA rows. Add the annual-only items (e.g., emp, csho_gr1) as nulls. Keep the announcement date rdq (null in Global, which has none).
