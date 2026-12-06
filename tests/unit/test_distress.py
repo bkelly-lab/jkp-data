@@ -19,10 +19,6 @@ def _eom(y: int, m: int) -> date:
 
 def _report(**kw: float | None) -> pl.LazyFrame:
     base = {
-        "seq": 50.0,
-        "ceq": 40.0,
-        "pstk": 5.0,
-        "at": 300.0,
         "lt": 200.0,
         "che": 20.0,
         "me_fiscal": 100.0,
@@ -37,36 +33,19 @@ def _report(**kw: float | None) -> pl.LazyFrame:
 class TestAccountingInputs:
     def test_quarterly_ratios(self) -> None:
         out = af.add_distress_acc_inputs(_report(), quarterly=True).collect().row(0, named=True)
-        # BE = seq - pstk = 45; adjusted = 45 + 0.1 * (100 - 45) = 50.5; MTA = 300.
+        # adjusted be_x = 60 + 0.1 * (100 - 60) = 64; MTA = 200 + 100 = 300.
         assert out["chs_nimta"] == pytest.approx(4 / 300)
         assert out["chs_tlmta"] == pytest.approx(200 / 300)
         assert out["chs_cashmta"] == pytest.approx(20 / 300)
-        assert out["chs_mb"] == pytest.approx(100 / 50.5)
-
-    def test_mb_with_be_x(self) -> None:
-        out = af.add_distress_acc_inputs(_report(), quarterly=True).collect()
-        # adjusted be_x = 60 + 0.1 * (100 - 60) = 64
-        assert out["chs_mb_bex"].item() == pytest.approx(100 / 64)
+        assert out["chs_mb"] == pytest.approx(100 / 64)
 
     def test_annual_uses_a_quarter_of_nix(self) -> None:
         out = af.add_distress_acc_inputs(_report(), quarterly=False).collect()
         assert out["chs_nimta"].item() == pytest.approx(3 / 300)
 
-    @pytest.mark.parametrize(
-        ("kw", "be"),
-        [
-            ({"seq": None}, 40.0),  # ceq + pstk - pstk
-            ({"seq": None, "ceq": None}, 95.0),  # at - lt - pstk
-            ({"seq": None, "pstk": None}, 100.0),  # at - lt, pstk as 0
-        ],
-    )
-    def test_book_equity_ladder(self, kw: dict[str, float | None], be: float) -> None:
-        out = af.add_distress_acc_inputs(_report(**kw), quarterly=True).collect()
-        assert out["chs_mb"].item() == pytest.approx(100 / (be + 0.1 * (100 - be)))
-
-    def test_negative_adjusted_book_equity_is_floored(self) -> None:
-        out = af.add_distress_acc_inputs(_report(seq=-500.0), quarterly=True).collect()
-        assert out["chs_mb"].item() == pytest.approx(100 / 0.001)
+    def test_missing_be_x_gives_missing_mb(self) -> None:
+        out = af.add_distress_acc_inputs(_report(be_x=None), quarterly=True).collect()
+        assert out["chs_mb"].item() is None
 
 
 def _msf(rows: list[tuple]) -> pl.LazyFrame:
