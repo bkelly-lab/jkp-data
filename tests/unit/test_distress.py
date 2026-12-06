@@ -77,7 +77,7 @@ def _msf(rows: list[tuple]) -> pl.LazyFrame:
             "ret_lag_dif": pl.Int64,
         },
         orient="row",
-    ).with_columns(primary_sec=1, common=1, exch_main=1, obs_main=1)
+    ).with_columns(primary_sec=1, common=1, exch_main=1, obs_main=1, source_crsp=1)
 
 
 class TestMarketPanel:
@@ -100,6 +100,27 @@ class TestMarketPanel:
         assert feb["PRICE"] == pytest.approx(pl.Series([15.0]).log()[0])  # capped at 15
         assert apr["EXRET"] is None  # March is missing
 
+    def test_us_uses_the_crsp_sample(self) -> None:
+        msf = _msf(
+            [
+                (1, "A", "USA", _eom(2000, 1), 30.0, 20.0, 0.0, 1),
+                (1, "A", "USA", _eom(2000, 2), 30.0, 20.0, 0.0, 1),
+                (2, "A", "USA", _eom(2000, 2), 10.0, 20.0, 0.0, 1),  # second share class
+                (3, "C", "USA", _eom(2000, 2), 60.0, 20.0, 0.0, 1),  # Compustat-only
+            ]
+        ).with_columns(
+            primary_sec=pl.when(pl.col("id") == 2).then(0).otherwise(1),
+            source_crsp=pl.when(pl.col("id") == 3).then(0).otherwise(1),
+        )
+        mkt = pl.LazyFrame(
+            {"excntry": "USA", "eom": [_eom(2000, m) for m in (1, 2)], "mkt_vw": 0.0}
+        )
+        out = af._distress_market_panel(msf, mkt).collect()
+        assert out["gvkey"].unique().to_list() == ["A"]
+        # RSIZE is lagged: February's value is January's 30 / 30; check the total via March
+        assert out.filter(pl.col("eom") == _eom(2000, 2))["RSIZE"].item() == pytest.approx(0.0)
+        assert af._distress_market_panel(msf, mkt).collect().height == 2
+
 
 class TestSigma:
     def test_three_prior_months_only(self) -> None:
@@ -107,7 +128,7 @@ class TestSigma:
             (1, _eom(2000, m), r) for m, r in [(1, 0.1), (2, 0.2), (3, 0.3), (4, 0.4), (5, 9.0)]
         ]
         dsf = pl.LazyFrame(rows, schema=["id", "eom", "ret"], orient="row").with_columns(
-            primary_sec=1, common=1, exch_main=1, obs_main=1
+            excntry=pl.lit("USA"), primary_sec=1, common=1, exch_main=1, obs_main=1, source_crsp=1
         )
         out = af._distress_sigma(dsf).collect().filter(pl.col("eom") == _eom(2000, 5))
         assert out["SIGMA"].item() == pytest.approx((252 / 3 * (0.04 + 0.09 + 0.16)) ** 0.5)
