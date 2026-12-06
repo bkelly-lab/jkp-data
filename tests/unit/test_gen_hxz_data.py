@@ -33,7 +33,7 @@ from jkp.data.config import (
     FACTOR_MIN_STOCKS_BP,
     US_EXCNTRY,
 )
-from tests.unit.test_gen_ff_data import _write_world_dsf, _write_world_msf
+from tests.unit.test_gen_ff_data import _write_world_msf
 
 
 def _write_acc(path, rows):
@@ -647,7 +647,7 @@ class TestBuildHxzPanel:
             ],
         )
 
-        out = build_hxz_panel(test_paths, "monthly").sort("id", "date")
+        out = build_hxz_panel(test_paths).sort("id", "date")
 
         assert out["id"].to_list() == [1, 1, 1, 2]
         assert out["me_lag1"].to_list() == [None, 10.0, None, None]
@@ -668,7 +668,7 @@ class TestBuildHxzPanel:
             ],
         )  # fmt: skip
 
-        out = build_hxz_panel(test_paths, "monthly").sort("id", "date")
+        out = build_hxz_panel(test_paths).sort("id", "date")
 
         assert out["me"].to_list() == [10.0, None, 30.0, None, 5.0]
         assert out["me_lag1"].to_list() == [None, 10.0, None, None, None]
@@ -684,7 +684,7 @@ class TestBuildHxzPanel:
             ],
         )  # fmt: skip
 
-        out = build_hxz_panel(test_paths, "monthly").sort("id", "date")
+        out = build_hxz_panel(test_paths).sort("id", "date")
 
         assert out["ret"].to_list() == [0.01, None, None]
 
@@ -707,24 +707,10 @@ class TestBuildHxzPanel:
             ],
         )
 
-        out = build_hxz_panel(test_paths, "monthly").sort("id")
+        out = build_hxz_panel(test_paths).sort("id")
 
         assert out["id"].to_list() == [1, 2, 5, 101, 102, 103]
         assert out["bp_pool"].to_list() == [True, False, True, True, False, True]
-
-    def test_date_start(self, test_paths):
-        _write_panel_inputs(
-            test_paths,
-            [
-                {"id": 1, "eom": _JAN, **self._NYSE},
-                {"id": 1, "eom": _FEB, **self._NYSE},
-                {"id": 1, "eom": _APR, **self._NYSE},
-            ],
-        )
-
-        out = build_hxz_panel(test_paths, "monthly", date_start=date(2020, 2, 1))
-
-        assert out.sort("date")["date"].to_list() == [_FEB, _APR]
 
     def test_us_is_fin_from_world_sic(self, test_paths):
         """US: SIC 6000-6999 on world_msf sic; no sic is non-financial; NAICS is ignored."""
@@ -739,7 +725,7 @@ class TestBuildHxzPanel:
             ],
         )
 
-        out = build_hxz_panel(test_paths, "monthly").sort("id")
+        out = build_hxz_panel(test_paths).sort("id")
 
         assert out["is_fin"].to_list() == [True, False, False, False]
         assert out["size_pool_any_be"].all()
@@ -761,56 +747,10 @@ class TestBuildHxzPanel:
             ],
         )
 
-        out = build_hxz_panel(test_paths, "monthly").sort("id")
+        out = build_hxz_panel(test_paths).sort("id")
 
         assert out["is_fin"].to_list() == [True, True, True, False, False, True, True, False, False]
         assert not out["size_pool_any_be"].any()
-
-    def test_daily_me_lag1_is_previous_row_and_has_no_industry(self, test_paths):
-        d = [date(2020, 6, 1), date(2020, 6, 2), date(2020, 6, 3)]
-        eom = date(2020, 6, 30)
-        pl.DataFrame(
-            {
-                "permno": [1, 1, 1, 2],
-                "dlycaldt": [*d, d[0]],
-                "usincflg": ["Y"] * 4,
-                "primaryexch": ["N"] * 4,
-                "permco": [1, 1, 1, 2],
-                "siccd": [None] * 4,
-            },
-            schema_overrides={"siccd": pl.Int64},
-        ).write_parquet(test_paths.raw_tables_dir / "crsp_dsf_v2.parquet")
-        _write_no_naics_history(test_paths)
-        gbr = {"excntry": "GBR", "source_crsp": 0, "eom": eom}
-        _write_world_dsf(
-            test_paths,
-            [
-                {"id": 1, "date": d[0], "me": 10.0, "eom": eom},
-                {"id": 1, "date": d[1], "me": 11.0, "eom": eom, "ret_lag_dif": 9},
-                {"id": 1, "date": d[2], "me": 12.0, "eom": eom},
-                {"id": 2, "date": d[0], "me": 7.0, "eom": eom},
-                {"id": 101, "date": d[0], "me": 5.0, **gbr},
-                {"id": 101, "date": d[1], "me": 6.0, **gbr},
-                {"id": 102, "date": d[1], "me": None, **gbr},
-            ],
-        )
-        _write_world_msf(
-            test_paths,
-            [
-                {"id": i, "eom": date(2020, 5, 31), "excntry": "GBR", "source_crsp": 0}
-                for i in (101, 102)
-            ],
-        )
-
-        out = build_hxz_panel(test_paths, "daily").sort("id", "date")
-
-        assert out.columns == ["excntry", "date", "me", "bp_pool", "id", "ret", "me_lag1"]
-        assert out.filter(pl.col("id") == 1)["me_lag1"].to_list() == [None, 10.0, 11.0]
-        assert out.filter(pl.col("id") == 2)["me_lag1"].to_list() == [None]
-        assert out.filter(pl.col("id") == 101)["me_lag1"].to_list() == [None, 5.0]
-        assert out.filter(pl.col("id") == 102)["me"].to_list() == [None]  # stays
-        # a return over more than FF_RET_MAX_GAP_DAYS days is null
-        assert out.filter(pl.col("id") == 1)["ret"].to_list() == [0.01, None, 0.01]
 
 
 class TestAssignHxzPortfolios:
@@ -986,7 +926,7 @@ class TestComputeHxzFactorReturns:
         """Build a panel with sizeport/invport/roeport pre-assigned."""
         return pl.DataFrame(buckets_data).with_columns(
             pl.col("date").cast(pl.Date),
-            pl.col("ret", "me_lag1").cast(pl.Float64),
+            pl.col("ret", "w").cast(pl.Float64),
             pl.col("sizeport", "invport", "roeport").cast(pl.Int64),
         )
 
@@ -1002,7 +942,7 @@ class TestComputeHxzFactorReturns:
                     "id": i,
                     "date": date_,
                     "ret": 0.10,
-                    "me_lag1": 1.0,
+                    "w": 1.0,
                     "sizeport": 1,
                     "invport": 2,
                     "roeport": 2,
@@ -1016,7 +956,7 @@ class TestComputeHxzFactorReturns:
                     "id": i,
                     "date": date_,
                     "ret": -0.05,
-                    "me_lag1": 1.0,
+                    "w": 1.0,
                     "sizeport": 2,
                     "invport": 2,
                     "roeport": 2,
@@ -1037,7 +977,7 @@ class TestComputeHxzFactorReturns:
                     "id": i,
                     "date": date_,
                     "ret": 0.05,
-                    "me_lag1": 1.0,
+                    "w": 1.0,
                     "sizeport": 1,
                     "invport": 1,
                     "roeport": 2,
@@ -1050,7 +990,7 @@ class TestComputeHxzFactorReturns:
                     "id": i,
                     "date": date_,
                     "ret": -0.02,
-                    "me_lag1": 1.0,
+                    "w": 1.0,
                     "sizeport": 1,
                     "invport": 3,
                     "roeport": 2,
@@ -1071,7 +1011,7 @@ class TestComputeHxzFactorReturns:
                     "id": i,
                     "date": date_,
                     "ret": 0.08,
-                    "me_lag1": 1.0,
+                    "w": 1.0,
                     "sizeport": 1,
                     "invport": 2,
                     "roeport": 3,
@@ -1084,7 +1024,7 @@ class TestComputeHxzFactorReturns:
                     "id": i,
                     "date": date_,
                     "ret": -0.03,
-                    "me_lag1": 1.0,
+                    "w": 1.0,
                     "sizeport": 1,
                     "invport": 2,
                     "roeport": 1,
@@ -1106,7 +1046,7 @@ class TestComputeHxzFactorReturns:
                 "id": 1,
                 "date": date_,
                 "ret": 0.10,
-                "me_lag1": 1.0,
+                "w": 1.0,
                 "sizeport": 1,
                 "invport": 2,
                 "roeport": 2,
@@ -1117,7 +1057,7 @@ class TestComputeHxzFactorReturns:
                 "id": 2,
                 "date": date_,
                 "ret": -0.05,
-                "me_lag1": 1.0,
+                "w": 1.0,
                 "sizeport": 2,
                 "invport": 2,
                 "roeport": 2,
@@ -1142,7 +1082,7 @@ class TestComputeHxzFactorReturns:
                 "id": i,
                 "date": date_,
                 "ret": r,
-                "me_lag1": 1.0,
+                "w": 1.0,
                 "sizeport": 1,
                 "invport": 2,
                 "roeport": 2,
@@ -1154,7 +1094,7 @@ class TestComputeHxzFactorReturns:
                 "id": 10 + i,
                 "date": date_,
                 "ret": 0.0,
-                "me_lag1": 1.0,
+                "w": 1.0,
                 "sizeport": 2,
                 "invport": 2,
                 "roeport": 2,
@@ -1176,7 +1116,7 @@ class TestComputeHxzFactorReturns:
                 "id": 1,
                 "date": date_,
                 "ret": 0.01,
-                "me_lag1": 1.0,
+                "w": 1.0,
                 "sizeport": 1,
                 "invport": 2,
                 "roeport": 2,
@@ -1187,8 +1127,8 @@ class TestComputeHxzFactorReturns:
         for col in ("excntry", "date", "me_hxz", "ia_hxz", "roe_hxz"):
             assert col in result.columns
 
-    def test_null_me_lag1_excluded(self):
-        """Stocks with null or zero me_lag1 excluded from VW sum."""
+    def test_null_weight_excluded(self):
+        """Stocks with a null or zero weight are excluded from the VW sum."""
         date_ = date(2020, 1, 31)
         rows = [
             {
@@ -1196,7 +1136,7 @@ class TestComputeHxzFactorReturns:
                 "id": 1,
                 "date": date_,
                 "ret": 0.99,
-                "me_lag1": None,
+                "w": None,
                 "sizeport": 1,
                 "invport": 2,
                 "roeport": 2,
@@ -1206,7 +1146,7 @@ class TestComputeHxzFactorReturns:
                 "id": 2,
                 "date": date_,
                 "ret": 0.01,
-                "me_lag1": 1.0,
+                "w": 1.0,
                 "sizeport": 1,
                 "invport": 2,
                 "roeport": 2,
@@ -1216,7 +1156,7 @@ class TestComputeHxzFactorReturns:
                 "id": 3,
                 "date": date_,
                 "ret": 0.0,
-                "me_lag1": 1.0,
+                "w": 1.0,
                 "sizeport": 2,
                 "invport": 2,
                 "roeport": 2,
@@ -1224,7 +1164,7 @@ class TestComputeHxzFactorReturns:
         ]
         df = self._make_panel(rows)
         result = compute_hxz_factor_returns(df, min_stocks_pf=1)
-        # id=1 excluded (null me_lag1); small VW = 0.01; big VW = 0.0
+        # id=1 excluded (null w); small VW = 0.01; big VW = 0.0
         assert result["me_hxz"][0] == pytest.approx(0.01)
 
     def test_sorted_by_excntry_date(self):
@@ -1235,7 +1175,7 @@ class TestComputeHxzFactorReturns:
                 "id": 1,
                 "date": date(2020, 2, 28),
                 "ret": 0.01,
-                "me_lag1": 1.0,
+                "w": 1.0,
                 "sizeport": 1,
                 "invport": 2,
                 "roeport": 2,
@@ -1245,7 +1185,7 @@ class TestComputeHxzFactorReturns:
                 "id": 2,
                 "date": date(2020, 1, 31),
                 "ret": 0.01,
-                "me_lag1": 1.0,
+                "w": 1.0,
                 "sizeport": 1,
                 "invport": 2,
                 "roeport": 2,
