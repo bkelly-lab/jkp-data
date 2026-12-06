@@ -814,7 +814,7 @@ def gen_world_dsf(
     """World daily panel — ROW only.
 
     Every builder that reads ``world_dsf.parquet`` filters
-    ``excntry != USA`` (see ``_mp_world_load_world_dsf``,
+    ``excntry != USA`` (see ``_mp_world_load_world_data``,
     ``ff_load_world_panel``, ``hxz_load_panel_row``). Emitting US rows is
     dead weight that pushes the parquet over GitHub's 100 MB hard limit
     on a synthetic build large enough to exercise ROW breakpoints.

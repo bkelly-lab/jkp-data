@@ -391,6 +391,7 @@ MP_WORLD_JKP_CHAR = {
     "NOA": "noa_at",  # higher NOA -> overpriced (asc)
     "OSCORE": "o_score",  # higher O -> overpriced (asc)
     "ROA": "niq_at",  # higher ROA -> underpriced; flip -> descending
+    "DISTRESS": "distress",  # higher distress -> overpriced (asc)
 }
 
 

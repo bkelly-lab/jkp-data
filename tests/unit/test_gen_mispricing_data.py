@@ -67,9 +67,7 @@ from jkp.data.aux_functions import (
     _mp_spread_per_size_then_diff,
     _mp_truncate_thin,
     _mp_vw_monthly,
-    _mp_world_distress_lagged_inputs,
     _mp_world_load_world_data,
-    _mp_world_load_world_dsf,
     _mp_world_monthly_lagged_me_panel,
     _mp_world_percentile_rank_anomalies,
 )
@@ -2257,24 +2255,6 @@ class TestMpDistressUniverseRefs:
         out = _mp_distress_cs_mean(df, "NIMTA", ["eom"], min_obs=3)
         assert out.to_dicts() == [{"eom": _eom(2000, 1), "mean_NIMTA": 2.0}]
 
-    def test_world_sigma_fill_per_country(self):
-        e = _eom(2001, 6)
-        panel = pl.DataFrame({"id": [1, 2], "excntry": ["GBR", "FRA"], "eom": [e, e]}).with_columns(
-            [
-                pl.lit(0.1).alias(c)
-                for c in ["NIMTAAVG", "TLMTA", "EXRETAVG", "RSIZE", "CASHMTA", "MB", "PRICE"]
-            ]
-        )
-        sigma = pl.DataFrame(
-            {"id": [1, 2], "eom": [e, e], "SIGMA": [None, None], "excntry": ["GBR", "FRA"]},
-            schema_overrides={"SIGMA": pl.Float64},
-        )
-        sigma_mean = pl.DataFrame(
-            {"excntry": ["GBR", "FRA"], "eom": [e, e], "mean_SIGMA": [0.1, 0.2]}
-        )
-        out = _mp_world_distress_lagged_inputs(panel, sigma, sigma_mean).sort("id")
-        assert out["SIGMA"].to_list() == [0.1, 0.2]
-
 
 class TestMpPermnoLink:
     """US Compustat rows link to the CRSP securities carrying their gvkey in world_msf."""
@@ -2580,21 +2560,6 @@ class TestMpWorldGapReturns:
         out = _mp_world_load_world_data(tmp_path).sort("id")
         assert out["ret"].to_list() == [0.01, None, None]
         assert "ret_lag_dif" not in out.columns
-
-    def test_daily_loader_drops_returns_over_five_days(self, tmp_path):
-        n = 3
-        pl.DataFrame(
-            {
-                "id": [1, 2, 3],
-                "excntry": ["GBR"] * n,
-                "date": [date(2001, 1, 8)] * n,
-                "eom": [date(2001, 1, 31)] * n,
-                "ret": [0.01, 0.02, 0.03],
-                "ret_lag_dif": [3, 5, 6],
-                **_main_sample(n),
-            }
-        ).write_parquet(tmp_path / "world_dsf.parquet")
-        assert _mp_world_load_world_dsf(tmp_path)["id"].sort().to_list() == [1, 2]
 
     def test_daily_vw_excludes_gap_return(self, tmp_path):
         import duckdb
