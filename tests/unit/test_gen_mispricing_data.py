@@ -1189,104 +1189,24 @@ class TestMpDistressMarketInputs:
 
 
 class TestMpDistressBookEquityMb:
-    """Tests for _mp_distress_book_equity_mb: BEQ waterfall and MB computation."""
+    """Tests for _mp_distress_book_equity_mb: MB from jkp's be_x."""
 
-    def _cq_base(self, seqq=None, ceqq=None, pstkq=None, pstkrq=None, atq=None, ltq=None):
-        _eom(2000, 3)
-        return pl.DataFrame(
-            {
-                "permno": [1],
-                "datadate": [date(2000, 3, 31)],
-                "rdq": [date(2000, 4, 15)],
-                "rdq_crsp": [_eom(2000, 5)],
-                "lead_rdq_crsp": [_eom(2000, 8)],
-                "seqq": [seqq],
-                "ceqq": [ceqq],
-                "pstkq": [pstkq],
-                "pstkrq": [pstkrq],
-                "atq": [atq],
-                "ltq": [ltq],
-            }
+    def _run(self, be_x: float | None, me: float):
+        cq = pl.DataFrame(
+            {"permno": [1], "datadate": [date(2000, 3, 31)], "be_x": [be_x]},
+            schema_overrides={"be_x": pl.Float64},
         )
+        m3 = pl.DataFrame({"permno": [1], "eom": [_eom(2000, 3)], "me": [me]})
+        return _mp_distress_book_equity_mb(cq, m3)
 
-    def _m3_full(self, me: float = 5000.0):
-        """Lagged ME panel for the same eom as datadate.month_end."""
-        eom = _eom(2000, 3)
-        return pl.DataFrame(
-            {
-                "permno": [1],
-                "eom": [eom],
-                "PRC": [10.0],
-                "RET": [0.02],
-                "me": [me],
-                "shrcd": [10],
-                "exchcd": [1],
-                "siccd": [1000],
-            }
-        )
+    def test_mb_uses_be_x(self, tolerance):
+        # BE = 90 ($ millions) * 1000; adjusted = BE + 0.1 * (ME - BE)
+        result = self._run(90.0, 8000.0)
+        adj_be = 90000.0 + 0.1 * (8000.0 - 90000.0)
+        np.testing.assert_allclose(result["MB"][0], 8000.0 / adj_be, **tolerance.STANDARD)
 
-    def test_beq_seqq_branch(self, tolerance):
-        """BEQ uses seqq - pre_stock when seqq is not null."""
-        cq = self._cq_base(seqq=100.0, pstkrq=10.0)
-        m3 = self._m3_full(me=8000.0)
-        result = _mp_distress_book_equity_mb(cq, m3)
-        # BEQ = seqq + extra = seqq - pre_stock = 100 - 10 = 90
-        # BE = BEQ * 1000 = 90000
-        # adj_BE = BE + 0.1 * (ME - BE) = 90000 + 0.1*(8000-90000)
-        be = 100.0 - 10.0
-        BE = be * 1000
-        ME = 8000.0
-        adj_BE = BE + 0.1 * (ME - BE)
-        mb_expected = ME / adj_BE
-        assert "MB" in result.columns
-        np.testing.assert_allclose(result["MB"][0], mb_expected, **tolerance.STANDARD)
-
-    def test_beq_ceqq_branch(self, tolerance):
-        """When seqq is null but ceqq and pstkq present, BEQ = ceqq + pstkq - pre_stock."""
-        cq = self._cq_base(seqq=None, ceqq=80.0, pstkq=5.0, pstkrq=None)
-        m3 = self._m3_full(me=5000.0)
-        result = _mp_distress_book_equity_mb(cq, m3)
-        # pre_stock = coalesce(pstkrq=None, pstkq=5, 0) = 5; extra = -5
-        # BEQ = ceqq + pstkq + extra = 80 + 5 - 5 = 80
-        be = 80.0 * 1000
-        ME = 5000.0
-        adj_BE_raw = be + 0.1 * (ME - be)
-        adj_BE = max(adj_BE_raw, 1.0) if adj_BE_raw < 0 else adj_BE_raw
-        mb_expected = ME / adj_BE
-        np.testing.assert_allclose(result["MB"][0], mb_expected, **tolerance.STANDARD)
-
-    def test_beq_atq_ltq_branch(self, tolerance):
-        """When seqq and ceqq null, BEQ = atq - ltq - pre_stock."""
-        cq = self._cq_base(seqq=None, ceqq=None, pstkq=None, pstkrq=None, atq=200.0, ltq=100.0)
-        m3 = self._m3_full(me=5000.0)
-        result = _mp_distress_book_equity_mb(cq, m3)
-        # pre_stock = 0; extra = 0; BEQ = atq - ltq = 100
-        be = 100.0 * 1000
-        ME = 5000.0
-        adj_BE_raw = be + 0.1 * (ME - be)
-        adj_BE = max(adj_BE_raw, 1.0) if adj_BE_raw < 0 else adj_BE_raw
-        np.testing.assert_allclose(result["MB"][0], ME / adj_BE, **tolerance.STANDARD)
-
-    def test_negative_adj_be_floored_to_one(self, tolerance):
-        """adj_BE < 0 is set to 1.0 to avoid negative MB."""
-        # Make BE very negative: seqq = -10000, large pstk
-        cq = self._cq_base(seqq=-10000.0, pstkrq=0.0)
-        m3 = self._m3_full(me=5000.0)
-        result = _mp_distress_book_equity_mb(cq, m3)
-        # BE = -10000 * 1000 = -1e7; ME = 5000; adj_BE = -1e7 + 0.1*(5000-(-1e7)) < 0 → floor to 1
-        assert result["MB"][0] == pytest.approx(5000.0 / 1.0, rel=1e-6)
-
-    def test_mb_output_column_present(self):
-        """Output frame must contain MB column."""
-        cq = self._cq_base(seqq=50.0)
-        m3 = self._m3_full()
-        result = _mp_distress_book_equity_mb(cq, m3)
-        assert "MB" in result.columns
-
-
-# ===========================================================================
-# TestMpDistressNimtaavg
-# ===========================================================================
+    def test_missing_be_x_gives_missing_mb(self):
+        assert self._run(None, 8000.0)["MB"][0] is None
 
 
 class TestMpDistressNimtaavg:

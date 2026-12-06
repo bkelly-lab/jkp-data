@@ -8814,19 +8814,10 @@ def _mp_distress_market_inputs(crsp_full: pl.DataFrame, sp500_idx: pl.DataFrame)
 
 
 def _mp_distress_book_equity_mb(cq_base: pl.DataFrame, crsp_full: pl.DataFrame) -> pl.DataFrame:
+    """MB = ME at the quarter end / adjusted book equity, with jkp's be_x (positive, else
+    null) as book equity: adjusted BE = BE + 0.1 * (ME - BE)."""
     return (
-        cq_base.with_columns(pre_stock=pl.coalesce(col("pstkrq"), col("pstkq"), pl.lit(0.0)))
-        .with_columns(extra=-col("pre_stock"))
-        .with_columns(
-            BEQ=pl.when(col("seqq").is_not_null())
-            .then(col("seqq") + col("extra"))
-            .when(col("ceqq").is_not_null() & col("pstkq").is_not_null())
-            .then(col("ceqq") + col("pstkq") + col("extra"))
-            .when(col("atq").is_not_null() & col("ltq").is_not_null())
-            .then((col("atq") - col("ltq")) + col("extra"))
-            .otherwise(None)
-        )
-        .with_columns(eom_match=col("datadate").dt.month_end())
+        cq_base.with_columns(eom_match=col("datadate").dt.month_end())
         .join(
             crsp_full.select("permno", "eom", "me").rename({"me": "ME"}),
             left_on=["permno", "eom_match"],
@@ -8834,13 +8825,8 @@ def _mp_distress_book_equity_mb(cq_base: pl.DataFrame, crsp_full: pl.DataFrame) 
             how="inner",
         )
         .rename({"eom_match": "eom"})
-        .with_columns(BE=col("BEQ") * 1000)
+        .with_columns(BE=col("be_x") * 1000)
         .with_columns(adj_BE=col("BE") + 0.1 * (col("ME") - col("BE")))
-        .with_columns(
-            adj_BE=pl.when((col("adj_BE") < 0) & col("adj_BE").is_not_null())
-            .then(1.0)
-            .otherwise(col("adj_BE"))
-        )
         .with_columns(MB=safe_div(col("ME"), col("adj_BE"), "MB"))
     )
 
@@ -9059,18 +9045,9 @@ def _mp_distress_jkp_quarterly(
     compustat_quarterly: pl.DataFrame, jkp_interim_dir: Path
 ) -> pl.DataFrame:
     """SY's quarterly rows and rdq windows with jkp's quarterly items (acc_std_qtr) in
-    place of SY's: niq = nix_qtr, ltq = lt, cheq = che, seqq = seq, ceqq = ceq,
-    pstkq = pstk, atq = at; jkp has no pstkrq, so book equity subtracts pstk. USD rows
-    win a currency tie."""
-    items = {
-        "niq": "nix_qtr",
-        "ltq": "lt",
-        "cheq": "che",
-        "seqq": "seq",
-        "ceqq": "ceq",
-        "pstkq": "pstk",
-        "atq": "at",
-    }
+    place of SY's: niq = nix_qtr, ltq = lt, cheq = che, and jkp's book equity be_x in
+    place of SY's seqq/ceqq/pstkq/pstkrq/atq ladder. USD rows win a currency tie."""
+    items = {"niq": "nix_qtr", "ltq": "lt", "cheq": "che", "be_x": "be_x"}
     jkp = (
         pl.scan_parquet(jkp_interim_dir / "acc_std_qtr.parquet")
         .sort("gvkey", "datadate", col("curcd") != "USD")
@@ -9079,13 +9056,11 @@ def _mp_distress_jkp_quarterly(
             "gvkey",
             "datadate",
             *[col(j).alias(i) for i, j in items.items()],
-            pstkrq=pl.lit(None, dtype=pl.Float64),
         )
         .collect()
     )
-    return compustat_quarterly.drop([*items, "pstkrq"]).join(
-        jkp, on=["gvkey", "datadate"], how="left"
-    )
+    sy_items = ["niq", "ltq", "cheq", "seqq", "ceqq", "pstkq", "pstkrq", "atq"]
+    return compustat_quarterly.drop(sy_items).join(jkp, on=["gvkey", "datadate"], how="left")
 
 
 def _mp_compute_distress(
@@ -9126,12 +9101,8 @@ def _mp_compute_distress(
         "rdq",
         "rdq_crsp",
         "lead_rdq_crsp",
-        "atq",
         "ltq",
-        "seqq",
-        "ceqq",
-        "pstkq",
-        "pstkrq",
+        "be_x",
     )
 
     market_inputs = _mp_distress_market_inputs(crsp_monthly_panel, sp500_idx)
