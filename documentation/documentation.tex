@@ -2487,7 +2487,7 @@ $\\
             \begin{itemize}
                 \item Accounting inputs, per report, with $MTA_t = LT_t + ME\_FISCAL_t$:
                     \begin{align*}
-                        BE_t &= SEQ_t, \text{ else } CEQ_t + PSTK_t, \text{ else } AT_t - LT_t; \text{ minus } PSTK_t \text{ (0 if missing)} \\
+                        BE_t &= SEQ_t, \text{ else } CEQ_t + PSTK_t, \text{ else } AT_t - LT_t; \text{ minus } PSTK_t \text{ (0 if missing) in the US; } \text{be\_x (positive book equity of the helper variables) elsewhere} \\
                         ABE_t &= BE_t + 0.1 \times (ME\_FISCAL_t - BE_t), \text{ set to } 0.001 \text{ if negative} \\
                         NIMTA_t &= \frac{NI_t}{MTA_t}, \quad TLMTA_t = \frac{LT_t}{MTA_t}, \quad CASHMTA_t = \frac{CHE_t}{MTA_t}, \quad MB_t = \frac{ME\_FISCAL_t}{ABE_t}
                     \end{align*}

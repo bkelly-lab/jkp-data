@@ -6880,7 +6880,7 @@ def combine_ann_qtr_chars(paths: DataPaths, ann_df_path, qtr_df_path, char_vars,
 
 def distress_acc_inputs() -> list[str]:
     """Accounting inputs of the distress score that create_acc_chars writes for chs_distress."""
-    return ["chs_nimta", "chs_tlmta", "chs_cashmta", "chs_mb"]
+    return ["chs_nimta", "chs_tlmta", "chs_cashmta", "chs_mb", "chs_mb_bex"]
 
 
 def add_distress_acc_inputs(df: pl.LazyFrame, quarterly: bool) -> pl.LazyFrame:
@@ -6896,6 +6896,8 @@ def add_distress_acc_inputs(df: pl.LazyFrame, quarterly: bool) -> pl.LazyFrame:
            nix_x in annual data.
         3) chs_nimta = NI / MTA, chs_tlmta = lt / MTA, chs_cashmta = che / MTA,
            chs_mb = me_fiscal / adjusted BE.
+        4) chs_mb_bex: the same ratio with jkp's be_x as BE (used outside
+           DISTRESS_QUARTERLY_ONLY_COUNTRIES; null when be_x is, i.e. when it is not positive).
     Output:
         df with the columns of distress_acc_inputs().
     """
@@ -6920,8 +6922,15 @@ def add_distress_acc_inputs(df: pl.LazyFrame, quarterly: bool) -> pl.LazyFrame:
             safe_div("lt", "__chs_mta", "chs_tlmta"),
             safe_div("che", "__chs_mta", "chs_cashmta"),
             safe_div("me_fiscal", "__chs_adj_be", "chs_mb"),
+            __chs_adj_bex=pl.col("be_x") + 0.1 * (pl.col("me_fiscal") - pl.col("be_x")),
         )
-        .drop("__chs_mta", "__chs_ni", "__chs_adj_be")
+        .with_columns(
+            __chs_adj_bex=pl.when(pl.col("__chs_adj_bex") < 0)
+            .then(pl.lit(DISTRESS_MIN_ADJ_BE))
+            .otherwise(pl.col("__chs_adj_bex"))
+        )
+        .with_columns(safe_div("me_fiscal", "__chs_adj_bex", "chs_mb_bex"))
+        .drop("__chs_mta", "__chs_ni", "__chs_adj_be", "__chs_adj_bex")
     )
 
 
@@ -7093,7 +7102,13 @@ def _distress_inputs(market: pl.DataFrame, acc: pl.DataFrame, sigma: pl.DataFram
     Output:
         DataFrame [gvkey, excntry, eom, NIMTAAVG, TLMTA, EXRETAVG, SIGMA, RSIZE, CASHMTA, MB, PRICE].
     """
-    names = {"chs_nimta": "NIMTA", "chs_tlmta": "TLMTA", "chs_cashmta": "CASHMTA", "chs_mb": "MB"}
+    names = {
+        "chs_nimta": "NIMTA",
+        "chs_tlmta": "TLMTA",
+        "chs_cashmta": "CASHMTA",
+        "chs_mb": "MB",
+        "chs_mb_bex": "MB_BEX",
+    }
     q_only = pl.col("excntry").is_in(DISTRESS_QUARTERLY_ONLY_COUNTRIES)
     q_later = pl.col("__dd_q") > pl.col("__dd_a")
     panel = (
@@ -7108,6 +7123,10 @@ def _distress_inputs(market: pl.DataFrame, acc: pl.DataFrame, sigma: pl.DataFram
         .join(sigma.with_columns(__daily=pl.lit(True)), on=["id", "eom"], how="left")
         .sort("gvkey", "eom")
     )
+    # MB: Stambaugh and Yuan's book equity in the quarterly-only (US) countries, be_x elsewhere
+    panel = panel.with_columns(
+        MB=pl.when(q_only).then(pl.col("MB")).otherwise(pl.col("MB_BEX"))
+    ).drop("MB_BEX")
     panel = _fill_cs_mean(_fill_cs_mean(panel, "NIMTA"), "EXRET")
     sigma_mean = _cs_mean(panel, "SIGMA")
     scale_n = (1 - DISTRESS_DECAY**3) / (1 - DISTRESS_DECAY**12)
