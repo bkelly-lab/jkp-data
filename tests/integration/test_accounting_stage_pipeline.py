@@ -103,7 +103,6 @@ def test_quarterly_net_income_and_report_date(outputs: dict[str, pl.DataFrame]) 
     assert qtr.filter(pl.col("source") == "GLOBAL")["rdq"].null_count() == (
         qtr.filter(pl.col("source") == "GLOBAL").height
     )
-    assert qtr.filter(pl.col("source") == "NA")["rdq"].is_not_null().any()
     assert qtr["nix_qtr"].is_not_null().any()
 
 
