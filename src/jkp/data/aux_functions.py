@@ -8797,8 +8797,9 @@ def _mp_distress_market_inputs(crsp_full: pl.DataFrame, sp500_idx: pl.DataFrame)
 
 
 def _mp_distress_book_equity_mb(cq_base: pl.DataFrame, crsp_full: pl.DataFrame) -> pl.DataFrame:
-    """MB = ME at the quarter end / adjusted book equity, with jkp's be_x (positive, else
-    null) as book equity: adjusted BE = BE + 0.1 * (ME - BE)."""
+    """MB = ME at the quarter end / adjusted book equity. Book equity is jkp's be_x before its
+    positive-only screen (seq_x + txditc_x - pstk_x, missing txditc_x/pstk_x as 0); adjusted
+    BE = BE + 0.1 * (ME - BE), set to 1 ($ thousands) when negative, as Stambaugh and Yuan."""
     return (
         cq_base.with_columns(eom_match=col("datadate").dt.month_end())
         .join(
@@ -8808,8 +8809,16 @@ def _mp_distress_book_equity_mb(cq_base: pl.DataFrame, crsp_full: pl.DataFrame) 
             how="inner",
         )
         .rename({"eom_match": "eom"})
-        .with_columns(BE=col("be_x") * 1000)
+        .with_columns(
+            BE=(
+                col("seq_x")
+                + pl.coalesce(col("txditc_x"), pl.lit(0.0))
+                - pl.coalesce(col("pstk_x"), pl.lit(0.0))
+            )
+            * 1000
+        )
         .with_columns(adj_BE=col("BE") + 0.1 * (col("ME") - col("BE")))
+        .with_columns(adj_BE=pl.when(col("adj_BE") < 0).then(1.0).otherwise(col("adj_BE")))
         .with_columns(MB=safe_div(col("ME"), col("adj_BE"), "MB"))
     )
 
@@ -9028,9 +9037,17 @@ def _mp_distress_jkp_quarterly(
     compustat_quarterly: pl.DataFrame, jkp_interim_dir: Path
 ) -> pl.DataFrame:
     """SY's quarterly rows and rdq windows with jkp's quarterly items (acc_std_qtr) in
-    place of SY's: niq = nix_qtr, ltq = lt, cheq = che, and jkp's book equity be_x in
-    place of SY's seqq/ceqq/pstkq/pstkrq/atq ladder. USD rows win a currency tie."""
-    items = {"niq": "nix_qtr", "ltq": "lt", "cheq": "che", "be_x": "be_x"}
+    place of SY's: niq = nix_qtr, ltq = lt, cheq = che, and the components of jkp's book
+    equity be_x (seq_x, txditc_x, pstk_x) in place of SY's seqq/ceqq/pstkq/pstkrq/atq ladder.
+    USD rows win a currency tie."""
+    items = {
+        "niq": "nix_qtr",
+        "ltq": "lt",
+        "cheq": "che",
+        "seq_x": "seq_x",
+        "txditc_x": "txditc_x",
+        "pstk_x": "pstk_x",
+    }
     jkp = (
         pl.scan_parquet(jkp_interim_dir / "acc_std_qtr.parquet")
         .sort("gvkey", "datadate", col("curcd") != "USD")
@@ -9085,7 +9102,9 @@ def _mp_compute_distress(
         "rdq_crsp",
         "lead_rdq_crsp",
         "ltq",
-        "be_x",
+        "seq_x",
+        "txditc_x",
+        "pstk_x",
     )
 
     market_inputs = _mp_distress_market_inputs(crsp_monthly_panel, sp500_idx)

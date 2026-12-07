@@ -1189,24 +1189,31 @@ class TestMpDistressMarketInputs:
 
 
 class TestMpDistressBookEquityMb:
-    """Tests for _mp_distress_book_equity_mb: MB from jkp's be_x."""
+    """Tests for _mp_distress_book_equity_mb: MB from be_x's components, floored like SY."""
 
-    def _run(self, be_x: float | None, me: float):
+    def _run(self, seq_x: float, me: float, txditc_x: float | None = None, pstk_x=None):
         cq = pl.DataFrame(
-            {"permno": [1], "datadate": [date(2000, 3, 31)], "be_x": [be_x]},
-            schema_overrides={"be_x": pl.Float64},
+            {
+                "permno": [1],
+                "datadate": [date(2000, 3, 31)],
+                "seq_x": [seq_x],
+                "txditc_x": [txditc_x],
+                "pstk_x": [pstk_x],
+            },
+            schema_overrides={"txditc_x": pl.Float64, "pstk_x": pl.Float64},
         )
         m3 = pl.DataFrame({"permno": [1], "eom": [_eom(2000, 3)], "me": [me]})
         return _mp_distress_book_equity_mb(cq, m3)
 
-    def test_mb_uses_be_x(self, tolerance):
-        # BE = 90 ($ millions) * 1000; adjusted = BE + 0.1 * (ME - BE)
-        result = self._run(90.0, 8000.0)
+    def test_mb_uses_be_x_components(self, tolerance):
+        # BE = (100 + 5 - 15) $ millions * 1000; adjusted = BE + 0.1 * (ME - BE)
+        result = self._run(100.0, 8000.0, txditc_x=5.0, pstk_x=15.0)
         adj_be = 90000.0 + 0.1 * (8000.0 - 90000.0)
         np.testing.assert_allclose(result["MB"][0], 8000.0 / adj_be, **tolerance.STANDARD)
 
-    def test_missing_be_x_gives_missing_mb(self):
-        assert self._run(None, 8000.0)["MB"][0] is None
+    def test_negative_adjusted_be_floored_to_one(self, tolerance):
+        result = self._run(-500.0, 8000.0)
+        np.testing.assert_allclose(result["MB"][0], 8000.0, **tolerance.STANDARD)
 
 
 class TestMpDistressNimtaavg:
