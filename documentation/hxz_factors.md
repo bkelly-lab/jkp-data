@@ -115,11 +115,12 @@ Fama-French builder (documentation/ff_factors.md).
   those with book equity > 0.
 - **I/A:** JKP's `at_gr1` (total assets over total assets 12 months earlier,
   minus 1, in USD). A stock needs book equity > 0 and ME > 0. The I/A
-  breakpoints count only stocks with an I/A toward the minimum below. Accounting records
-  reach a security through the gvkey JKP attaches to it in `world_msf` on its
-  June row, as in the Fama-French builder. A US CRSP security also needs a
-  `world_msf` row at the previous fiscal year-end, so a year before it traded
-  gives no I/A.
+  breakpoints count only stocks with an I/A toward the minimum below.
+  Accounting records reach a security through the gvkey JKP attaches to it in
+  `world_msf` on its June row, as in the Fama-French builder. In the US a stock
+  also needs a `world_msf` row at the previous fiscal year-end, so a year
+  before it traded, such as a pre-IPO year that Compustat backfilled, gives no
+  I/A.
 - **Two fiscal calendars, US:** when a firm changes its fiscal year-end and two
   calendars report the same quarter end, the established calendar's quarter
   counts, as in JKP's accounting data.
