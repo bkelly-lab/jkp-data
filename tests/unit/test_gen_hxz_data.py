@@ -20,12 +20,12 @@ import pytest
 
 from jkp.data.aux_functions import (
     _hxz_us_class_fill,
+    announcement_dates,
     assign_hxz_portfolios,
     build_hxz_panel,
     compute_hxz_annual_characteristics,
     compute_hxz_factor_returns,
     compute_hxz_roe_by_month,
-    create_announcement_dates_table,
     load_hxz_fundq,
     one_row_per_date,
 )
@@ -176,7 +176,7 @@ class TestLoadHxzFundq:
         pl.DataFrame(acc_rows or [], schema=acc_schema).write_parquet(
             test_paths.interim_dir / "acc_std_qtr.parquet"
         )
-        create_announcement_dates_table(test_paths)
+        announcement_dates(test_paths)
 
     def test_dedup_screens_and_sort(self, test_paths):
         self._write(

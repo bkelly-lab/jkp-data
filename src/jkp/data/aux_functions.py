@@ -11468,12 +11468,13 @@ def _dhs_ibes_gvkey_link(ibes: pl.LazyFrame, raw_dir: Path) -> pl.LazyFrame:
 
 
 @measure_time
-def create_announcement_dates_table(paths: DataPaths) -> None:
+def announcement_dates(paths: DataPaths) -> None:
     """
     Description:
         Earnings announcement dates as the sources report them, in one table for every
-        consumer. Raw facts only: no date is chosen across sources and no frequency is
-        derived; consumers apply their own rules.
+        consumer; main.py builds it once, before the factor builders read it. Raw
+        facts only: no date is chosen across sources and no frequency is derived;
+        consumers apply their own rules.
     Steps:
         1) Compustat North America quarterly reports (comp_fundq, standard NA filter):
            every report with its rdq as reported (null when Compustat has none) and its
@@ -11535,7 +11536,7 @@ def load_hxz_fundq(paths: DataPaths) -> pl.DataFrame:
         US fiscal quarters with their announcement date (rdq) and jkp's quarterly
         Roe, one row per quarter end.
     Steps:
-        1) The Compustat rows of announcement_dates (create_announcement_dates_table)
+        1) The Compustat rows of announcement_dates (announcement_dates)
            with a fiscal quarter, one row per (gvkey, fyearq, fqtr): FYE changes can
            file the same quarter under two datadate; keep the latest datadate, then
            rdq, then the first filing.
@@ -12012,8 +12013,8 @@ def gen_hxz_data(
           keeps the established one's announcement date, as the accounting stage
           does.
     Steps:
-        1) Announcement dates (create_announcement_dates_table); US fiscal quarters
-           with their rdq and Roe (load_hxz_fundq).
+        1) US fiscal quarters with their rdq and Roe (load_hxz_fundq), from the
+           announcement dates main.py builds first (announcement_dates).
         2) The I/A and Roe tables.
         3) Monthly panel; size, I/A and Roe portfolios from those tables.
         4) Monthly factors.
@@ -12027,7 +12028,6 @@ def gen_hxz_data(
         pl.lit(HXZ_US_START)
     ).otherwise(pl.lit(HXZ_ROW_START))
 
-    create_announcement_dates_table(paths)
     annual = compute_hxz_annual_characteristics(paths)
     roe = compute_hxz_roe_by_month(paths, load_hxz_fundq(paths))
 
