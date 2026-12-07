@@ -34,6 +34,7 @@ from .compustat_correction import (
     drop_unreliable_observations,
 )
 from .config import (
+    BE_DEFERRED_TAX_END_YEAR,
     CALENDAR_RUN_MAX_GAP_DAYS,
     CMP_MIN_STD,
     CMP_SIZE_GROUPS,
@@ -6924,9 +6925,10 @@ def add_distress_acc_inputs(df: pl.LazyFrame, quarterly: bool) -> pl.LazyFrame:
         as Stambaugh and Yuan (2017) compute them but with jkp's book equity be_x: scaled by the
         market value of total assets at the fiscal period end, MTA = lt + me_fiscal.
     Steps:
-        1) Book equity = be_x before its positive-only screen (seq_x + txditc_x - pstk_x);
-           adjusted book equity = BE + 0.1 * (me_fiscal - BE), set to DISTRESS_MIN_ADJ_BE
-           when negative, as Stambaugh and Yuan do.
+        1) Book equity from be_x's parts, without its positive-only screen: seq_x, plus
+           txditc_x for fiscal periods ending before BE_DEFERRED_TAX_END_YEAR, minus pstk_x
+           (missing txditc_x and pstk_x as 0). Adjusted book equity = BE + 0.1 * (me_fiscal -
+           BE), set to DISTRESS_MIN_ADJ_BE when negative, as Stambaugh and Yuan do.
         2) Net income: the quarter's nix_qtr in quarterly data, a quarter of the fiscal year's
            nix_x in annual data.
         3) chs_nimta = NI / MTA, chs_tlmta = lt / MTA, chs_cashmta = che / MTA,
@@ -6934,9 +6936,12 @@ def add_distress_acc_inputs(df: pl.LazyFrame, quarterly: bool) -> pl.LazyFrame:
     Output:
         df with the columns of distress_acc_inputs().
     """
+    txditc = pl.coalesce(pl.col("txditc_x"), pl.lit(0.0))
     be = (
         pl.col("seq_x")
-        + pl.coalesce(pl.col("txditc_x"), pl.lit(0.0))
+        + pl.when(pl.col("datadate").dt.year() < BE_DEFERRED_TAX_END_YEAR)
+        .then(txditc)
+        .otherwise(pl.lit(0.0))
         - pl.coalesce(pl.col("pstk_x"), pl.lit(0.0))
     )
     adj_be = be + 0.1 * (pl.col("me_fiscal") - be)

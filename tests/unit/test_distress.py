@@ -29,7 +29,9 @@ def _report(**kw: float | None) -> pl.LazyFrame:
         "pstk_x": 5.0,
     }
     base.update(kw)
-    return pl.LazyFrame({k: [v] for k, v in base.items()}, schema=dict.fromkeys(base, pl.Float64))
+    return pl.LazyFrame(
+        {k: [v] for k, v in base.items()}, schema=dict.fromkeys(base, pl.Float64)
+    ).with_columns(datadate=pl.lit(date(1990, 12, 31)))
 
 
 class TestAccountingInputs:
@@ -49,6 +51,12 @@ class TestAccountingInputs:
         out = af.add_distress_acc_inputs(_report(txditc_x=None, pstk_x=None), quarterly=True)
         # BE = 50; adjusted = 50 + 0.1 * (100 - 50) = 55
         assert out.collect()["chs_mb"].item() == pytest.approx(100 / 55)
+
+    def test_no_deferred_taxes_from_1993(self) -> None:
+        df = _report().with_columns(datadate=pl.lit(date(1993, 12, 31)))
+        # BE = 50 - 5 = 45; adjusted = 45 + 0.1 * (100 - 45) = 50.5
+        out = af.add_distress_acc_inputs(df, quarterly=True).collect()
+        assert out["chs_mb"].item() == pytest.approx(100 / 50.5)
 
     def test_negative_adjusted_book_equity_is_floored(self) -> None:
         out = af.add_distress_acc_inputs(_report(seq_x=-500.0), quarterly=True).collect()
