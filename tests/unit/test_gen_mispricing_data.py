@@ -1211,6 +1211,21 @@ class TestMpDistressBookEquityMb:
         adj_be = 90000.0 + 0.1 * (8000.0 - 90000.0)
         np.testing.assert_allclose(result["MB"][0], 8000.0 / adj_be, **tolerance.STANDARD)
 
+    def test_no_deferred_taxes_from_1993(self, tolerance):
+        cq = pl.DataFrame(
+            {
+                "permno": [1],
+                "datadate": [date(1993, 3, 31)],
+                "seq_x": [100.0],
+                "txditc_x": [5.0],
+                "pstk_x": [15.0],
+            }
+        )
+        m3 = pl.DataFrame({"permno": [1], "eom": [_eom(1993, 3)], "me": [8000.0]})
+        result = _mp_distress_book_equity_mb(cq, m3)
+        adj_be = 85000.0 + 0.1 * (8000.0 - 85000.0)
+        np.testing.assert_allclose(result["MB"][0], 8000.0 / adj_be, **tolerance.STANDARD)
+
     def test_negative_adjusted_be_floored_to_one(self, tolerance):
         result = self._run(-500.0, 8000.0)
         np.testing.assert_allclose(result["MB"][0], 8000.0, **tolerance.STANDARD)
