@@ -1139,7 +1139,7 @@ def gen_comp_fundq(reg: pl.DataFrame, rng: np.random.Generator) -> pl.DataFrame:
 
 def gen_acc_std_qtr(fundq: pl.DataFrame) -> pl.DataFrame:
     """Synthesize jkp's standardized quarterly accounting panel (``acc_std_qtr``) for
-    the US HXZ Roe (``load_hxz_fundq``): a monthly grid per gvkey from the first
+    the US HXZ Roe (``compute_hxz_us_quarterly_roe``): a monthly grid per gvkey from the first
     to the last NA quarterly report, with ``source``, quarterly book equity (be_x, by
     jkp's identities on the quarterly items, null when <= 0) and ni_qtr (IBQ) on the
     report months only."""
@@ -1208,6 +1208,27 @@ def write_synthetic_wrds(out_dir: Path, seed: int = SEED) -> None:
     _write(fundq.with_columns(rp=pl.lit("Q")), out_dir, "comp_fundq")
     _write(gen_acc_std_qtr(fundq), out_dir, "acc_std_qtr")
     _write(gen_crsp_stksecurityinfohist(reg), out_dir, "crsp_stksecurityinfohist")
+    # No IBES rows: the synthetic firms are North American, dated by Compustat's rdq.
+    write_empty_ibes_inputs(out_dir)
+
+
+def write_empty_ibes_inputs(out_dir: Path) -> None:
+    """Zero-row ibes_actu_epsint, comp_security and comp_g_security with the columns
+    announcement_dates reads."""
+    pl.DataFrame(
+        schema={
+            "ticker": pl.Utf8,
+            "cusip": pl.Utf8,
+            "usfirm": pl.Int64,
+            "pdicity": pl.Utf8,
+            "anndats": pl.Date,
+            "pends": pl.Date,
+        }
+    ).write_parquet(out_dir / "ibes_actu_epsint.parquet")
+    for table in ("comp_security", "comp_g_security"):
+        pl.DataFrame(
+            schema={"gvkey": pl.Utf8, "ibtic": pl.Utf8, "sedol": pl.Utf8, "cusip": pl.Utf8}
+        ).write_parquet(out_dir / f"{table}.parquet")
 
 
 def main() -> None:

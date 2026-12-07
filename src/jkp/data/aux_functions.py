@@ -1232,6 +1232,7 @@ def download_raw_data_tables(
         "comp.g_fundq",
         "comp.secd",
         "comp.g_secd",
+        "ibes.actu_epsint",
     ]
 
     # Tables with a known date column are filtered to end_date during download.
@@ -1246,6 +1247,7 @@ def download_raw_data_tables(
         "comp.fundq": "datadate",
         "comp.g_funda": "datadate",
         "comp.g_fundq": "datadate",
+        "ibes.actu_epsint": "anndats",
     }
 
     conninfo = gen_wrds_connection_info(username)
@@ -11443,7 +11445,7 @@ def announcement_dates(paths: DataPaths) -> None:
         1) Compustat North America quarterly reports (comp_fundq, standard NA filter):
            every report with its rdq as reported (null when Compustat has none) and its
            reporting periodicity rp.
-        2) IBES international actuals (ibes_actu_epsint, when the file exists): usfirm == 0
+        2) IBES international actuals (ibes_actu_epsint): usfirm == 0
            rows with QTR, SAN or ANN periodicity. Rows repeated across measures (EPS,
            FFO, ...) collapse to one.
         3) IBES ticker -> gvkey, one gvkey per ticker, searching both Compustat
@@ -11471,57 +11473,55 @@ def announcement_dates(paths: DataPaths) -> None:
             periodicity=pl.col("rp").cast(pl.Utf8),
         )
     ]
-    ibes_path = paths.raw_tables_dir / "ibes_actu_epsint.parquet"
-    if ibes_path.exists():
-        # the link votes over these rows, so it sees the same rows the table keeps
-        ibes = pl.scan_parquet(ibes_path).filter(
-            (pl.col("usfirm") == 0)
-            & pl.col("pdicity").is_in(["QTR", "SAN", "ANN"])
-            & pl.col("ticker").is_not_null()
-            & pl.col("anndats").is_not_null()
-            & pl.col("pends").is_not_null()
+    # the link votes over these rows, so it sees the same rows the table keeps
+    ibes = pl.scan_parquet(paths.raw_tables_dir / "ibes_actu_epsint.parquet").filter(
+        (pl.col("usfirm") == 0)
+        & pl.col("pdicity").is_in(["QTR", "SAN", "ANN"])
+        & pl.col("ticker").is_not_null()
+        & pl.col("anndats").is_not_null()
+        & pl.col("pends").is_not_null()
+    )
+    sec = pl.concat(
+        [
+            pl.scan_parquet(paths.raw_tables_dir / f).select("gvkey", "ibtic", "sedol", "cusip")
+            for f in ("comp_g_security.parquet", "comp_security.parquet")
+        ]
+    ).with_columns(pl.col("gvkey").cast(pl.Utf8))
+    sedol_form = pl.col("cusip").str.contains(r"^[A-Z]{2}[0-9A-Z]{6}$")
+    by_sedol = _ibes_gvkey_link(
+        ibes.filter(sedol_form),
+        sec,
+        pl.col("cusip").str.slice(2, 6),
+        pl.col("sedol").str.slice(0, 6),
+    )
+    by_cusip = _ibes_gvkey_link(
+        ibes.filter(~sedol_form), sec, pl.col("cusip"), pl.col("cusip").str.slice(0, 8)
+    )
+    by_ibtic = (
+        sec.filter(pl.col("ibtic").is_not_null() & pl.col("gvkey").is_not_null())
+        .select(pl.col("ibtic").alias("ticker"), "gvkey")
+        .unique()
+        .sort(["ticker", "gvkey"])
+        .unique(subset=["ticker"], keep="first", maintain_order=True)
+    )
+    link = by_sedol
+    for nxt in (by_cusip, by_ibtic):
+        link = pl.concat([link, nxt.join(link, on="ticker", how="anti")])
+    parts.append(
+        ibes.join(link, on="ticker", how="inner")
+        .select(
+            source=pl.lit("ibes"),
+            gvkey="gvkey",
+            datadate=pl.col("pends").cast(pl.Date),
+            fyearq=pl.lit(None, pl.Int64),
+            fqtr=pl.lit(None, pl.Int64),
+            fyr=pl.lit(None, pl.Int64),
+            rdq=pl.col("anndats").cast(pl.Date),
+            periodicity=pl.col("pdicity").cast(pl.Utf8),
         )
-        sec = pl.concat(
-            [
-                pl.scan_parquet(paths.raw_tables_dir / f).select("gvkey", "ibtic", "sedol", "cusip")
-                for f in ("comp_g_security.parquet", "comp_security.parquet")
-            ]
-        ).with_columns(pl.col("gvkey").cast(pl.Utf8))
-        sedol_form = pl.col("cusip").str.contains(r"^[A-Z]{2}[0-9A-Z]{6}$")
-        by_sedol = _ibes_gvkey_link(
-            ibes.filter(sedol_form),
-            sec,
-            pl.col("cusip").str.slice(2, 6),
-            pl.col("sedol").str.slice(0, 6),
-        )
-        by_cusip = _ibes_gvkey_link(
-            ibes.filter(~sedol_form), sec, pl.col("cusip"), pl.col("cusip").str.slice(0, 8)
-        )
-        by_ibtic = (
-            sec.filter(pl.col("ibtic").is_not_null() & pl.col("gvkey").is_not_null())
-            .select(pl.col("ibtic").alias("ticker"), "gvkey")
-            .unique()
-            .sort(["ticker", "gvkey"])
-            .unique(subset=["ticker"], keep="first", maintain_order=True)
-        )
-        link = by_sedol
-        for nxt in (by_cusip, by_ibtic):
-            link = pl.concat([link, nxt.join(link, on="ticker", how="anti")])
-        parts.append(
-            ibes.join(link, on="ticker", how="inner")
-            .select(
-                source=pl.lit("ibes"),
-                gvkey="gvkey",
-                datadate=pl.col("pends").cast(pl.Date),
-                fyearq=pl.lit(None, pl.Int64),
-                fqtr=pl.lit(None, pl.Int64),
-                fyr=pl.lit(None, pl.Int64),
-                rdq=pl.col("anndats").cast(pl.Date),
-                periodicity=pl.col("pdicity").cast(pl.Utf8),
-            )
-            .unique()
-            .sort(["gvkey", "datadate", "rdq", "periodicity"])
-        )
+        .unique()
+        .sort(["gvkey", "datadate", "rdq", "periodicity"])
+    )
     pl.concat(parts).sink_parquet(paths.interim_dir / "announcement_dates.parquet")
 
 
@@ -11682,10 +11682,13 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
            month, after that month-end; without one, Roe counts as announced in the
            month before HXZ_ROW_ROE_FALLBACK_LAG_MONTHS after the fiscal year-end.
         3) Each report over its window; per (gvkey, US or not, month) the latest
-           fiscal period wins.
+           fiscal period wins, even with a null Roe, as in JKP, where the newest
+           report replaces the previous one: the month then has no Roe.
         4) Each security-month takes the Roe of the gvkey on its world_msf row (for a
            CRSP security, JKP's CCM link), quarterly in the US and annual elsewhere; a
-           CRSP class without one takes its permco's Roe (_hxz_us_class_fill).
+           CRSP class without one takes its permco's Roe (_hxz_us_class_fill). Null
+           Roe rows are dropped last, so a class whose own report has no Roe does
+           not take another class's.
     Output:
         Eager [id, eom, roe], sorted by (id, eom).
     """
@@ -11701,7 +11704,7 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
         .sort(["gvkey", "curcd", "datadate"])
         .with_columns(count=pl.col("gvkey").cum_count().over(["gvkey", "curcd"]))
         .with_columns(safe_div("ni_x", "be_x", "roe", mode=4))
-        .filter(pl.col("source").is_not_null() & pl.col("roe").is_not_null())
+        .filter(pl.col("source").is_not_null())
         .with_columns(pl.col("gvkey").cast(pl.Utf8), fye=fye)
         .join(announced, on=["gvkey", "fye"], how="left")
         # Without a date, the report counts as announced in the month before the
@@ -11726,7 +11729,7 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
     )
     us = (
         us_quarters.lazy()
-        .filter((pl.col("rdq") > pl.col("datadate")) & pl.col("roe").is_not_null())
+        .filter(pl.col("rdq") > pl.col("datadate"))
         .select(
             "gvkey",
             "datadate",
@@ -11774,6 +11777,7 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
             months.filter(pl.col("firm").is_not_null()).select("id", "eom", "firm"),
             "eom",
         )
+        .filter(pl.col("roe").is_not_null())
         .sort("id", "eom")
     )
 
@@ -11790,16 +11794,19 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
         1) load_ff_universe; id = the security (sec).
         2) A return spanning a gap (ret_lag_dif over one month) is null. US: ME is
            null unless CRSP's price is from the month's last trading day (the
-           universe's last_day_prc), as HXZ set such a price to missing.
-        3) me_lag1, the weight: the security's ME in the previous calendar month,
-           null when it has no row there. A row without ME stays, in every country.
+           universe's last_day_prc).
+        3) me_lag1, the weight, and pool_lag1, the Roe sort's breakpoint pool: the
+           security's ME and bp_pool in the previous calendar month, when the Roe
+           sort is formed; null when it has no row there. A row without ME stays, in
+           every country.
         4) Industry, which decides sort eligibility, from JKP's world_msf. US:
            is_fin is SIC 6000-6999. Elsewhere the first classification present: NAICS
            sector 52 or 53, else SIC 6000-6999, else GICS sector 40 or 60. With no
            code, non-financial. size_pool_any_be: the US size median counts stocks
            with any BE (size_breakpoints, "hxz").
     Output:
-        Eager [excntry, id, date, ret, me, me_lag1, bp_pool, is_fin, size_pool_any_be].
+        Eager [excntry, id, date, ret, me, me_lag1, bp_pool, pool_lag1, is_fin,
+        size_pool_any_be].
     """
     previous_month = pl.col("date").dt.offset_by("-1mo").dt.month_end()
     lag_ok = pl.col("date").shift(1).over("sec") == previous_month
@@ -11815,6 +11822,7 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
             id="sec",
             ret=pl.when(pl.col("ret_lag_dif") <= _ff_max_gap("monthly")).then(pl.col("ret")),
             me_lag1=pl.when(lag_ok).then(pl.col("me").shift(1).over("sec")),
+            pool_lag1=pl.when(lag_ok).then(pl.col("bp_pool").shift(1).over("sec")),
         )
     )
     panel = panel.join(
@@ -11842,6 +11850,7 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
         "me",
         "me_lag1",
         "bp_pool",
+        "pool_lag1",
         is_fin=is_fin,
         size_pool_any_be=pl.col("excntry") == US_EXCNTRY,
     ).collect()
@@ -11863,11 +11872,13 @@ def assign_hxz_portfolios(
     Steps:
         1) June rows joined to the annual table on (id, June year); eligible when
            not financial with BE > 0 and ME > 0. The size median and the I/A 30th
-           and 70th percentiles (compute_breakpoints, "hxz"); size 1 at or below
-           the median, else 2; I/A 1, 2 or 3. Both held from July to June.
+           and 70th percentiles over the eligible pool stocks with an I/A
+           (compute_breakpoints, "hxz"); size 1 at or below the median, else 2; I/A
+           1, 2 or 3. Both held from July to June.
         2) Every month joined to the Roe table on (id, month end); Roe 30th and 70th
-           percentiles over the non-financial stocks with a Roe
-           (country_breakpoints); Roe 1, 2 or 3.
+           percentiles over the non-financial stocks with a Roe that were in the
+           breakpoint pool at the end of the previous month, when the sort is formed
+           (pool_lag1; country_breakpoints); Roe 1, 2 or 3.
         3) Attach both to the monthly panel on (excntry, id).
     Output:
         Eager panel_m plus [sizeport, invport, roeport].
@@ -11879,7 +11890,9 @@ def assign_hxz_portfolios(
         .join(annual, on=["id", "port_year"], how="left")
         .with_columns(elig=~pl.col("is_fin") & (pl.col("be_a") > 0) & (pl.col("me") > 0))
     )
-    june_breaks = compute_breakpoints(june, "hxz", {"inv": ("inv", pl.col("elig"))}, min_stocks_bp)
+    june_breaks = compute_breakpoints(
+        june, "hxz", {"inv": ("inv", pl.col("elig") & pl.col("inv").is_not_null())}, min_stocks_bp
+    )
     size_ia = june.join(june_breaks, on=keys, how="left").select(
         "excntry",
         "id",
@@ -11894,7 +11907,7 @@ def assign_hxz_portfolios(
         .cast(pl.Int64),
     )
     roe_m = (
-        panel_m.select("excntry", "id", "date", "is_fin", "bp_pool")
+        panel_m.select("excntry", "id", "date", "is_fin", "pool_lag1")
         .join(roe, left_on=["id", "date"], right_on=["id", "eom"], how="left")
         .with_columns(roe_elig=~pl.col("is_fin") & pl.col("roe").is_not_null())
     )
@@ -11902,7 +11915,7 @@ def assign_hxz_portfolios(
         roe_m,
         [("roe", 0.30, "roe_lo"), ("roe", 0.70, "roe_hi")],
         group_keys=keys,
-        pool=pl.col("bp_pool") & pl.col("roe_elig"),
+        pool=pl.col("pool_lag1").fill_null(False) & pl.col("roe_elig"),
         min_stocks=min_stocks_bp,
     )
     roe_cls = roe_m.join(roe_breaks, on=keys, how="left").select(

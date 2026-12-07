@@ -32,6 +32,7 @@ from jkp.data.config import (
     FACTOR_MIN_STOCKS_BP,
     US_EXCNTRY,
 )
+from tests.golden.generate_synthetic_wrds import write_empty_ibes_inputs
 from tests.unit.test_gen_ff_data import _write_world_msf
 
 
@@ -265,6 +266,7 @@ class TestComputeHxzUsQuarterlyRoe:
         pl.DataFrame(acc_rows or [], schema=acc_schema).write_parquet(
             test_paths.interim_dir / "acc_std_qtr.parquet"
         )
+        write_empty_ibes_inputs(test_paths.raw_tables_dir)
         announcement_dates(test_paths)
 
     def test_dedup_screens_and_sort(self, test_paths):
@@ -520,6 +522,30 @@ class TestComputeHxzRoeByMonth:
         # No sample start: a 1966 Roe exists; a quarter without rdq is never used
         assert [at(40, 1966, m) for m in (2, 3, 7, 8)] == [[], [0.1], [0.1], []]
 
+    def test_us_null_roe_quarter_replaces_the_previous_one(self, test_paths):
+        """g20's Q4 2019, announced in January 2020, has no Roe; from February it
+        replaces Q3's 0.1, so the security has no Roe, as a JKP report would."""
+        us_quarters = _write_characteristic_inputs(test_paths).filter(pl.col("gvkey") == "g20")
+        us_quarters = pl.concat(
+            [
+                us_quarters.head(1),
+                pl.DataFrame(
+                    {
+                        "gvkey": ["g20"],
+                        "datadate": [date(2019, 12, 31)],
+                        "rdq": [date(2020, 1, 30)],
+                        "roe": [None],
+                    },
+                    schema=us_quarters.schema,
+                ),
+            ]
+        )
+        pl.DataFrame(
+            schema={"source": pl.Utf8, "gvkey": pl.Utf8, "datadate": pl.Date, "rdq": pl.Date}
+        ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
+        roe = compute_hxz_roe_by_month(test_paths, us_quarters).filter(pl.col("id") == 200001)
+        assert roe["eom"].to_list() == [date(2019, 11, 30), date(2019, 12, 31), date(2020, 1, 31)]
+
     def test_row_roe_runs_18_months_from_its_announcement(self, test_paths):
         """Without a newer report, an announced ex-US Roe lasts 18 months after the
         announcement (g11: March 2019 -> April 2019 to September 2020); an undated one
@@ -593,8 +619,8 @@ class TestComputeHxzRoeByMonth:
 
     def test_row_roe_uses_previous_be(self, test_paths):
         """roe = ni_x over the previous report's be_x: none for the first report, a
-        missing lagged be_x (2021) or a previous be_x <= 0 (2024); a null Roe leaves
-        the previous year's in place."""
+        missing lagged be_x (2021) or a previous be_x <= 0 (2024). A report with a
+        null Roe still replaces the previous year's, so those years have none."""
         dates = [date(y, 12, 31) for y in range(2018, 2025)]
         got = self._row_roe_at_fallback_start(
             test_paths,
@@ -606,10 +632,10 @@ class TestComputeHxzRoeByMonth:
             [],
             [pytest.approx(20.0 / 50.0)],
             [pytest.approx(30.0 / 100.0)],
-            [pytest.approx(30.0 / 100.0)],
+            [],
             [pytest.approx(4.0 / 80.0)],
             [pytest.approx(1.0 / 40.0)],
-            [pytest.approx(1.0 / 40.0)],
+            [],
         ]
 
     def test_row_roe_needs_report_12_months_earlier(self, test_paths):
@@ -639,8 +665,8 @@ class TestBuildHxzPanel:
     _NYSE = {"primaryexch": "N"}
 
     def test_monthly_me_lag1_needs_the_previous_calendar_month(self, test_paths):
-        """Feb sees January's ME, April (no March row) has no lag, and security 2 does
-        not borrow security 1's ME."""
+        """Feb sees January's ME and pool membership, April (no March row) has no
+        lag, and security 2 does not borrow security 1's."""
         _write_panel_inputs(
             test_paths,
             [
@@ -655,6 +681,7 @@ class TestBuildHxzPanel:
 
         assert out["id"].to_list() == [1, 1, 1, 2]
         assert out["me_lag1"].to_list() == [None, 10.0, None, None]
+        assert out["pool_lag1"].to_list() == [None, True, None, None]
 
     def test_monthly_us_me_needs_a_last_trading_day_price(self, test_paths):
         """Security 1's February price is from an earlier day and security 2 has no
@@ -777,6 +804,7 @@ class TestAssignHxzPortfolios:
                 "me_lag1": [90.0] * n,
                 "is_fin": [is_fin] * n,
                 "bp_pool": [True] * n,
+                "pool_lag1": [True] * n,
                 "size_pool_any_be": [True] * n,
             }
         )
@@ -814,8 +842,9 @@ class TestAssignHxzPortfolios:
     @staticmethod
     def _sort_july(rows: list[dict], min_stocks_bp: int = 1) -> pl.DataFrame:
         """rows: id plus overrides of excntry "USA", me 100, be_a 1, inv 0.1,
-        roe 0.1, is_fin False, bp_pool True. Returns July 2020, the first month
-        the June 2020 sort holds; Roe is that month's."""
+        roe 0.1, is_fin False, bp_pool True, pool_lag1 (the end-of-June pool, for
+        July's Roe sort) = bp_pool. Returns July 2020, the first month the June 2020
+        sort holds; Roe is that month's."""
         base = {
             "excntry": "USA",
             "me": 100.0,
@@ -824,12 +853,14 @@ class TestAssignHxzPortfolios:
             "roe": 0.1,
             "is_fin": False,
             "bp_pool": True,
+            "pool_lag1": None,
         }
         df = pl.DataFrame([{**base, **r} for r in rows]).with_columns(
             pl.col("me", "be_a", "inv", "roe").cast(pl.Float64),
+            pool_lag1=pl.coalesce(pl.col("pool_lag1").cast(pl.Boolean), "bp_pool"),
             size_pool_any_be=pl.col("excntry") == US_EXCNTRY,
         )
-        cols = ["excntry", "id", "date", "me", "is_fin", "bp_pool", "size_pool_any_be"]
+        cols = ["excntry", "id", "date", "me", "is_fin", "bp_pool", "pool_lag1", "size_pool_any_be"]
         panel = pl.concat(
             df.with_columns(date=pl.lit(d)).select(cols)
             for d in (date(2020, 6, 30), date(2020, 7, 31))
@@ -900,6 +931,25 @@ class TestAssignHxzPortfolios:
         ]
         out = self._sort_july(rows)
         assert out["roeport"].to_list() == [1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 1, 3]
+
+    def test_roe_pool_is_the_previous_months(self):
+        """Stocks in the pool now but not at the end of the previous month (roe -1
+        and 5) don't move the Roe breakpoints but are sorted."""
+        rows = [{"id": i, "roe": i / 10} for i in range(1, 11)]
+        rows += [
+            {"id": 11, "roe": -1.0, "pool_lag1": False},
+            {"id": 12, "roe": 5.0, "pool_lag1": False},
+        ]
+        out = self._sort_july(rows)
+        assert out["roeport"].to_list() == [1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 1, 3]
+
+    def test_ia_breakpoints_need_min_stocks_with_an_ia(self):
+        """12 eligible pool stocks, 3 with an I/A: below the 10-stock minimum, so no
+        I/A portfolios, while the size sort (12 stocks) goes ahead."""
+        rows = [{"id": i, "inv": i / 10 if i <= 3 else None} for i in range(1, 13)]
+        out = self._sort_july(rows, min_stocks_bp=FACTOR_MIN_STOCKS_BP)
+        assert out["invport"].is_null().all()
+        assert out["sizeport"].null_count() == 0
 
     def test_countries_sorted_separately(self):
         """Each country has its own median: every stock in the big-stock country is
