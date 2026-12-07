@@ -11981,63 +11981,20 @@ def gen_hxz_data(
 ) -> None:
     """
     Description:
-        Reference: Hou, Xue, and Zhang (2015) 'Digesting anomalies: An
-        investment approach', Review of Financial Studies 28(3), pp. 650-705.
-
-        Build the HXZ q-factors (2x3x3 sort on size, I/A and Roe) for all
-        countries. I/A and Roe are built once, in
-        compute_hxz_annual_characteristics and compute_hxz_roe_by_month; the sample
-        screens decide only which stocks enter a sort.
-        - The sample is the FF builder's universe (load_ff_universe, build_hxz_panel)
-          and its breakpoint pool: NYSE in the US, size_grp elsewhere.
-        - US: each share class is its own stock, sized and
-          weighted by its own ME (permno level, no share-class aggregation), as
-          Hou, Xue and Zhang define ME per stock. Accounting
-          links through the gvkey JKP attaches to each security in world_msf,
-          as in the FF builder; a class without one takes its permco's I/A and
-          Roe (_hxz_us_class_fill), so it enters the sorts like the company's
-          linked class. Hou, Xue and Zhang don't say how they
-          link classes to Compustat; this fill is our choice. Returns come from
-          JKP's world_msf/world_dsf, so they include CRSP's delisting return (-30%
-          where a bad delisting has none). ME is JKP's me; monthly in the US, as in
-          HXZ, a price not from the month's last trading day gives no ME. A missing June
-          ME leaves the stock out of the size and I/A sorts from July to June, and
-          a missing ME at the end of month t-1 leaves it out of month t's
-          returns, monthly and daily.
-        - The daily factors hold the monthly holdings (build_ff_daily_holdings, as
-          the FF builder does), so they compound to the monthly factors: a stock
-          held in month t is held on every trading day of its country that month,
-          earning 0 on a day without a return, at its monthly weight grown by its
-          daily returns since the start of the month.
-        - Every country, the US included: the FACTOR_MIN_STOCKS_BP /
-          FACTOR_MIN_STOCKS_PF minimums for breakpoints and portfolios.
-        - Ex-US Roe is annual: net income over the book equity reported 12 months
-          earlier (Hou, Xue and Zhang's (2020) 1-year-lagged book equity), usable from
-          the month after its announcement (IBES, or Compustat rdq in Canada) to 18
-          months after it; a report without an announcement date counts as announced
-          5 months after the fiscal year-end, so it is usable from month 6 to 23. The
-          lag is the accounting stage's, the same one I/A uses, so Roe is null when
-          the firm has no report exactly 12 months earlier, e.g. after a fiscal
-          year-end change.
-        - The US factors start in January 1972 (HXZ_US_START), as in Hou, Xue
-          and Zhang (2015), whose start is set by the coverage of quarterly
-          announcement dates (rdq) and book equity. Our data start earlier, but we
-          keep their method: Roe needs rdq over the whole sample, and we don't use
-          the pre-1972 Roe rule or the clean-surplus book equity imputation Hou,
-          Xue and Zhang (2019) add to extend their series back to January 1967.
-          Elsewhere the factors start at HXZ_ROW_START (January 1967).
-        - US Roe is jkp's quarterly niq_be (IBQ over jkp's quarterly be_x of 3
-          months earlier) with Hou, Xue and Zhang's timing: from the month after
-          the announcement (rdq) to HXZ_US_ROE_MAX_LAG_MONTHS after the quarter end.
-        - Two fiscal calendars can report the same quarter end; one_row_per_date
-          keeps the established one's announcement date, as the accounting stage
-          does.
+        Build the q-factors of Hou, Xue and Zhang (2015) for every country, monthly
+        and daily, from a 2x3x3 sort on size, I/A and Roe. The rules, which of them
+        follow Hou, Xue and Zhang and which are our implementation choices, are in
+        documentation/hxz_factors.md.
     Steps:
-        1) US fiscal quarters with their rdq and Roe (compute_hxz_us_quarterly_roe), from the
-           announcement dates main.py builds first (announcement_dates).
-        2) The I/A and Roe tables.
-        3) Monthly panel; size, I/A and Roe portfolios from those tables.
-        4) Monthly factors.
+        1) US fiscal quarters with their rdq and Roe (compute_hxz_us_quarterly_roe),
+           from the announcement dates main.py builds first (announcement_dates).
+        2) The I/A and Roe tables (compute_hxz_annual_characteristics,
+           compute_hxz_roe_by_month).
+        3) Monthly panel (build_hxz_panel); size, I/A and Roe portfolios from those
+           tables (assign_hxz_portfolios), from HXZ_US_START in the US and
+           HXZ_ROW_START elsewhere.
+        4) Monthly factors (compute_hxz_factor_returns), weighted by ME at the end
+           of the previous month.
         5) Daily factors: the monthly holdings on each trading day
            (build_ff_daily_holdings), with their monthly portfolios.
     Output:

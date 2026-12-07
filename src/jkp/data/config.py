@@ -253,8 +253,8 @@ ROLLING_DAILY_SPECS: list[tuple[str, int, list[str]]] = [
 US_EXCNTRY = "USA"
 
 # Minimums of the factor builders: min firms per (excntry, formation date) for
-# breakpoints, and per (excntry, date, bucket) for the VW legs. FF applies them in
-# every country, HXZ outside the US.
+# breakpoints, and per (excntry, date, bucket) for the VW legs. Both builders apply
+# them in every country.
 FACTOR_MIN_STOCKS_BP = 10
 FACTOR_MIN_STOCKS_PF = 3
 
@@ -305,7 +305,8 @@ FF_CCM_BACKDATE_MAX_YEARS = 5
 # ============================================================================
 
 # First month of the HXZ factors. US: January 1972, the start of Hou, Xue and
-# Zhang (2015), set by rdq coverage; their 2019 pre-1972 Roe rule is not used.
+# Zhang (2015), set by the coverage of quarterly announcement dates and book equity;
+# the pre-1972 Roe rule of Hou, Mo, Xue and Zhang (2019) is not used.
 # Ex US: 1967.
 HXZ_US_START = date(1972, 1, 1)
 HXZ_ROW_START = date(1967, 1, 1)
