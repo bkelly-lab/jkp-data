@@ -391,7 +391,6 @@ MP_CHS_DECAY = 2.0 ** (-1.0 / 3.0)
 # Direction follows MisprProject's MP_POSITIVE_ANOMALIES convention
 # (those anomalies bucketed descending so "bigger pct = more overpriced").
 MP_WORLD_JKP_CHAR = {
-    "ACCRUAL_ADJ": "oaccruals_at",  # higher accruals -> overpriced (asc)
     "ASSET_GROWTH": "at_gr1",  # higher growth -> overpriced (asc)
     "INVASSET": "ppeinv_gr1a",  # higher invest -> overpriced (asc)
     "NOA": "noa_at",  # higher NOA -> overpriced (asc)
@@ -402,8 +401,10 @@ MP_WORLD_JKP_CHAR = {
 
 # SY anomalies taken from jkp's annual characteristics (achars_world) in the US and ex
 # US alike, on SY's annual timing: a report sorts the returns of months MP_LAG_M + 1 to
-# MP_LAG_M + 12 after its fiscal year-end, the latest report winning.
+# MP_LAG_M + 12 after its fiscal year-end, the latest report winning. US ACCRUAL_ADJ
+# also keeps only reports with SY's accrual items (_mp_compute_accrual).
 MP_ANNUAL_JKP_CHAR = {
+    "ACCRUAL_ADJ": "acc_at",  # higher accruals -> overpriced (asc)
     "GP_ADJ": "gp_at",  # higher GP -> underpriced; flip -> descending sort
 }
 

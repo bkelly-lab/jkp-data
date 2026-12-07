@@ -372,11 +372,28 @@ class TestMpAddLegScore:
 # ===========================================================================
 
 
+def _write_achars(
+    path, gvkeys: list[str], datadates: list[date], values: list[float], char: str = "gp_at"
+) -> None:
+    """achars_world with each report repeated over two public months, as jkp writes it."""
+    pl.DataFrame(
+        {
+            "gvkey": [g for g in gvkeys for _ in range(2)],
+            "datadate": [d for d in datadates for _ in range(2)],
+            "public_date": [
+                _eom(d.year + (d.month + k - 1) // 12, (d.month + k - 1) % 12 + 1)
+                for d in datadates
+                for k in (4, 5)
+            ],
+            char: [v for v in values for _ in range(2)],
+        }
+    ).write_parquet(path / "achars_world.parquet")
+
+
 class TestAccrualJkp:
-    """US ACCRUAL_ADJ = jkp's acc_x over the average of at_x now and 12 months earlier on
-    jkp's monthly grid, months 5-16, kept only when SY's items are reported in both years.
-    Reports at 2009-12 and 2010-12 with at_x 100 and 140 and acc_x 6 in 2010-12, so the
-    value is 6 / 120 = 0.05; gvkey 002000 lacks txp in 2009-12: no value."""
+    """US ACCRUAL_ADJ = jkp's annual acc_at, months 5-16, kept only when SY's items are
+    reported in both years on jkp's monthly grid. Both firms have acc_at 0.05 for 2010-12;
+    gvkey 002000 lacks txp in 2009-12: no value."""
 
     PERMNOS = {"001000": 10001, "002000": 10002}
 
@@ -393,9 +410,7 @@ class TestAccrualJkp:
                         "curcd": "USD",
                         "datadate": d,
                         "source": "NA" if report else None,
-                        "at_x": {grid[0]: 100.0, grid[-1]: 140.0}.get(d),
                         "at": {grid[0]: 100.0, grid[-1]: 140.0}.get(d),
-                        "acc_x": 6.0 if d == grid[-1] else None,
                         "act": v,
                         "che": v,
                         "lct": v,
@@ -406,6 +421,7 @@ class TestAccrualJkp:
                 )
         acc = pl.DataFrame(rows)
         acc.write_parquet(tmp_path / "acc_std_ann.parquet")
+        _write_achars(tmp_path, list(self.PERMNOS), [grid[-1]] * 2, [0.05] * 2, "acc_at")
         acc.filter(pl.col("source").is_not_null()).select(
             source_crsp=pl.lit(1),
             gvkey="gvkey",
@@ -439,22 +455,6 @@ class TestAccrualJkp:
 # ===========================================================================
 # TestGrossProfitFormula
 # ===========================================================================
-
-
-def _write_achars(path, gvkeys: list[str], datadates: list[date], gp: list[float]) -> None:
-    """achars_world with each report repeated over two public months, as jkp writes it."""
-    pl.DataFrame(
-        {
-            "gvkey": [g for g in gvkeys for _ in range(2)],
-            "datadate": [d for d in datadates for _ in range(2)],
-            "public_date": [
-                _eom(d.year + (d.month + k - 1) // 12, (d.month + k - 1) % 12 + 1)
-                for d in datadates
-                for k in (4, 5)
-            ],
-            "gp_at": [v for v in gp for _ in range(2)],
-        }
-    ).write_parquet(path / "achars_world.parquet")
 
 
 class TestGrossProfitFormula:

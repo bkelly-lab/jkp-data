@@ -8435,41 +8435,6 @@ def _mp_rolling_calendar_sum(
     )
 
 
-def _mp_compute_accrual(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFrame:
-    """ACCRUAL_ADJ = jkp's acc_at (acc_x = change in cowc_x + change in txp - dp,
-    over the average of at_x and at_x 12 months earlier) from jkp's acc_std_ann, where last
-    year is the report 12 months earlier on jkp's monthly grid. Kept only when SY's items
-    are reported: act, che, lct, dlc and txp this year and 12 months earlier, dp this year,
-    and at > 0 in both years, so cowc_x's fallbacks for act, lct and dlc add no values. On
-    SY's annual timing (months 5-16 after datadate). Linked to permnos through world_msf;
-    USD rows win a currency tie."""
-    items = ["act", "che", "lct", "dlc", "txp"]
-    reported = pl.all_horizontal(
-        *[col(c).is_not_null() & col(c).shift(12).is_not_null() for c in items],
-        col("dp").is_not_null(),
-        col("at") > 0,
-        col("at").shift(12) > 0,
-    )
-    ca = (
-        pl.scan_parquet(jkp_interim_dir / "acc_std_ann.parquet")
-        .sort("gvkey", "curcd", "datadate")
-        .with_columns(count=col("gvkey").cum_count().over(["gvkey", "curcd"]))
-        .with_columns(
-            accrual_adj=pl.when(reported).then(temp_rat_other("acc_x", "at_x", "accrual_adj"))
-        )
-        .filter(col("source").is_not_null() & col("accrual_adj").is_not_null())
-        .select("gvkey", "curcd", "datadate", "accrual_adj", eom=col("datadate").dt.month_end())
-        .join(_mp_world_msf_link(jkp_interim_dir), on=["gvkey", "eom"])
-        .sort("permno", "datadate", col("curcd") != "USD")
-        .unique(["permno", "datadate"], keep="first", maintain_order=True)
-        .select("permno", "datadate", "accrual_adj")
-        .collect()
-    )
-    out = _mp_expand_to_crsp_window(ca, "accrual_adj", interim_dir)
-    out.write_parquet(interim_dir / "accrual_adj.parquet")
-    return out
-
-
 def _mp_annual_char_reports(jkp_interim_dir: Path, char: str) -> pl.LazyFrame:
     """[gvkey, datadate, char]: one row per annual report from jkp's annual characteristics
     (achars_world), which repeat each report over the months it is public."""
@@ -8481,19 +8446,65 @@ def _mp_annual_char_reports(jkp_interim_dir: Path, char: str) -> pl.LazyFrame:
     )
 
 
-def _mp_compute_gross_profit(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFrame:
-    """GP_ADJ = jkp's annual gp_at (achars_world), on SY's annual timing (months 5-16 after
-    datadate). Each report is linked to a permno through world_msf at its datadate."""
+def _mp_us_annual_char(
+    reports: pl.LazyFrame, char: str, out: str, interim_dir: Path, jkp_interim_dir: Path
+) -> pl.DataFrame:
+    """(eom, permno, out): annual reports [gvkey, datadate, char] linked to a permno through
+    world_msf at their datadate, on SY's annual timing (months 5-16 after datadate)."""
     ca = (
-        _mp_annual_char_reports(jkp_interim_dir, MP_ANNUAL_JKP_CHAR["GP_ADJ"])
-        .with_columns(eom=col("datadate").dt.month_end())
+        reports.with_columns(eom=col("datadate").dt.month_end())
         .join(_mp_world_msf_link(jkp_interim_dir), on=["gvkey", "eom"])
         .sort("permno", "datadate", "gvkey")
         .unique(["permno", "datadate"], keep="first", maintain_order=True)
-        .select("permno", "datadate", gp_adj=MP_ANNUAL_JKP_CHAR["GP_ADJ"])
+        .select("permno", "datadate", col(char).alias(out))
         .collect()
     )
-    out = _mp_expand_to_crsp_window(ca, "gp_adj", interim_dir)
+    return _mp_expand_to_crsp_window(ca, out, interim_dir)
+
+
+def _mp_compute_accrual(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFrame:
+    """ACCRUAL_ADJ = jkp's annual acc_at (achars_world: acc_x = change in cowc_x + change in
+    txp - dp, over the average of at_x now and 12 months earlier), on SY's annual timing.
+    US only, a report is kept when SY's items are reported in jkp's acc_std_ann: act, che,
+    lct, dlc and txp this year and 12 months earlier on jkp's monthly grid, dp this year,
+    and at > 0 in both years, so cowc_x's fallbacks for act, lct and dlc add no values."""
+    items = ["act", "che", "lct", "dlc", "txp"]
+    by = ["gvkey", "curcd"]
+    screened = (
+        pl.scan_parquet(jkp_interim_dir / "acc_std_ann.parquet")
+        .sort("gvkey", "curcd", "datadate")
+        .with_columns(
+            reported=pl.all_horizontal(
+                *[col(c).is_not_null() & col(c).shift(12).over(by).is_not_null() for c in items],
+                col("dp").is_not_null(),
+                col("at") > 0,
+                col("at").shift(12).over(by) > 0,
+            )
+        )
+        .filter(col("source").is_not_null() & col("reported"))
+        .select(col("gvkey").cast(pl.Utf8), "datadate")
+        .unique()
+    )
+    char = MP_ANNUAL_JKP_CHAR["ACCRUAL_ADJ"]
+    reports = _mp_annual_char_reports(jkp_interim_dir, char).join(
+        screened, on=["gvkey", "datadate"], how="semi"
+    )
+    out = _mp_us_annual_char(reports, char, "accrual_adj", interim_dir, jkp_interim_dir)
+    out.write_parquet(interim_dir / "accrual_adj.parquet")
+    return out
+
+
+def _mp_compute_gross_profit(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFrame:
+    """GP_ADJ = jkp's annual gp_at (achars_world), on SY's annual timing (months 5-16 after
+    datadate). Each report is linked to a permno through world_msf at its datadate."""
+    char = MP_ANNUAL_JKP_CHAR["GP_ADJ"]
+    out = _mp_us_annual_char(
+        _mp_annual_char_reports(jkp_interim_dir, char),
+        char,
+        "gp_adj",
+        interim_dir,
+        jkp_interim_dir,
+    )
     out.write_parquet(interim_dir / "gp_adj.parquet")
     return out
 
@@ -9164,9 +9175,9 @@ def _mp_compute_anomalies(
 ) -> dict[str, pl.DataFrame]:
     """US SY anomalies (incl. CHS DISTRESS) from the crsp_monthly, crsp_daily and
     compustat_annual/quarterly parquets in interim_dir, one parquet each there;
-    MOMENTUM and COMPOSITE_ISSUE from jkp's market_chars_m and world_msf, GP_ADJ from jkp's
-    achars_world, ACCRUAL_ADJ, OSCORE, STOCK_ISSUE, ASSET_GROWTH, INVASSET and NOA from jkp's
-    acc_std_ann and ROA from jkp's acc_std_qtr in jkp_interim_dir.
+    MOMENTUM and COMPOSITE_ISSUE from jkp's market_chars_m and world_msf, ACCRUAL_ADJ and
+    GP_ADJ from jkp's achars_world, OSCORE, STOCK_ISSUE, ASSET_GROWTH, INVASSET and NOA from
+    jkp's acc_std_ann and ROA from jkp's acc_std_qtr in jkp_interim_dir.
     Returns the DISTRESS cross-sectional references used (_mp_compute_distress)."""
     _mp_compute_accrual(interim_dir, jkp_interim_dir)
     _mp_compute_gross_profit(interim_dir, jkp_interim_dir)
