@@ -22,6 +22,11 @@ BE_DEFERRED_TAX_END_YEAR = 1993
 # reports or one missing quarter 181-184, and two missing quarters 273-276.
 CALENDAR_RUN_MAX_GAP_DAYS = 200
 
+# First calendar year downloaded as its own chunk when the daily WRDS tables
+# (crsp.dsf_v2, comp.secd, comp.g_secd) are split for the parallel download.
+# Rows before it go into one extra chunk. CRSP daily data start on 1925-12-31.
+DOWNLOAD_SPLIT_FIRST_YEAR = 1926
+
 # CRSP MSF / DSF row filters: 1 keeps the row, 0 drops it.
 MAIN_FILTERS = {
     "primary_sec": 1,
