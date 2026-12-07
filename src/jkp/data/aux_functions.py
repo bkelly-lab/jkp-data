@@ -7105,7 +7105,7 @@ def market_chars_monthly(paths: DataPaths, data_path, market_ret_path, local_cur
     div_range = [1, 3, 6, 12]  # [1,3,6,12,24,36]
     div_spc_range = [1, 12]
     chcsho_lags = [1, 3, 6, 12]
-    eqnpo_lags = [1, 3, 6, 12]
+    eqnpo_lags = [1, 3, 6, 12, 60]
     mom_rev_lags = [
         [0, 1],
         [0, 2],
