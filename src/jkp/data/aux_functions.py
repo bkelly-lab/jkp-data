@@ -9923,13 +9923,17 @@ def _mp_world_load_world_data(
 
 
 def _mp_world_compute_jkp_anomalies(world_data: pl.DataFrame) -> dict[str, pl.DataFrame]:
-    """For 7 SY anomalies covered by jkp pre-computed chars, return per-anomaly
-    (id, eom, value) frames. World only — US still computes its own."""
+    """For the SY anomalies covered by jkp characteristics (MP_WORLD_JKP_CHAR), return
+    per-anomaly (eom, id, excntry, value) frames, the characteristic taken one month
+    earlier: jkp's value at the end of month t is public then and sorts month t+1, so
+    a report enters in the fifth month after its fiscal year-end, as in the US.
+    World only — US still computes its own."""
     out = {}
     for sy_name, jkp_col in MP_WORLD_JKP_CHAR.items():
-        out[sy_name] = world_data.select(
-            "id", "eom", "excntry", col(jkp_col).alias(sy_name.lower())
-        ).filter(col(sy_name.lower()).is_not_null())
+        name = sy_name.lower()
+        out[sy_name] = _mp_world_lag_char(world_data, col(jkp_col), 1, name).filter(
+            col(name).is_not_null()
+        )
     return out
 
 

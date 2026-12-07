@@ -67,6 +67,7 @@ from jkp.data.aux_functions import (
     _mp_spread_per_size_then_diff,
     _mp_truncate_thin,
     _mp_vw_monthly,
+    _mp_world_compute_jkp_anomalies,
     _mp_world_load_world_data,
     _mp_world_monthly_lagged_me_panel,
     _mp_world_percentile_rank_anomalies,
@@ -1026,6 +1027,25 @@ class TestCompositeIssueFormula:
         np.testing.assert_allclose(us[5:], [-0.01, -0.02, -0.03], **tolerance.TIGHT)
         # a non-US jkp row never feeds the US anomaly
         assert out.filter(pl.col("permno") == 20001)["composite_issue"][0] is None
+
+
+class TestWorldJkpAnomalies:
+    """World anomalies from jkp characteristics: the value at t-1 sorts month t."""
+
+    def test_value_from_previous_month(self, tolerance):
+        eoms = [_eom(2020, m) for m in (1, 2, 3, 5)]
+        world = pl.DataFrame(
+            {
+                "id": [1] * 4,
+                "excntry": ["GBR"] * 4,
+                "eom": eoms,
+                **{c: [0.1, 0.2, 0.3, 0.5] for c in MP_WORLD_JKP_CHAR.values()},
+            }
+        )
+        gp = _mp_world_compute_jkp_anomalies(world)["GP_ADJ"].sort("eom")
+        # January has no previous month and May's previous month is a panel gap
+        assert gp["eom"].to_list() == eoms[1:3]
+        np.testing.assert_allclose(gp["gp_adj"].to_list(), [0.1, 0.2], **tolerance.TIGHT)
 
 
 # ===========================================================================
