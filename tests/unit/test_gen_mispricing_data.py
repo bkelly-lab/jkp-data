@@ -611,9 +611,9 @@ class TestOscoreFormula:
 
 
 class TestNsiJkp:
-    """US STOCK_ISSUE = log(1 + ncsho_gr1) from acc_std_ann reports, months 5-16. Permno
-    10001 has reports at 2009-12 (ncsho_gr1 0.5, its first linked report: no value) and
-    2010-12 (0.1: log 1.1); permno 10002's 2010-12 ncsho_gr1 is missing: no value, not 0."""
+    """US STOCK_ISSUE = log(1 + csho_c_gr1) from acc_std_ann reports, months 5-16. Permno
+    10001 has reports at 2009-12 (csho_c_gr1 0.5, its first linked report: no value) and
+    2010-12 (0.1: log 1.1); permno 10002's 2010-12 csho_c_gr1 is missing: no value, not 0."""
 
     PERMNOS = {"001000": 10001, "002000": 10002}
 
@@ -625,7 +625,7 @@ class TestNsiJkp:
                 "curcd": ["USD"] * 4,
                 "datadate": [d0, d1, d0, d1],
                 "source": ["NA"] * 4,
-                "ncsho_gr1": [0.5, 0.1, 0.2, None],
+                "csho_c_gr1": [0.5, 0.1, 0.2, None],
             }
         )
         acc.write_parquet(tmp_path / "acc_std_ann.parquet")
@@ -660,7 +660,7 @@ class TestNsiJkp:
         assert vals.get((10001, _eom(2010, 6))) is None
         assert vals.get((10002, _eom(2010, 6))) is None
 
-    def test_missing_ncsho_gr1_is_not_filled(self, tmp_path):
+    def test_missing_csho_c_gr1_is_not_filled(self, tmp_path):
         vals = self._run(tmp_path)
         assert vals.get((10002, _eom(2011, 6))) is None
 

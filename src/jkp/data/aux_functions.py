@@ -4007,10 +4007,10 @@ def apply_indfmt_filter(df):
 def add_csho_gr1(df: pl.LazyFrame) -> pl.LazyFrame:
     """
     Description:
-        Add csho_gr1 and ncsho_gr1, the one-year growth in split-adjusted shares outstanding,
+        Add csho_gr1 and csho_c_gr1, the one-year growth in split-adjusted shares outstanding,
         within one source's annual reports. csho_gr1 adjusts with Compustat's ajex (csho_adj),
-        ncsho_gr1 with adjex_c (ncsho_adj), the factor Stambaugh and Yuan (2017) use; Global
-        has no adjex_c, so there ncsho_adj is csho_adj. NA and Global count shares in different
+        csho_c_gr1 with adjex_c (csho_c_adj), the factor Stambaugh and Yuan (2017) use; Global
+        has no adjex_c, so there csho_c_adj is csho_adj. NA and Global count shares in different
         units for some firms (ADR units vs home-market shares), so the growth is taken before
         prefer_global combines the two sources. Assumes one report per (gvkey, datadate) in df:
         the read filters fix the rest of Compustat's key, and Global keeps one format per date.
@@ -4018,15 +4018,15 @@ def add_csho_gr1(df: pl.LazyFrame) -> pl.LazyFrame:
     Steps:
         1) Sort by [gvkey, datadate]; the previous report is used only if its fyear is exactly
            one lower.
-        2) csho_gr1 = csho_adj / previous csho_adj - 1 when both are positive; ncsho_gr1 the
-           same from ncsho_adj.
-        3) Drop the inputs csho_adj, ncsho_adj and fyear.
+        2) csho_gr1 = csho_adj / previous csho_adj - 1 when both are positive; csho_c_gr1 the
+           same from csho_c_adj.
+        3) Drop the inputs csho_adj, csho_c_adj and fyear.
 
     Output:
-        df with csho_gr1 and ncsho_gr1 in place of csho_adj, ncsho_adj and fyear.
+        df with csho_gr1 and csho_c_gr1 in place of csho_adj, csho_c_adj and fyear.
     """
     consecutive = pl.col("fyear").diff().over("gvkey") == 1
-    shares = {"csho_gr1": "csho_adj", "ncsho_gr1": "ncsho_adj"}
+    shares = {"csho_gr1": "csho_adj", "csho_c_gr1": "csho_c_adj"}
     return (
         df.sort(["gvkey", "datadate"])
         .with_columns(
@@ -4114,7 +4114,7 @@ def standardized_accounting_data(
     Steps:
         1) Inspect FUNDQ schemas; define target income/CF/BS/other vars; collect quarterly suffix vars (…q/…y).
         2) Load & filter raw GLOBAL and/or NA (annual/quarterly) via helper; add computed fields (e.g., ni, niq, ppegtq); drop vars as needed; apply INDFMT resolver;
-           add annual csho_gr1 and ncsho_gr1 (add_csho_gr1), which need the same source's
+           add annual csho_gr1 and csho_c_gr1 (add_csho_gr1), which need the same source's
            previous report.
         3) If world: concat NA+GLOBAL; where both report the same firm-period (annual: gvkey, datadate;
            quarterly: gvkey, fyr, fyearq, fqtr), keep the GLOBAL row.
@@ -4253,10 +4253,10 @@ def standardized_accounting_data(
                 ni=(col("ib") + pl.coalesce("xi", 0) + pl.coalesce("do", 0)).cast(pl.Float64),
                 csho_adj=(pl.col("cshoi") * pl.col("ajexi")).cast(pl.Float64),
             )
-            .with_columns(ncsho_adj=col("csho_adj"))
+            .with_columns(csho_c_adj=col("csho_adj"))
             .select(
                 ["gvkey", "datadate", "n", "indfmt", "curcd", "source", "ni", "fyear"]
-                + ["csho_adj", "ncsho_adj"]
+                + ["csho_adj", "csho_c_adj"]
                 + [fl_none().alias(i) for i in ["gp", "pstkrv", "pstkl", "itcb", "xad", "txbcof"]]
                 + query_vars
             )
@@ -4331,10 +4331,10 @@ def standardized_accounting_data(
         __funda = (
             funda.with_columns(
                 csho_adj=(pl.col("csho") * pl.col("ajex")).cast(pl.Float64),
-                ncsho_adj=(pl.col("csho") * pl.col("adjex_c")).cast(pl.Float64),
+                csho_c_adj=(pl.col("csho") * pl.col("adjex_c")).cast(pl.Float64),
             )
             .select(
-                ["gvkey", "datadate", "n", "curcd", "source", "fyear", "csho_adj", "ncsho_adj"]
+                ["gvkey", "datadate", "n", "curcd", "source", "fyear", "csho_adj", "csho_c_adj"]
                 + [fl_none().alias(i) for i in ["wcapt", "ltdch", "purtshr"]]
                 + query_vars
             )
@@ -4532,7 +4532,7 @@ def standardized_accounting_data(
                     "xlr",
                     "emp",
                     "csho_gr1",
-                    "ncsho_gr1",
+                    "csho_c_gr1",
                 ]
             ]
         )
@@ -8539,20 +8539,20 @@ def _mp_compute_oscore(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFrame
 
 
 def _mp_compute_nsi(interim_dir: Path, jkp_interim_dir: Path) -> None:
-    """STOCK_ISSUE = log(1 + ncsho_gr1) from jkp's acc_std_ann reports: the change in Compustat
+    """STOCK_ISSUE = log(1 + csho_c_gr1) from jkp's acc_std_ann reports: the change in Compustat
     shares, adjusted with SY's adjex_c, since the report one fiscal year earlier. SY's extract
     holds only reports linked to the permno, so a permno's first linked report has no value;
-    otherwise missing where ncsho_gr1 is missing. On SY's annual timing (months 5-16 after
+    otherwise missing where csho_c_gr1 is missing. On SY's annual timing (months 5-16 after
     datadate). Linked to permnos through world_msf; USD rows win a currency tie."""
     ns = (
         pl.scan_parquet(jkp_interim_dir / "acc_std_ann.parquet")
         .filter(col("source").is_not_null())
-        .select("gvkey", "curcd", "datadate", "ncsho_gr1", eom=col("datadate").dt.month_end())
+        .select("gvkey", "curcd", "datadate", "csho_c_gr1", eom=col("datadate").dt.month_end())
         .join(_mp_world_msf_link(jkp_interim_dir), on=["gvkey", "eom"])
         .sort("permno", "datadate", col("curcd") != "USD")
         .unique(["permno", "datadate"], keep="first", maintain_order=True)
-        .filter((col("permno").cum_count().over("permno") > 1) & (1 + col("ncsho_gr1") > 0))
-        .select("permno", "datadate", stock_issue=(1 + col("ncsho_gr1")).log())
+        .filter((col("permno").cum_count().over("permno") > 1) & (1 + col("csho_c_gr1") > 0))
+        .select("permno", "datadate", stock_issue=(1 + col("csho_c_gr1")).log())
         .collect()
     )
     _mp_expand_to_crsp_window(ns, "stock_issue", interim_dir).write_parquet(
