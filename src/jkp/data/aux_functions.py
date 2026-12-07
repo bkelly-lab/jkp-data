@@ -11515,7 +11515,10 @@ def _hxz_us_class_fill(crsp: pl.DataFrame, firms: pl.DataFrame, period: str) -> 
         1) Source: per (firm, period), the record of the firm's smallest permno
            that has one.
         2) Every other class of the firm without its own record that period takes
-           the source record.
+           the source record, even when its Roe is null: the company's newest report
+           has none, so neither has the class.
+        Rows whose id has no firm in `firms` (Compustat securities, every security
+        outside the US) pass through unchanged.
     Output:
         crsp plus the filled rows, same columns, keyed by (id = permno, period).
     """
@@ -11680,8 +11683,8 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
         )
         .explode("eom")
         .filter(pl.col("eom").is_not_null())
-        # datadate ASC + keep="last": the latest fiscal period; roe DESC only breaks
-        # (gvkey, us, eom, datadate) ties.
+        # datadate ASC + keep="last": the latest fiscal period, even with a null Roe.
+        # A gvkey has one report per (us, datadate), so roe only fixes the row order.
         .sort(
             ["gvkey", "us", "eom", "datadate", "roe"],
             descending=[False, False, False, False, True],
@@ -11885,17 +11888,18 @@ def compute_hxz_factor_returns(
     Output:
         [excntry, date, me_hxz, ia_hxz, roe_hxz], sorted by (excntry, date).
     """
-    labels = [f"S{i}I{j}R{k}" for i in (1, 2) for j in (1, 2, 3) for k in (1, 2, 3)]
+    cells = [(i, j, k) for i in (1, 2) for j in (1, 2, 3) for k in (1, 2, 3)]
+    labels = [f"S{i}I{j}R{k}" for i, j, k in cells]
     frame = panel.filter(pl.col("w").is_finite() & pl.col("ret").is_finite()).with_columns(
         port=pl.format("hxz_S{}I{}R{}", "sizeport", "invport", "roeport"),
     )
     vw = vw_portfolio_returns(frame, "port", [f"hxz_{b}" for b in labels], min_stocks_pf)
-    small = [b for b in labels if b.startswith("S1")]
-    big = [b for b in labels if b.startswith("S2")]
-    lo_i = [b for b in labels if "I1" in b]
-    hi_i = [b for b in labels if "I3" in b]
-    hi_r = [b for b in labels if b.endswith("R3")]
-    lo_r = [b for b in labels if b.endswith("R1")]
+    small = [f"S{i}I{j}R{k}" for i, j, k in cells if i == 1]
+    big = [f"S{i}I{j}R{k}" for i, j, k in cells if i == 2]
+    lo_i = [f"S{i}I{j}R{k}" for i, j, k in cells if j == 1]
+    hi_i = [f"S{i}I{j}R{k}" for i, j, k in cells if j == 3]
+    hi_r = [f"S{i}I{j}R{k}" for i, j, k in cells if k == 3]
+    lo_r = [f"S{i}I{j}R{k}" for i, j, k in cells if k == 1]
     return vw.select(
         "excntry",
         "date",
@@ -11933,16 +11937,18 @@ def gen_hxz_data(
         - <monthly_factors_path> [excntry, eom, me_hxz, ia_hxz, roe_hxz]
         - <daily_factors_path> [excntry, date, me_hxz, ia_hxz, roe_hxz]
     """
-    start_filter = pl.col("date") >= pl.when(pl.col("excntry") == US_EXCNTRY).then(
-        pl.lit(HXZ_US_START)
-    ).otherwise(pl.lit(HXZ_ROW_START))
+    first_month = (
+        pl.when(pl.col("excntry") == US_EXCNTRY)
+        .then(pl.lit(HXZ_US_START))
+        .otherwise(pl.lit(HXZ_ROW_START))
+    )
 
     annual = compute_hxz_annual_characteristics(paths)
     roe = compute_hxz_roe_by_month(paths, compute_hxz_us_quarterly_roe(paths))
 
     panel_m = (
         assign_hxz_portfolios(build_hxz_panel(paths), annual, roe)
-        .filter(start_filter)
+        .filter(pl.col("date") >= first_month)
         .with_columns(pl.col("date").dt.month_end(), w=pl.col("me_lag1"))
     )
     del annual, roe
