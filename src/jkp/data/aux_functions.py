@@ -8809,7 +8809,7 @@ def _mp_distress_book_equity_mb(cq_base: pl.DataFrame, crsp_full: pl.DataFrame) 
             how="inner",
         )
         .rename({"eom_match": "eom"})
-        # experiment: be_x as defined in PR #358 (deferred taxes before fiscal 1993 only), no floor
+        # experiment: be_x as defined in PR #358 (deferred taxes before fiscal 1993 only)
         .with_columns(
             BE=(
                 col("seq_x")
@@ -8820,7 +8820,10 @@ def _mp_distress_book_equity_mb(cq_base: pl.DataFrame, crsp_full: pl.DataFrame) 
             )
             * 1000
         )
-        .with_columns(BE=pl.when(col("BE") > 0).then(col("BE")))
+        # floor: a null be_x with a non-null seq_x means book equity <= 0; count it as 0
+        .with_columns(
+            BE=pl.when(col("BE") > 0).then(col("BE")).when(col("seq_x").is_not_null()).then(0.0)
+        )
         .with_columns(adj_BE=col("BE") + 0.1 * (col("ME") - col("BE")))
         .with_columns(MB=safe_div(col("ME"), col("adj_BE"), "MB"))
     )
