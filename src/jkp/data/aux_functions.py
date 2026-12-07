@@ -10341,14 +10341,24 @@ def add_ff_buy_and_hold_weights(holdings: pl.LazyFrame | pl.DataFrame) -> pl.Dat
     )
 
 
-def build_ff_daily_holdings(paths: DataPaths, monthly_return_data: pl.DataFrame) -> pl.DataFrame:
+def build_ff_daily_holdings(
+    paths: DataPaths,
+    monthly_return_data: pl.DataFrame,
+    weight: Literal["grown", "prior_day_me"] = "grown",
+) -> pl.DataFrame:
     """
     Description:
-        The daily rows of the June portfolios: the monthly holdings, so the daily
-        portfolio returns compound to the monthly ones. A holding with a monthly
-        return and weight is held on every trading day of its country that month,
-        at its monthly weight grown by its daily returns since the start of the
-        month. The returns are the security's world_dsf rows, whatever its daily
+        The daily rows of the June portfolios: the monthly holdings. A holding with
+        a monthly return and weight is held on every trading day of its country
+        that month. Its weight depends on `weight`:
+        - "grown" (Fama-French): the monthly weight grown by the holding's daily
+          returns since the start of the month, so the daily portfolio returns
+          compound to the monthly ones.
+        - "prior_day_me" (Hou, Xue and Zhang): the holding's ME at the end of the
+          previous trading day (world_dsf me); on the month's first trading day,
+          or before the holding has a daily ME that month, the monthly weight. A
+          day without an ME keeps the last one.
+        The returns are the security's world_dsf rows, whatever its daily
         flags: the monthly holdings already decide what is held, and a US class kept
         on its previous month's flags (in_sample_at_period_start_or_end) earns its
         returns to month end.
@@ -10368,7 +10378,8 @@ def build_ff_daily_holdings(paths: DataPaths, monthly_return_data: pl.DataFrame)
         4) The held rows on each trading day of their month, with that return (0
            when missing).
         5) w = the monthly weight x the month's cumulative (1 + ret) up to the
-           previous trading day.
+           previous trading day ("grown"), or the last daily ME before the day,
+           else the monthly weight ("prior_day_me").
     Output:
         Eager [excntry, id, sec, date, ret, w].
     """
@@ -10384,7 +10395,7 @@ def build_ff_daily_holdings(paths: DataPaths, monthly_return_data: pl.DataFrame)
     )
     daily = (
         pl.scan_parquet(paths.interim_dir / "world_dsf.parquet")
-        .select("excntry", "date", "ret", sec=pl.col("id").cast(pl.Int64), eom=month)
+        .select("excntry", "date", "ret", "me", sec=pl.col("id").cast(pl.Int64), eom=month)
         .join(held.select("excntry", "sec", "eom"), on=["excntry", "sec", "eom"], how="semi")
         .drop("eom")
     )
@@ -10409,7 +10420,16 @@ def build_ff_daily_holdings(paths: DataPaths, monthly_return_data: pl.DataFrame)
     rets = (
         daily.join(trading_day, on=["excntry", "date"])
         .group_by("excntry", "sec", date="trading_date")
-        .agg(ret=(1.0 + pl.col("ret").fill_null(0.0)).product() - 1.0)
+        .agg(
+            ret=(1.0 + pl.col("ret").fill_null(0.0)).product() - 1.0,
+            me=pl.col("me").sort_by("date").drop_nulls().last(),
+        )
+    )
+    over = {"partition_by": [*k, "eom"], "order_by": "date"}
+    w = (
+        pl.col("w_month") * (1.0 + pl.col("ret")).cum_prod().shift(1).over(**over).fill_null(1.0)
+        if weight == "grown"
+        else pl.col("me").forward_fill().shift(1).over(**over).fill_null(pl.col("w_month"))
     )
     return (
         held.join(days, on=["excntry", "eom"])
@@ -10419,12 +10439,7 @@ def build_ff_daily_holdings(paths: DataPaths, monthly_return_data: pl.DataFrame)
             *k,
             "date",
             "ret",
-            w=pl.col("w_month")
-            * (1.0 + pl.col("ret"))
-            .cum_prod()
-            .shift(1)
-            .over([*k, "eom"], order_by="date")
-            .fill_null(1.0),
+            w=w,
         )
         .collect()
     )
@@ -11729,7 +11744,8 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
         1) load_ff_universe; id = the security (sec).
         2) A return spanning a gap (ret_lag_dif over one month) is null. US: ME is
            null unless CRSP's price is from the month's last trading day (the
-           universe's last_day_prc).
+           universe's last_day_prc), as Hou, Xue and Zhang set such a price to
+           missing.
         3) me_lag1, the weight, and pool_lag1, the Roe sort's breakpoint pool: the
            security's ME and bp_pool in the previous calendar month, when the Roe
            sort is formed; null when it has no row there. A row without ME stays, in
@@ -11876,8 +11892,8 @@ def compute_hxz_factor_returns(
     Description:
         HXZ factor returns per (excntry, date) from the 18 size x I/A x Roe
         portfolios, value-weighted by w (vw_portfolio_returns): monthly the ME at
-        the end of the previous month, daily that weight grown by the stock's daily
-        returns since the start of the month (build_ff_daily_holdings). A portfolio
+        the end of the previous month, daily the ME at the end of the previous
+        trading day (build_ff_daily_holdings, "prior_day_me"). A portfolio
         with fewer than min_stocks_pf stocks is null, in every country.
     Steps:
         1) The 18 portfolio returns, hxz_S<size>I<I/A>R<Roe>.
@@ -11931,8 +11947,9 @@ def gen_hxz_data(
            HXZ_ROW_START elsewhere.
         4) Monthly factors (compute_hxz_factor_returns), weighted by ME at the end
            of the previous month.
-        5) Daily factors: the monthly holdings on each trading day
-           (build_ff_daily_holdings), with their monthly portfolios.
+        5) Daily factors: the monthly holdings on each trading day, weighted by
+           the ME at the end of the previous trading day (build_ff_daily_holdings,
+           "prior_day_me"), with their monthly portfolios.
     Output:
         - <monthly_factors_path> [excntry, eom, me_hxz, ia_hxz, roe_hxz]
         - <daily_factors_path> [excntry, date, me_hxz, ia_hxz, roe_hxz]
@@ -11958,7 +11975,9 @@ def gen_hxz_data(
     held = panel_m.filter(pl.all_horizontal(pl.col(ports).is_not_null()))
     del panel_m
     (
-        build_ff_daily_holdings(paths, held.select("excntry", "id", "date", "ret", "w", sec="id"))
+        build_ff_daily_holdings(
+            paths, held.select("excntry", "id", "date", "ret", "w", sec="id"), "prior_day_me"
+        )
         .with_columns(eom=pl.col("date").dt.month_end())
         .join(held.select("excntry", "id", *ports, eom="date"), on=["excntry", "id", "eom"])
         .pipe(compute_hxz_factor_returns)

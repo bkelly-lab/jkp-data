@@ -1578,6 +1578,36 @@ class TestBuildFFDailyHoldings:
         compounded = out.group_by("id").agg(ret=(1 + pl.col("ret")).product() - 1).sort("id")
         assert compounded["ret"].to_list() == pytest.approx(monthly["ret"].to_list())
 
+    def test_prior_day_me_weights(self, test_paths):
+        """prior_day_me: July 1 takes the monthly weight; July 2 the July 1 ME; July 3,
+        after a day without an ME, the July 1 ME still. Stock 2 has no daily ME, so it
+        keeps its monthly weight."""
+        jul = [date(2020, 7, d) for d in (1, 2, 3)]
+        eom = date(2020, 7, 31)
+        gbr = {"excntry": "GBR", "source_crsp": 0, "eom": eom}
+        _write_market_days(test_paths, "GBR", jul)
+        _write_world_dsf(
+            test_paths,
+            [
+                {"id": 1, "date": jul[0], "ret": 0.1, "me": 120.0, **gbr},
+                {"id": 1, "date": jul[1], "ret": 0.0, "me": None, **gbr},
+                {"id": 1, "date": jul[2], "ret": 0.2, "me": 150.0, **gbr},
+                {"id": 2, "date": jul[0], "ret": 0.0, "me": None, **gbr},
+            ],
+        )
+        monthly = pl.DataFrame(
+            {
+                "excntry": ["GBR"] * 2,
+                "id": [1, 2],
+                "sec": [1, 2],
+                "date": [eom] * 2,
+                "ret": [0.32, 0.0],
+                "w": [100.0, 50.0],
+            }
+        )
+        out = build_ff_daily_holdings(test_paths, monthly, "prior_day_me").sort("id", "date")
+        assert out["w"].to_list() == pytest.approx([100.0, 120.0, 120.0, 50.0, 50.0, 50.0])
+
 
 # =============================================================================
 # TestFFMembership

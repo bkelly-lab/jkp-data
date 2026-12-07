@@ -20,6 +20,8 @@ are its characteristics.
 - Hou, Xue and Zhang (2020), "Replicating anomalies", Review of Financial
   Studies 33(5), 2019-2133, which scales annual variables by one-year-lagged
   book equity.
+- Hou, Xue and Zhang (2026), "Technical Document: Factors", July 2026, which
+  describes the construction of the published q-factor series.
 - The published q-factor series: https://global-q.org
 
 ## Output
@@ -82,6 +84,11 @@ Fama-French builder (documentation/ff_factors.md).
 - **Exclusions:** financial firms, and firms with negative book equity in the
   size and I/A sorts.
 - **Weights:** value weights, ME at the end of month t-1, rebalanced monthly.
+  Daily factors hold the monthly portfolios, weighted by each stock's ME at the
+  end of the previous trading day (technical document).
+- **Month-end price, US:** a CRSP monthly price from a day other than the
+  month's last trading day is not used, so the stock has no ME that month and
+  is not held the next month (technical document, footnote 3).
 - **Start, US:** January 1972, as in Hou, Xue and Zhang (2015), whose start is
   set by the coverage of quarterly announcement dates and quarterly book equity.
 
@@ -98,9 +105,6 @@ Fama-French builder (documentation/ff_factors.md).
   delisting return (-30% for a performance-related delisting without one).
   Outside the US, a monthly return that covers more than one calendar month,
   because the stock had no return in the months between, is not used.
-- **Month-end price, US:** a month-end price from a day other than the month's
-  last trading day is not used, so the stock has no ME that month and is not
-  held the next month.
 - **Financial firms:** US: SIC 6000-6999. Elsewhere, the first classification
   present: NAICS sectors 52 and 53, else SIC 6000-6999, else GICS sectors 40
   and 60. A stock with no code counts as non-financial.
@@ -144,9 +148,11 @@ Fama-French builder (documentation/ff_factors.md).
   Roe has an announcement date; the extension to 1967 of Hou, Mo, Xue and Zhang
   (2019) is not applied. Elsewhere the series start in January 1967 at the
   earliest (`HXZ_ROW_START`), each country when its data begin.
-- **Daily factors** hold the monthly portfolios (`build_ff_daily_holdings`, as
-  in the Fama-French builder). A stock held in month t is held on every trading
+- **Daily factors** use the Fama-French builder's daily holdings
+  (`build_ff_daily_holdings`). A stock held in month t is held on every trading
   day of its country that month, earning 0 on a day without a return, with a
-  return that spans several days kept whole, at its monthly weight grown by its
-  daily returns since the start of the month. The daily portfolio returns
-  therefore compound to the monthly ones.
+  return that spans several days kept whole. Its weight on the month's first
+  trading day is its monthly weight, the ME at the end of the previous month.
+  On a later day it is its `world_dsf` ME on the previous trading day; a day
+  without an ME keeps the last one. The daily portfolio returns therefore
+  compound to the monthly ones only approximately.
