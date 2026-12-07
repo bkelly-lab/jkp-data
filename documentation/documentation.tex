@@ -2840,6 +2840,8 @@ These stock-level columns are also used as the daily return leg when constructin
 	
 	Residual Momentum - 12 Month & resff3\_12\_1 & $-1 + \prod_{n = 1}^{12} 1 + e_{t-n}$\\
 	
+	Earnings Announcement Return & abr & $\sum_{n = -2}^{1} (RET_{a+n} - MKT_{a+n})$ over the weekdays around $a$, the latest earnings announcement before the month whose window ends within its month (Compustat \texttt{rdq} in the US, IBES elsewhere), from at least two returns; $MKT$ is the country's value-weighted market return. As in Daniel, Hirshleifer and Sun (2020), it is the signal of the month's post-earnings-announcement drift portfolio, and is missing when the month or the month before is more than 6 months after the fiscal period end of the latest announcement up to that month (9 for semiannual and 15 for annual IBES reports).\\
+	
 	\hline
 	\multicolumn{3}{|c|}{\textbf{\hypertarget{factors2}{Daily Market Data}\footnote{{Many of the variables in this section are estimated using rolling windows of data, and the variables are estimated using a variety of window lengths: 21, 126, 252 and 1260 days. In this section, I refer to the number of days as m as a proxy for any of the possible window lengths.}}}} \\
 	\hline

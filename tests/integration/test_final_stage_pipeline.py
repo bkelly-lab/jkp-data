@@ -40,6 +40,7 @@ INPUT_FILES = {
     "mp": "mp_factors.parquet",
     "mcd": "market_chars_d.parquet",
     "age": "firm_age.parquet",
+    "abr": "announcement_return.parquet",
     "qmj": "qmj.parquet",
 }
 

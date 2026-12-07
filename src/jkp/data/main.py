@@ -4,6 +4,7 @@ from .aux_functions import (
     acc_chars_list,
     add_ret_exc_wins,
     announcement_dates,
+    announcement_return,
     ap_factors,
     bidask_hl,
     classify_stocks_size_groups,
@@ -148,6 +149,7 @@ def run_pipeline(
         interim / "ff_factors_daily.parquet",
     )
     announcement_dates(paths)
+    announcement_return(paths)
     gen_hxz_data(
         paths,
         interim / "hxz_factors_monthly.parquet",

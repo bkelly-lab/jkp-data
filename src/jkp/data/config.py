@@ -331,6 +331,22 @@ HXZ_US_ROE_MAX_LAG_MONTHS = 7
 HXZ_ROW_ROE_FALLBACK_LAG_MONTHS = 6
 HXZ_ROW_ROE_MAX_LAG_MONTHS = 18
 
+# Earnings announcement return (abr): the stock's return minus its country's market
+# return over the weekdays from ABR_WINDOW[0] to ABR_WINDOW[1] around the announcement
+# (two before through one after, as Daniel, Hirshleifer and Sun 2020), from at least
+# ABR_MIN_DAYS returns. A daily return more than ABR_MAX_RET_LAG_DAYS calendar days after
+# the security's previous return covers days outside the window and is not used: our
+# choice, the longest gap of a holiday weekend.
+ABR_WINDOW = (-2, 1)
+ABR_MIN_DAYS = 2
+ABR_MAX_RET_LAG_DAYS = 5
+# A month has no abr when it is more than ABR_MAX_AGE_MONTHS after the fiscal period
+# end of the security's latest announcement up to that month, by the report's
+# periodicity: 6 for quarterly reports, as Daniel, Hirshleifer and Sun; 9 for
+# semiannual and 15 for annual reports, our choice, so that the value lasts until the
+# next report is announced (Compustat quarterly reports count as QTR).
+ABR_MAX_AGE_MONTHS = {"QTR": 6, "SAN": 9, "ANN": 15}
+
 # Floor on the standard deviation of raw USD `ret` over a rolling window. At or
 # below it the window counts as constant and the return-based statistics
 # (betas, residual vols and skews, correlations, residual momentum) are null.
