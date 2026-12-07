@@ -8809,14 +8809,7 @@ def _mp_distress_book_equity_mb(cq_base: pl.DataFrame, crsp_full: pl.DataFrame) 
             how="inner",
         )
         .rename({"eom_match": "eom"})
-        .with_columns(
-            BE=(
-                col("seq_x")
-                + pl.coalesce(col("txditc_x"), pl.lit(0.0))
-                - pl.coalesce(col("pstk_x"), pl.lit(0.0))
-            )
-            * 1000
-        )
+        .with_columns(BE=(col("seq_x") - pl.coalesce(col("pstk_x"), pl.lit(0.0))) * 1000)
         .with_columns(adj_BE=col("BE") + 0.1 * (col("ME") - col("BE")))
         .with_columns(adj_BE=pl.when(col("adj_BE") < 0).then(1.0).otherwise(col("adj_BE")))
         .with_columns(MB=safe_div(col("ME"), col("adj_BE"), "MB"))
