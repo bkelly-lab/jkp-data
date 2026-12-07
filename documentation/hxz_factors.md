@@ -80,6 +80,11 @@ Fama-French builder (documentation/ff_factors.md).
 - **Roe, most recent report:** each month uses the most recently announced
   report. A report without a Roe still replaces the previous one, so the stock
   has no Roe until the next report, as in JKP's accounting data.
+- **Listing, US:** a stock counts as listed on NYSE, AMEX or NASDAQ when CRSP
+  marks its trading status active (`tradingstatusflg = 'A'`) and its trading
+  regular way (`conditionaltype = 'RW'`) (technical document, footnote 1). As
+  with the other listing rules, the condition holds at the start or the end of
+  the month, so a stock that delists mid-month keeps its last return.
 - **Breakpoints, US:** NYSE stocks.
 - **Exclusions:** financial firms, and firms with negative book equity in the
   size and I/A sorts.

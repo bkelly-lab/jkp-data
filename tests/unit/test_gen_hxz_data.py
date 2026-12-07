@@ -104,6 +104,8 @@ def _write_panel_inputs(test_paths, rows: list[dict]) -> None:
             "mthprcdt": [r.get("mthprcdt", r["eom"]) for r in us],
             "usincflg": ["Y"] * len(us),
             "siccd": [r.get("siccd") for r in us],
+            "tradingstatusflg": [r.get("tradingstatusflg", "A") for r in us],
+            "conditionaltype": [r.get("conditionaltype", "RW") for r in us],
         },
         schema={
             "permno": pl.Int64,
@@ -111,6 +113,8 @@ def _write_panel_inputs(test_paths, rows: list[dict]) -> None:
             "mthprcdt": pl.Date,
             "usincflg": pl.Utf8,
             "siccd": pl.Int64,
+            "tradingstatusflg": pl.Utf8,
+            "conditionaltype": pl.Utf8,
         },
     ).write_parquet(test_paths.raw_tables_dir / "crsp_msf_v2.parquet")
     _write_no_naics_history(test_paths)
@@ -703,6 +707,27 @@ class TestBuildHxzPanel:
 
         assert out["me"].to_list() == [10.0, None, 30.0, None, 5.0]
         assert out["me_lag1"].to_list() == [None, 10.0, None, None, None]
+
+    def test_us_needs_an_active_regular_way_listing(self, test_paths):
+        """Security 1 is halted at the end of February and March: February stays (active
+        at its start), March goes. Security 2 trades when-issued in January and February:
+        both go. Security 3 is suspended at the end of January only: January stays."""
+        _write_panel_inputs(
+            test_paths,
+            [
+                {"id": 1, "eom": _JAN, "me": 10.0, **self._NYSE},
+                {"id": 1, "eom": _FEB, "me": 10.0, "tradingstatusflg": "H", **self._NYSE},
+                {"id": 1, "eom": date(2020, 3, 31), "me": 10.0, "tradingstatusflg": "H",
+                 **self._NYSE},
+                {"id": 2, "eom": _JAN, "me": 5.0, "conditionaltype": "WI", **self._NYSE},
+                {"id": 2, "eom": _FEB, "me": 5.0, "conditionaltype": "WI", **self._NYSE},
+                {"id": 3, "eom": _JAN, "me": 7.0, "tradingstatusflg": "S", **self._NYSE},
+            ],
+        )  # fmt: skip
+
+        out = build_hxz_panel(test_paths).sort("id", "date")
+
+        assert list(zip(out["id"], out["date"], strict=True)) == [(1, _JAN), (1, _FEB)]
 
     def test_monthly_ret_is_null_when_it_spans_a_gap(self, test_paths):
         _write_panel_inputs(

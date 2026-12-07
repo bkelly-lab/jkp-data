@@ -10094,7 +10094,9 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
           breakpoint pool needs both (build_ff_firm_panel), HXZ's only bp_pool.
           last_day_prc, false on a monthly row priced before the month's last
           trading day, keeps the row out of portfolio formation
-          (build_ff_firm_panel). ret_lag_dif is the world
+          (build_ff_firm_panel). active_rw, CIZ's trading status active (A) and
+          regular-way trading (RW) at the start or end of the period, is HXZ's
+          listing condition (build_hxz_panel); FF doesn't use it. ret_lag_dif is the world
           file's, as in every country: JKP sets it to 1 on every CRSP row, so the
           gap rule never nulls a US return.
         - Elsewhere: JKP's main sample (common stock, main observation, primary
@@ -10106,6 +10108,7 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
           security; last_day_prc and bp_screen are true. size_grp small, large or
           mega forms the breakpoint pool (daily rows take it from the previous
           month's world_msf row, the latest known on every day of the month).
+          active_rw is true.
         Returns are JKP's: in the US, CIZ's return plus CRSP's delisting return, and
         -30% where a bad delisting has none (prepare_crsp_sf).
     Steps:
@@ -10118,7 +10121,8 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
         3) Both with the rule columns, concatenated.
     Output:
         Lazy [excntry, id, sec, date, ret, me, me_company, prc, ret_lag_dif, w_cls,
-        bp_pool, bp_screen, last_day_prc], one row per US class or other security.
+        bp_pool, bp_screen, last_day_prc, active_rw], one row per US class or other
+        security.
     """
     monthly = freq == "monthly"
     permno = pl.col("permno").cast(pl.Int64)
@@ -10149,6 +10153,7 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
             last_day_prc=(
                 pl.col("mthprcdt").cast(pl.Date) == pl.col("mthcaldt").cast(pl.Date)
             ).fill_null(False),
+            active_rw=(pl.col("tradingstatusflg") == "A") & (pl.col("conditionaltype") == "RW"),
         )
     else:
         world = pl.scan_parquet(paths.interim_dir / "world_dsf.parquet")
@@ -10173,6 +10178,7 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
             caldt=pl.col("dlycaldt").cast(pl.Date),
             date=pl.col("dlycaldt").cast(pl.Date),
             last_day_prc=pl.lit(True),
+            active_rw=(pl.col("tradingstatusflg") == "A") & (pl.col("conditionaltype") == "RW"),
         )
     us = (
         us.filter(pl.col("source_crsp") == 1)
@@ -10181,9 +10187,11 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
         .pipe(_add_ff_contiguous, freq, ["permno"])
         .with_columns(w_cls=pl.when("contiguous").then(pl.col("me").shift(1).over("permno")))
         .join(
-            raw.filter(
-                in_sample_at_period_start_or_end(pl.col("usincflg") == "Y", freq, "permno")
-            ).pipe(_add_ff_us_bp_screen, paths),
+            raw.with_columns(
+                active_rw=in_sample_at_period_start_or_end(pl.col("active_rw"), freq, "permno")
+            )
+            .filter(in_sample_at_period_start_or_end(pl.col("usincflg") == "Y", freq, "permno"))
+            .pipe(_add_ff_us_bp_screen, paths),
             on=["permno", "date"],
             how="inner",
         )
@@ -10207,6 +10215,7 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
             bp_pool=pl.col("primaryexch") == "N",
             bp_screen="bp_screen",
             last_day_prc="last_day_prc",
+            active_rw="active_rw",
         )
     )
     listed = (pl.col("common") == 1) & (pl.col("obs_main") == 1) & (pl.col("exch_main") == 1)
@@ -10237,6 +10246,7 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
         bp_pool=pl.col("size_grp").is_in(["small", "large", "mega"]),
         bp_screen=pl.lit(True),
         last_day_prc=pl.lit(True),
+        active_rw=pl.lit(True),
     )
     return pl.concat([us, other], how="vertical_relaxed")
 
@@ -11741,7 +11751,9 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
         breakpoint pool (bp_pool) is the FF universe's: NYSE in the US, size_grp
         small, large or mega elsewhere.
     Steps:
-        1) load_ff_universe; id = the security (sec).
+        1) load_ff_universe, US rows with an active, regular-way listing
+           (active_rw), as Hou, Xue and Zhang define exchange listings; id = the
+           security (sec).
         2) A return spanning a gap (ret_lag_dif over one month) is null. US: ME is
            null unless CRSP's price is from the month's last trading day (the
            universe's last_day_prc), as Hou, Xue and Zhang set such a price to
@@ -11763,6 +11775,7 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
     lag_ok = pl.col("date").shift(1).over("sec") == previous_month
     panel = (
         load_ff_universe(paths, "monthly")
+        .filter("active_rw")
         .with_columns(me=pl.when("last_day_prc").then(pl.col("me")))
         .sort("sec", "date")
         .select(
