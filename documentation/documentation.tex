@@ -1447,6 +1447,10 @@ The abbreviation is used to refer to the accounting variable. A suffix of '\mbox
 	
 	Income Before Extraordinary Items & ni\_qtr\mbox{*} & We use \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_incomestatementitems/IB/}{IBQ} \\
 	
+	Net Income Including Extraordinary Items & nix\_qtr\mbox{*} & We use \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_incomestatementitems/NI/}{NIQ}. In the global data, which have no NIQ, we use IBQ+XIQ, with XIQ set to zero if unavailable \\
+	
+	Report Date of Quarterly Earnings & rdq & Compustat item RDQ, the date the quarter's earnings were first announced. Global data have no RDQ, so it is missing there. Quarterly data only \\
+	
 	Net Sales & sale\_qtr\mbox{*} & We use \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_incomestatementitems/SALE/}{SALEQ} \\
 		
 	\hline 

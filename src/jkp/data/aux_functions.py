@@ -4129,8 +4129,8 @@ def standardized_accounting_data(
            quarterly: gvkey, fyr, fyearq, fqtr), keep the GLOBAL row.
         4) If convert_to_usd: join FX and convert listed vars (annual & quarterly).
         5) Load ME and join to annual/quarterly panels.
-        6) Quarterly: drop rows without fqtr and quarterize …y → …y_q, coalesce to …q; create ni_qtr/sale_qtr/ocf_qtr; cumulate 4Q flows with continuity checks; normalize currency codes; de-dupe to one row per (gvkey, datadate), keeping the established fiscal calendar. Add the annual-only items (e.g., emp, csho_gr1) as nulls.
-        7) Annual: add empty quarterly helpers; join ME; sort.
+        6) Quarterly: drop rows without fqtr and quarterize …y → …y_q, coalesce to …q; create ni_qtr/nix_qtr/sale_qtr/ocf_qtr; cumulate 4Q flows with continuity checks; normalize currency codes; de-dupe to one row per (gvkey, datadate), keeping the established fiscal calendar. Add the annual-only items (e.g., emp, csho_gr1) as nulls. Keep the announcement date rdq (null in Global, which has none).
+        7) Annual: add empty quarterly helpers (ni_qtr, nix_qtr, ..., rdq); join ME; sort.
         8) Optionally add helper variables.
         9) Unique by (gvkey, datadate), drop row index, sort, and write 'acc_std_ann.parquet' and 'acc_std_qtr.parquet'.
 
@@ -4306,6 +4306,7 @@ def standardized_accounting_data(
                     "source",
                     "niq",
                     "ppegtq",
+                    pl.lit(None, dtype=pl.Date).alias("rdq"),
                 ]
                 + [
                     fl_none().alias(i)
@@ -4356,7 +4357,7 @@ def standardized_accounting_data(
             paths.raw_tables_dir / "comp_fundq.parquet", start_date, "NA", 2
         )
         __fundq = fundq.select(
-            ["gvkey", "datadate", "n", "fyr", "fyearq", "fqtr", "curcdq", "source"]
+            ["gvkey", "datadate", "n", "fyr", "fyearq", "fqtr", "curcdq", "source", "rdq"]
             + [
                 fl_none().alias(i)
                 for i in ["dvtq", "gpq", "dvty", "gpy", "ltdchy", "purtshry", "wcapty"]
@@ -4481,6 +4482,7 @@ def standardized_accounting_data(
         .drop([f"{var[:-1]}y_q" for var in qvars_y])
         .with_columns(
             ni_qtr=col("ibq"),
+            nix_qtr=col("niq"),
             sale_qtr=col("saleq"),
             ocf_qtr=pl.coalesce(
                 ["oancfq", (col("ibq") + col("dpq") - pl.coalesce([col("wcaptq"), 0]))]
@@ -4530,8 +4532,10 @@ def standardized_accounting_data(
     __compa = (
         __compa.with_columns(
             ni_qtr=fl_none(),
+            nix_qtr=fl_none(),
             sale_qtr=fl_none(),
             ocf_qtr=fl_none(),
+            rdq=pl.lit(None, dtype=pl.Date),
             fqtr=pl.lit(None).cast(pl.Int64),
             fyearq=pl.lit(None).cast(pl.Int64),
             fyr=pl.lit(None).cast(pl.Int64),
