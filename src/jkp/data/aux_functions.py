@@ -11412,7 +11412,7 @@ def _compustat_na_filter() -> pl.Expr:
     )
 
 
-def _dhs_ibes_id_link(
+def _ibes_gvkey_link(
     ibes: pl.LazyFrame, sec: pl.LazyFrame, ibes_key: pl.Expr, comp_key: pl.Expr
 ) -> pl.LazyFrame:
     """IBES ticker -> gvkey through one identifier: IBES rows keyed by `ibes_key`
@@ -11431,42 +11431,6 @@ def _dhs_ibes_id_link(
     )
 
 
-def _dhs_ibes_gvkey_link(ibes: pl.LazyFrame, raw_dir: Path) -> pl.LazyFrame:
-    """IBES ticker -> gvkey, one gvkey per ticker, by identifier precedence:
-    SEDOL, then CUSIP, then Compustat ibtic. The IBES cusip field holds either a
-    2-letter country code plus the first 6 SEDOL characters (matched to sedol[:6])
-    or an 8-character CUSIP (matched to cusip[:8]); both Compustat security masters
-    (global and North America) are searched. ibtic (lowest gvkey per ticker) fills
-    only tickers neither identifier links. Returns [ticker, gvkey]."""
-    sec = pl.concat(
-        [
-            pl.scan_parquet(raw_dir / f).select("gvkey", "ibtic", "sedol", "cusip")
-            for f in ("comp_g_security.parquet", "comp_security.parquet")
-        ]
-    ).with_columns(pl.col("gvkey").cast(pl.Utf8))
-    sedol_form = pl.col("cusip").str.contains(r"^[A-Z]{2}[0-9A-Z]{6}$")
-    by_sedol = _dhs_ibes_id_link(
-        ibes.filter(sedol_form),
-        sec,
-        pl.col("cusip").str.slice(2, 6),
-        pl.col("sedol").str.slice(0, 6),
-    )
-    by_cusip = _dhs_ibes_id_link(
-        ibes.filter(~sedol_form), sec, pl.col("cusip"), pl.col("cusip").str.slice(0, 8)
-    )
-    by_ibtic = (
-        sec.filter(pl.col("ibtic").is_not_null() & pl.col("gvkey").is_not_null())
-        .select(pl.col("ibtic").alias("ticker"), "gvkey")
-        .unique()
-        .sort(["ticker", "gvkey"])
-        .unique(subset=["ticker"], keep="first", maintain_order=True)
-    )
-    link = by_sedol
-    for nxt in (by_cusip, by_ibtic):
-        link = pl.concat([link, nxt.join(link, on="ticker", how="anti")])
-    return link
-
-
 @measure_time
 def announcement_dates(paths: DataPaths) -> None:
     """
@@ -11480,9 +11444,14 @@ def announcement_dates(paths: DataPaths) -> None:
            every report with its rdq as reported (null when Compustat has none) and its
            reporting periodicity rp.
         2) IBES international actuals (ibes_actu_epsint, when the file exists): usfirm == 0
-           rows with QTR, SAN or ANN periodicity, linked to gvkey by SEDOL, then CUSIP,
-           then ibtic (_dhs_ibes_gvkey_link). Rows repeated across measures (EPS, FFO,
-           ...) collapse to one.
+           rows with QTR, SAN or ANN periodicity. Rows repeated across measures (EPS,
+           FFO, ...) collapse to one.
+        3) IBES ticker -> gvkey, one gvkey per ticker, searching both Compustat
+           security masters (global and North America): SEDOL, then CUSIP
+           (_ibes_gvkey_link), then Compustat's ibtic (lowest gvkey per ticker) for
+           tickers neither identifier links. The IBES cusip field holds either a
+           2-letter country code plus the first 6 SEDOL characters (matched to
+           sedol[:6]) or an 8-character CUSIP (matched to cusip[:8]).
     Output:
         interim/announcement_dates.parquet: [source ("comp_na" | "ibes"), gvkey,
         datadate (Compustat datadate | IBES pends), fyearq, fqtr, fyr (Compustat only),
@@ -11512,8 +11481,34 @@ def announcement_dates(paths: DataPaths) -> None:
             & pl.col("anndats").is_not_null()
             & pl.col("pends").is_not_null()
         )
+        sec = pl.concat(
+            [
+                pl.scan_parquet(paths.raw_tables_dir / f).select("gvkey", "ibtic", "sedol", "cusip")
+                for f in ("comp_g_security.parquet", "comp_security.parquet")
+            ]
+        ).with_columns(pl.col("gvkey").cast(pl.Utf8))
+        sedol_form = pl.col("cusip").str.contains(r"^[A-Z]{2}[0-9A-Z]{6}$")
+        by_sedol = _ibes_gvkey_link(
+            ibes.filter(sedol_form),
+            sec,
+            pl.col("cusip").str.slice(2, 6),
+            pl.col("sedol").str.slice(0, 6),
+        )
+        by_cusip = _ibes_gvkey_link(
+            ibes.filter(~sedol_form), sec, pl.col("cusip"), pl.col("cusip").str.slice(0, 8)
+        )
+        by_ibtic = (
+            sec.filter(pl.col("ibtic").is_not_null() & pl.col("gvkey").is_not_null())
+            .select(pl.col("ibtic").alias("ticker"), "gvkey")
+            .unique()
+            .sort(["ticker", "gvkey"])
+            .unique(subset=["ticker"], keep="first", maintain_order=True)
+        )
+        link = by_sedol
+        for nxt in (by_cusip, by_ibtic):
+            link = pl.concat([link, nxt.join(link, on="ticker", how="anti")])
         parts.append(
-            ibes.join(_dhs_ibes_gvkey_link(ibes, paths.raw_tables_dir), on="ticker", how="inner")
+            ibes.join(link, on="ticker", how="inner")
             .select(
                 source=pl.lit("ibes"),
                 gvkey="gvkey",
