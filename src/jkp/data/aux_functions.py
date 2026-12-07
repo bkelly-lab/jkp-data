@@ -41,6 +41,7 @@ from .config import (
     DISTRESS_BETAS,
     DISTRESS_DECAY,
     DISTRESS_LAG_MAX_GAP_MONTHS,
+    DISTRESS_MIN_ADJ_BE,
     DISTRESS_MIN_STOCKS,
     DISTRESS_PRICE_CAP,
     DISTRESS_QUARTERLY_ONLY_COUNTRIES,
@@ -6889,7 +6890,9 @@ def add_distress_acc_inputs(df: pl.LazyFrame, quarterly: bool) -> pl.LazyFrame:
         as Stambaugh and Yuan (2017) compute them but with jkp's book equity be_x: scaled by the
         market value of total assets at the fiscal period end, MTA = lt + me_fiscal.
     Steps:
-        1) Adjusted book equity = be_x + 0.1 * (me_fiscal - be_x); be_x is positive or null.
+        1) Book equity = be_x before its positive-only screen (seq_x + txditc_x - pstk_x);
+           adjusted book equity = BE + 0.1 * (me_fiscal - BE), set to DISTRESS_MIN_ADJ_BE
+           when negative, as Stambaugh and Yuan do.
         2) Net income: the quarter's nix_qtr in quarterly data, a quarter of the fiscal year's
            nix_x in annual data.
         3) chs_nimta = NI / MTA, chs_tlmta = lt / MTA, chs_cashmta = che / MTA,
@@ -6897,11 +6900,17 @@ def add_distress_acc_inputs(df: pl.LazyFrame, quarterly: bool) -> pl.LazyFrame:
     Output:
         df with the columns of distress_acc_inputs().
     """
+    be = (
+        pl.col("seq_x")
+        + pl.coalesce(pl.col("txditc_x"), pl.lit(0.0))
+        - pl.coalesce(pl.col("pstk_x"), pl.lit(0.0))
+    )
+    adj_be = be + 0.1 * (pl.col("me_fiscal") - be)
     return (
         df.with_columns(
             __chs_mta=pl.col("lt") + pl.col("me_fiscal"),
             __chs_ni=pl.col("nix_qtr") if quarterly else pl.col("nix_x") / 4,
-            __chs_adj_be=pl.col("be_x") + 0.1 * (pl.col("me_fiscal") - pl.col("be_x")),
+            __chs_adj_be=pl.when(adj_be < 0).then(pl.lit(DISTRESS_MIN_ADJ_BE)).otherwise(adj_be),
         )
         .with_columns(
             safe_div("__chs_ni", "__chs_mta", "chs_nimta"),

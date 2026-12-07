@@ -24,7 +24,9 @@ def _report(**kw: float | None) -> pl.LazyFrame:
         "me_fiscal": 100.0,
         "nix_qtr": 4.0,
         "nix_x": 12.0,
-        "be_x": 60.0,
+        "seq_x": 50.0,
+        "txditc_x": 15.0,
+        "pstk_x": 5.0,
     }
     base.update(kw)
     return pl.LazyFrame({k: [v] for k, v in base.items()}, schema=dict.fromkeys(base, pl.Float64))
@@ -33,7 +35,7 @@ def _report(**kw: float | None) -> pl.LazyFrame:
 class TestAccountingInputs:
     def test_quarterly_ratios(self) -> None:
         out = af.add_distress_acc_inputs(_report(), quarterly=True).collect().row(0, named=True)
-        # adjusted be_x = 60 + 0.1 * (100 - 60) = 64; MTA = 200 + 100 = 300.
+        # BE = 50 + 15 - 5 = 60; adjusted = 60 + 0.1 * (100 - 60) = 64; MTA = 300.
         assert out["chs_nimta"] == pytest.approx(4 / 300)
         assert out["chs_tlmta"] == pytest.approx(200 / 300)
         assert out["chs_cashmta"] == pytest.approx(20 / 300)
@@ -43,9 +45,14 @@ class TestAccountingInputs:
         out = af.add_distress_acc_inputs(_report(), quarterly=False).collect()
         assert out["chs_nimta"].item() == pytest.approx(3 / 300)
 
-    def test_missing_be_x_gives_missing_mb(self) -> None:
-        out = af.add_distress_acc_inputs(_report(be_x=None), quarterly=True).collect()
-        assert out["chs_mb"].item() is None
+    def test_missing_pstk_and_txditc_count_as_zero(self) -> None:
+        out = af.add_distress_acc_inputs(_report(txditc_x=None, pstk_x=None), quarterly=True)
+        # BE = 50; adjusted = 50 + 0.1 * (100 - 50) = 55
+        assert out.collect()["chs_mb"].item() == pytest.approx(100 / 55)
+
+    def test_negative_adjusted_book_equity_is_floored(self) -> None:
+        out = af.add_distress_acc_inputs(_report(seq_x=-500.0), quarterly=True).collect()
+        assert out["chs_mb"].item() == pytest.approx(100 / 0.001)
 
 
 def _msf(rows: list[tuple]) -> pl.LazyFrame:
