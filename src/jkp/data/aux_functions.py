@@ -6934,11 +6934,15 @@ def add_distress_acc_inputs(df: pl.LazyFrame, quarterly: bool) -> pl.LazyFrame:
     Output:
         df with the columns of distress_acc_inputs().
     """
+    # experiment: be_x as defined in PR #358 (deferred taxes before fiscal 1993 only), no floor
     be = (
         pl.col("seq_x")
-        + pl.coalesce(pl.col("txditc_x"), pl.lit(0.0))
+        + pl.when(pl.col("datadate").dt.year() < 1993)
+        .then(pl.coalesce(pl.col("txditc_x"), pl.lit(0.0)))
+        .otherwise(pl.lit(0.0))
         - pl.coalesce(pl.col("pstk_x"), pl.lit(0.0))
     )
+    be = pl.when(be > 0).then(be)
     adj_be = be + 0.1 * (pl.col("me_fiscal") - be)
     return (
         df.with_columns(
