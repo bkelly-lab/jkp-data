@@ -41,6 +41,7 @@ from .config import (
     CORRECTION_SPILL_COMPRESSION,
     CRSP_V_PRICE_CHANGE_TOL,
     DAILY_TURNOVER_FIXED_POINT_SCALE,
+    DOWNLOAD_SPLIT_FIRST_YEAR,
     END_DATE,
     MAIN_FILTERS,
     NI_AT_MIN_STD,
@@ -730,7 +731,7 @@ def download_wrds_table(
 WRDS_MAX_CONNECTIONS = 7
 
 # These daily security tables dominate the download (hundreds of millions of rows each). In
-# parallel mode they are split into row-balanced date-range chunks so a single giant table can't
+# parallel mode they are split into one chunk per calendar year so a single giant table can't
 # bottleneck the worker pool; the chunks are concatenated back into one parquet afterward.
 SPLIT_TABLES = frozenset({"crsp.dsf_v2", "comp.secd", "comp.g_secd"})
 
@@ -758,9 +759,9 @@ class _DownloadTask:
 
 
 def _chunk_path(filename: str, i: int) -> str:
-    """Per-chunk parquet path, e.g. .../crsp_dsf_v2.parquet -> .../crsp_dsf_v2.part00.parquet."""
+    """Per-chunk parquet path, e.g. .../crsp_dsf_v2.parquet -> .../crsp_dsf_v2.part000.parquet."""
     p = Path(filename)
-    return str(p.with_name(f"{p.stem}.part{i:02d}{p.suffix}"))
+    return str(p.with_name(f"{p.stem}.part{i:03d}{p.suffix}"))
 
 
 _MapT = TypeVar("_MapT")
@@ -795,80 +796,20 @@ def _map_interruptible(
         ex.shutdown(wait=True, cancel_futures=True)
 
 
-def _year_histogram(
-    con: duckdb.DuckDBPyConnection,
-    db_alias: str,
-    lib: str,
-    table: str,
-    date_column: str,
-    end_date: date | None,
-) -> list[tuple[int, int]]:
-    """Server-side per-year row counts for a date-filtered table: [(year, n), ...] sorted by year."""
-    where = _date_where(date_column, None, end_date)
-    rows = con.execute(
-        f"SELECT CAST(EXTRACT(YEAR FROM {date_column}) AS INTEGER) AS yr, COUNT(*) AS n "  # noqa: S608
-        f"FROM {db_alias}.{lib}.{table} {where} GROUP BY yr ORDER BY yr"
-    ).fetchall()
-    return [(int(yr), int(n)) for yr, n in rows if yr is not None]
+def _year_chunks(end_date: date) -> list[tuple[date | None, date]]:
+    """Inclusive (start, end) date ranges, one per calendar year, covering every row up to end_date.
 
-
-def _balanced_year_chunks(
-    histogram: list[tuple[int, int]], n_chunks: int, end_date: date | None
-) -> list[tuple[date | None, date | None]]:
-    """Split a year histogram into <= n_chunks contiguous inclusive (start, end) date ranges
-    holding ~equal row counts.
-
-    The first range's start is None (unbounded below) and the last range's end is the overall
-    end_date; ranges are non-overlapping and together cover every counted row. Cuts fall on
-    year boundaries, so chunks are only as balanced as the per-year granularity allows.
+    The first range has no start and holds every row before DOWNLOAD_SPLIT_FIRST_YEAR; each later
+    range is one calendar year, and the last one ends at end_date. Ranges are chronological. An
+    end_date before DOWNLOAD_SPLIT_FIRST_YEAR gives the single range (None, end_date).
     """
-    hist = [(y, n) for y, n in histogram if n > 0]
-    if n_chunks <= 1 or len(hist) <= 1:
+    first = DOWNLOAD_SPLIT_FIRST_YEAR
+    if end_date.year < first:
         return [(None, end_date)]
-    total = sum(n for _, n in hist)
-    target = total / n_chunks
-    cut_years: list[int] = []
-    acc = 0
-    for i, (yr, n) in enumerate(hist):
-        acc += n
-        last_year = i == len(hist) - 1
-        if len(cut_years) < n_chunks - 1 and not last_year and acc >= (len(cut_years) + 1) * target:
-            cut_years.append(yr)
-    starts = [None, *[cy + 1 for cy in cut_years]]
-    ends = [date(cy, 12, 31) for cy in cut_years] + [end_date]
-    return [
-        (date(s, 1, 1) if s is not None else None, e) for s, e in zip(starts, ends, strict=True)
-    ]
-
-
-def _compute_histograms(
-    conninfo: str,
-    tables: list[str],
-    date_columns: dict[str, str],
-    end_date: date | None,
-    max_conns: int,
-) -> dict[str, list[tuple[int, int]]]:
-    """Concurrently compute per-year row histograms for ``tables`` (each over its own connection).
-
-    Returns {table: [(year, n), ...]}. Runs up to ``max_conns`` queries at once so the up-front
-    boundary scan of the giant tables doesn't serialize and leave the connection pool idle.
-    """
-    if not tables:
-        return {}
-
-    def one(table: str) -> tuple[str, list[tuple[int, int]]]:
-        lib, tbl = table.split(".")
-        with duckdb.connect(":memory:") as con:
-            con.execute("SET threads TO 1")
-            con.execute("LOAD postgres;")  # extension installed once up front by the caller
-            _attach_wrds(con, conninfo)
-            try:
-                return table, _year_histogram(con, "wrds", lib, tbl, date_columns[table], end_date)
-            finally:
-                with contextlib.suppress(Exception):
-                    con.execute("DETACH wrds")
-
-    return dict(_map_interruptible(one, tables, min(len(tables), max_conns)))
+    ranges: list[tuple[date | None, date]] = [(None, date(first - 1, 12, 31))]
+    ranges += [(date(y, 1, 1), date(y, 12, 31)) for y in range(first, end_date.year)]
+    ranges.append((date(end_date.year, 1, 1), end_date))
+    return ranges
 
 
 def _build_download_tasks(
@@ -877,42 +818,43 @@ def _build_download_tasks(
     date_columns: dict[str, str],
     end_date: date | None,
     split_tables: frozenset[str],
-    n_chunks: int,
-    histograms: dict[str, list[tuple[int, int]]],
 ) -> tuple[list[_DownloadTask], dict[str, list[str]]]:
-    """Expand the table list into download tasks, splitting ``split_tables`` into date chunks.
+    """Expand the table list into download tasks, in the order the workers should take them.
 
-    ``histograms`` maps a split table to its per-year row counts (see _compute_histograms).
-    Returns (tasks, concat_map), where concat_map maps a final parquet path to its ordered chunk
-    files (only for tables actually split into >1 chunk).
+    Tables in ``split_tables`` become one task per calendar year (see _year_chunks); they are
+    split only when end_date is set. Without an end_date they are downloaded whole, in
+    table_names order with the other dated tables, so the longest-first order below does not
+    hold. The workers pull tasks from a queue in list order, so the
+    order puts the longest tasks first and the shortest last, leaving no long task to start
+    after the others are done:
+      1) whole tables with a date column (the large accounting and monthly tables, which can't
+         be split);
+      2) the year chunks, newest year first across all split tables (recent years hold the most
+         rows), and the chunk of rows before DOWNLOAD_SPLIT_FIRST_YEAR last;
+      3) tables without a date column (small reference tables).
+    Returns (tasks, concat_map), where concat_map maps a final parquet path to its chunk files in
+    chronological order.
     """
-    tasks: list[_DownloadTask] = []
+    whole_dated: list[_DownloadTask] = []
+    chunks: list[tuple[int, _DownloadTask]] = []
+    undated: list[_DownloadTask] = []
     concat_map: dict[str, list[str]] = {}
     for table in table_names:
         date_col = date_columns.get(table)
-        hist = histograms.get(table)
-        do_split = (
-            hist is not None
-            and n_chunks > 1
-            and table in split_tables
-            and date_col
-            and end_date is not None
-        )
-        if not do_split or hist is None:
-            tasks.append(_DownloadTask(table, filenames[table], date_col, None, end_date))
-            continue
-        ranges = _balanced_year_chunks(hist, n_chunks, end_date)
-        if len(ranges) <= 1:
-            start, end = ranges[0]
-            tasks.append(_DownloadTask(table, filenames[table], date_col, start, end))
-            continue
-        chunk_files = []
-        for i, (start, end) in enumerate(ranges):
-            cf = _chunk_path(filenames[table], i)
-            chunk_files.append(cf)
-            tasks.append(_DownloadTask(table, cf, date_col, start, end))
-        concat_map[filenames[table]] = chunk_files
-    return tasks, concat_map
+        if date_col is None:
+            undated.append(_DownloadTask(table, filenames[table], None, None, end_date))
+        elif table not in split_tables or end_date is None:
+            whole_dated.append(_DownloadTask(table, filenames[table], date_col, None, end_date))
+        else:
+            chunk_files = []
+            for i, (start, end) in enumerate(_year_chunks(end_date)):
+                cf = _chunk_path(filenames[table], i)
+                chunk_files.append(cf)
+                chunks.append((end.year, _DownloadTask(table, cf, date_col, start, end)))
+            concat_map[filenames[table]] = chunk_files
+    # Stable sort: within a year, split tables keep their table_names order.
+    chunks.sort(key=lambda yc: yc[0], reverse=True)
+    return [*whole_dated, *(t for _, t in chunks), *undated], concat_map
 
 
 def _concat_chunks(final_file: str, chunk_files: list[str]) -> None:
@@ -927,15 +869,17 @@ def _remove_chunk_parts(filename: str) -> None:
     """Delete any existing chunk-part files for ``filename`` (see _chunk_path).
 
     A prior interrupted run may have written chunk parts that were never concatenated — possibly
-    with a different worker count, hence different indices — so clear them all before writing fresh
-    ones. The final (non-part) file itself is left untouched.
+    with a different end_date, hence a different number of parts — so clear them all before writing
+    fresh ones. The final (non-part) file itself is left untouched.
     """
     p = Path(filename)
-    # Match exactly what _chunk_path writes (.part00..part99) rather than `part*`, which would also
-    # sweep an unrelated file like `<stem>.partial.parquet`.
-    for f in p.parent.glob(f"{p.stem}.part[0-9][0-9]{p.suffix}"):
-        with contextlib.suppress(FileNotFoundError):
-            f.unlink()
+    # Match exactly what _chunk_path writes (.part000..part999), plus the two-digit .part00..part99
+    # names of earlier versions, rather than `part*`, which would also sweep an unrelated file like
+    # `<stem>.partial.parquet`.
+    for digits in ("[0-9][0-9]", "[0-9][0-9][0-9]"):
+        for f in p.parent.glob(f"{p.stem}.part{digits}{p.suffix}"):
+            with contextlib.suppress(FileNotFoundError):
+                f.unlink()
 
 
 def _attach_download_worker(
@@ -1008,35 +952,24 @@ def _download_tables_parallel(
     end_date: date | None,
     workers: int,
     split_tables: frozenset[str] = frozenset(),
-    n_chunks: int = 1,
 ) -> None:
     """Download all tables concurrently over ``workers`` private ATTACH connections.
 
-    Tables in ``split_tables`` are divided into ``n_chunks`` row-balanced date-range chunks
-    (boundaries computed up front over one short-lived connection) and concatenated afterward, so
-    a single giant table can't bottleneck the pool. Work is pulled from a shared queue (dynamic
-    load balancing). Raises a single aggregated ``RuntimeError`` if any task failed.
+    Tables in ``split_tables`` are divided into one chunk per calendar year and concatenated
+    afterward, so a single giant table can't bottleneck the pool. Work is pulled from a shared
+    queue (dynamic load balancing) ordered longest task first (see _build_download_tasks).
+    Raises a single aggregated ``RuntimeError`` if any task failed.
     """
-    # Install the postgres extension once, in this thread, so the parallel workers (and histogram
-    # workers) only LOAD it -- no concurrent-INSTALL race, and a fetch failure surfaces here cleanly.
+    # Install the postgres extension once, in this thread, so the parallel workers only LOAD it --
+    # no concurrent-INSTALL race, and a fetch failure surfaces here cleanly.
     _install_postgres_extension()
 
-    # Up front: concurrently compute per-year row histograms for the split tables to derive chunk
-    # boundaries (the giant tables need a full COUNT scan; running them in parallel hides the cost).
-    split_present = [
-        t for t in table_names if t in split_tables and date_columns.get(t) and end_date is not None
-    ]
-    histograms = (
-        _compute_histograms(conninfo, split_present, date_columns, end_date, workers)
-        if split_present and n_chunks > 1
-        else {}
-    )
     tasks, concat_map = _build_download_tasks(
-        table_names, filenames, date_columns, end_date, split_tables, n_chunks, histograms
+        table_names, filenames, date_columns, end_date, split_tables
     )
 
     # Clear any stale chunk parts left by a prior interrupted run before the workers write fresh
-    # ones, so leftover parts (e.g. from a run with a different worker count) can't linger
+    # ones, so leftover parts (e.g. from a run with a different end_date) can't linger
     # un-concatenated alongside this run's output.
     for table in table_names:
         if table in split_tables:
@@ -1170,7 +1103,7 @@ def download_raw_data_tables(
             stream; running several in parallel cuts wall time substantially. Clamped to the WRDS
             per-account connection limit (see WRDS_MAX_CONNECTIONS). Default 1 (sequential).
             Ignored when persistent_connection is set. In parallel mode the giant daily tables
-            (SPLIT_TABLES) are additionally split into max_workers date-range chunks so one huge
+            (SPLIT_TABLES) are additionally split into one chunk per calendar year so one huge
             table can't bottleneck the pool. NOTE: each worker opens its own connection, so on
             NAT-rotated networks (e.g., Bouchet) parallel mode would trigger one MFA prompt per
             worker at startup — which is exactly why persistent_connection forces sequential.
@@ -1245,7 +1178,7 @@ def download_raw_data_tables(
     with wrds_password_env(password):
         if workers > 1:
             # Parallel: each worker holds its own persistent ATTACH connection and drains a queue.
-            # The giant daily tables (SPLIT_TABLES) are split into `workers` date-range chunks so one
+            # The giant daily tables (SPLIT_TABLES) are split into one chunk per calendar year so one
             # huge table doesn't bottleneck the pool, then concatenated back into one parquet.
             _download_tables_parallel(
                 table_names,
@@ -1255,7 +1188,6 @@ def download_raw_data_tables(
                 end_date,
                 workers,
                 split_tables=SPLIT_TABLES,
-                n_chunks=workers,
             )
             return
 
