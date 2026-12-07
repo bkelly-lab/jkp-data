@@ -3073,7 +3073,8 @@ These stock-level columns are also used as the daily return leg when constructin
             \begin{itemize}
                 \item Accounting inputs, per report, with $MTA_t = LT_t + ME\_FISCAL_t$:
                     \begin{align*}
-                        ABE_t &= BE\_X_t + 0.1 \times (ME\_FISCAL_t - BE\_X_t) \text{, with } BE\_X_t \text{ jkp's book equity (positive, else missing)} \\
+                        BE_t &= SEQ\_X_t + TXDITC\_X_t - PSTK\_X_t \text{ (\texttt{be\_x} before its positive-only screen; missing TXDITC, PSTK as 0)} \\
+                        ABE_t &= BE_t + 0.1 \times (ME\_FISCAL_t - BE_t), \text{ set to } 0.001 \text{ if negative} \\
                         NIMTA_t &= \frac{NI_t}{MTA_t}, \quad TLMTA_t = \frac{LT_t}{MTA_t}, \quad CASHMTA_t = \frac{CHE_t}{MTA_t}, \quad MB_t = \frac{ME\_FISCAL_t}{ABE_t}
                     \end{align*}
                     $NI_t$ is the quarter's net income including extraordinary items (NIX\_QTR\mbox{*}) in quarterly data and NIX\mbox{*}$_t / 4$ in annual data. The inputs follow the public date of their report. In the United States they come from quarterly reports only; elsewhere the quarterly value is used when the annual one is missing or the quarterly report is later.
