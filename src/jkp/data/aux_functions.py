@@ -10428,7 +10428,9 @@ def load_jkp_annual_accounting(paths: DataPaths) -> pl.DataFrame:
         data library now adds minority interest; we follow the data library.
     Steps:
         1) acc_std_ann report rows: be_x and op = ope_x / (be_x + MI), null when
-           be_x is (BE <= 0), with MI = coalesce(mibt, mib + mibn) and missing parts 0.
+           be_x is (BE <= 0) or be_x + MI <= 0, with MI = coalesce(mibt, mib + mibn)
+           and missing parts 0. A negative denominator would flip OP's sign, so a
+           loss-making firm would sort as robust.
            Since 2009 Compustat splits minority interest into redeemable (mib) and
            non-redeemable (mibn) parts, with mibt = mib + mibn; before 2009 mib is
            the total.
@@ -10453,7 +10455,7 @@ def load_jkp_annual_accounting(paths: DataPaths) -> pl.DataFrame:
             "gvkey",
             "datadate",
             "be_x",
-            op=safe_div(pl.col("ope_x"), pl.col("be_x") + mi, "op"),
+            op=safe_div(pl.col("ope_x"), pl.col("be_x") + mi, "op", mode=3),
         )
         .join(at_gr1, on=["gvkey", "datadate"], how="left")
         .collect()
@@ -10772,7 +10774,8 @@ def ff_sort_definitions() -> dict[str, tuple[str, list[str], pl.Expr]]:
         - B/M: positive beme and June ME; beme needs December t-1 ME, which only a
           unit in the FF universe that December has.
         - OP and INV: positive June and December t-1 ME (French requires both for all
-          four FF5 sorts); OP also needs positive BE.
+          four FF5 sorts); OP also needs positive BE and positive BE plus minority
+          interest.
         - Momentum: the 2-12 signal and positive ME (ME at t-1 in the momentum frame,
           compute_ff_momentum_signal).
     Steps:

@@ -80,8 +80,9 @@ June sorts; the sample screens decide only which stocks enter a sort.
   has no deferred taxes for fiscal years ending in 1993 or later.
 - **OP, every country:** JKP's `ope_x` (EBITDA minus interest expense, a missing
   XINT counting as 0) over `be_x` plus minority interest, at the same record
-  (`load_jkp_annual_accounting`). French's numerator is revenue minus the cost
-  of goods sold, SG&A and interest expense.
+  (`load_jkp_annual_accounting`). OP is null when `be_x` plus minority interest
+  is zero or negative, since a negative denominator would flip its sign. French's
+  numerator is revenue minus the cost of goods sold, SG&A and interest expense.
 - **INV, every country:** JKP's `at_gr1` (`at_x` over `at_x` 12 months earlier,
   minus 1) at the fiscal year t-1 record. French's US rule grows assets over
   consecutive fiscal years whatever their spacing; `at_gr1` is null after a

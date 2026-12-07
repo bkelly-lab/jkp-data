@@ -301,6 +301,8 @@ def test_select_ff_fiscal_records_op_definition(test_paths):
             ("103", 50.0, 10.0, 2.0, None, 8.0),  # mib + mibn
             ("104", 50.0, 10.0, None, None, None),  # no minority interest
             ("105", None, 10.0, None, None, None),  # BE <= 0 (be_x null upstream) -> null
+            ("106", 50.0, -10.0, None, -60.0, None),  # BE + MI < 0: no sign flip, null
+            ("107", 50.0, 10.0, None, -50.0, None),  # BE + MI = 0 -> null
         ],
     )
     _write_achars_world(test_paths.interim_dir / "achars_world.parquet", [])
@@ -314,6 +316,8 @@ def test_select_ff_fiscal_records_op_definition(test_paths):
     assert abs(op["103"] - 10.0 / 60.0) < 1e-12
     assert abs(op["104"] - 10.0 / 50.0) < 1e-12
     assert op.get("105") is None
+    assert op.get("106") is None
+    assert op.get("107") is None
 
 
 def test_jkp_annual_acc_at_gr1_at_first_public_date(test_paths):
