@@ -1191,18 +1191,18 @@ class TestMpDistressMarketInputs:
 class TestMpDistressBookEquityMb:
     """Tests for _mp_distress_book_equity_mb: MB from be_x's components, floored like SY."""
 
-    def _run(self, seq_x: float, me: float, txditc_x: float | None = None, pstk_x=None):
+    def _run(self, seq_x: float, me: float, txditc_x: float | None = None, pstk_x=None, year=1990):
         cq = pl.DataFrame(
             {
                 "permno": [1],
-                "datadate": [date(2000, 3, 31)],
+                "datadate": [date(year, 3, 31)],
                 "seq_x": [seq_x],
                 "txditc_x": [txditc_x],
                 "pstk_x": [pstk_x],
             },
             schema_overrides={"txditc_x": pl.Float64, "pstk_x": pl.Float64},
         )
-        m3 = pl.DataFrame({"permno": [1], "eom": [_eom(2000, 3)], "me": [me]})
+        m3 = pl.DataFrame({"permno": [1], "eom": [_eom(year, 3)], "me": [me]})
         return _mp_distress_book_equity_mb(cq, m3)
 
     def test_mb_uses_be_x_components(self, tolerance):
@@ -1212,17 +1212,7 @@ class TestMpDistressBookEquityMb:
         np.testing.assert_allclose(result["MB"][0], 8000.0 / adj_be, **tolerance.STANDARD)
 
     def test_no_deferred_taxes_from_1993(self, tolerance):
-        cq = pl.DataFrame(
-            {
-                "permno": [1],
-                "datadate": [date(1993, 3, 31)],
-                "seq_x": [100.0],
-                "txditc_x": [5.0],
-                "pstk_x": [15.0],
-            }
-        )
-        m3 = pl.DataFrame({"permno": [1], "eom": [_eom(1993, 3)], "me": [8000.0]})
-        result = _mp_distress_book_equity_mb(cq, m3)
+        result = self._run(100.0, 8000.0, txditc_x=5.0, pstk_x=15.0, year=1993)
         adj_be = 85000.0 + 0.1 * (8000.0 - 85000.0)
         np.testing.assert_allclose(result["MB"][0], 8000.0 / adj_be, **tolerance.STANDARD)
 
