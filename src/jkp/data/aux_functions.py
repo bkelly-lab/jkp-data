@@ -69,6 +69,7 @@ from .config import (
     HXZ_MIN_STOCKS_BP,
     HXZ_MIN_STOCKS_PF,
     MAIN_FILTERS,
+    MP_ANNUAL_JKP_CHAR,
     MP_ANOMALY_LIST,
     MP_CHS_DECAY,
     MP_DISTRESS_BETAS,
@@ -8469,24 +8470,27 @@ def _mp_compute_accrual(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFram
     return out
 
 
+def _mp_annual_char_reports(jkp_interim_dir: Path, char: str) -> pl.LazyFrame:
+    """[gvkey, datadate, char]: one row per annual report from jkp's annual characteristics
+    (achars_world), which repeat each report over the months it is public."""
+    return (
+        pl.scan_parquet(jkp_interim_dir / "achars_world.parquet")
+        .filter(col(char).is_not_null())
+        .select(col("gvkey").cast(pl.Utf8), "datadate", char)
+        .unique(["gvkey", "datadate"])
+    )
+
+
 def _mp_compute_gross_profit(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFrame:
-    """GP_ADJ = jkp's gp_at (gp_x / at_x, gp_x = gp, else sale_x - cogs) from jkp's annual
-    standardized accounting (acc_std_ann), on SY's annual timing (months 5-16 after
-    datadate). Linked to permnos through world_msf; USD rows win a currency tie."""
+    """GP_ADJ = jkp's annual gp_at (achars_world), on SY's annual timing (months 5-16 after
+    datadate). Each report is linked to a permno through world_msf at its datadate."""
     ca = (
-        pl.scan_parquet(jkp_interim_dir / "acc_std_ann.parquet")
-        .select(
-            "gvkey",
-            "curcd",
-            "datadate",
-            gp_adj=safe_div(pl.coalesce("gp", col("sale_x") - col("cogs")), "at_x", "gp_adj"),
-        )
-        .filter(col("gp_adj").is_not_null())
+        _mp_annual_char_reports(jkp_interim_dir, MP_ANNUAL_JKP_CHAR["GP_ADJ"])
         .with_columns(eom=col("datadate").dt.month_end())
-        .join(_mp_world_msf_link(jkp_interim_dir), on=["gvkey", "eom"], how="inner")
-        .sort("permno", "datadate", col("curcd") != "USD")
+        .join(_mp_world_msf_link(jkp_interim_dir), on=["gvkey", "eom"])
+        .sort("permno", "datadate", "gvkey")
         .unique(["permno", "datadate"], keep="first", maintain_order=True)
-        .select("permno", "datadate", "gp_adj")
+        .select("permno", "datadate", gp_adj=MP_ANNUAL_JKP_CHAR["GP_ADJ"])
         .collect()
     )
     out = _mp_expand_to_crsp_window(ca, "gp_adj", interim_dir)
@@ -9160,9 +9164,9 @@ def _mp_compute_anomalies(
 ) -> dict[str, pl.DataFrame]:
     """US SY anomalies (incl. CHS DISTRESS) from the crsp_monthly, crsp_daily and
     compustat_annual/quarterly parquets in interim_dir, one parquet each there;
-    MOMENTUM and COMPOSITE_ISSUE from jkp's market_chars_m and world_msf, ACCRUAL_ADJ, GP_ADJ, OSCORE,
-    STOCK_ISSUE, ASSET_GROWTH, INVASSET and NOA from jkp's acc_std_ann and ROA from jkp's acc_std_qtr in
-    jkp_interim_dir.
+    MOMENTUM and COMPOSITE_ISSUE from jkp's market_chars_m and world_msf, GP_ADJ from jkp's
+    achars_world, ACCRUAL_ADJ, OSCORE, STOCK_ISSUE, ASSET_GROWTH, INVASSET and NOA from jkp's
+    acc_std_ann and ROA from jkp's acc_std_qtr in jkp_interim_dir.
     Returns the DISTRESS cross-sectional references used (_mp_compute_distress)."""
     _mp_compute_accrual(interim_dir, jkp_interim_dir)
     _mp_compute_gross_profit(interim_dir, jkp_interim_dir)
@@ -9981,9 +9985,43 @@ def _mp_world_compute_stock_issue(world_data: pl.DataFrame) -> pl.DataFrame:
     )
 
 
-def _mp_world_build_anomalies_panel(world_data: pl.DataFrame) -> dict[str, pl.DataFrame]:
+def _mp_world_annual_char(
+    world_data: pl.DataFrame, jkp_interim_dir: Path, char: str, out: str
+) -> pl.DataFrame:
+    """(eom, id, excntry, out): jkp's annual characteristic (achars_world) on SY's annual
+    timing, as in the US: a report sorts months MP_LAG_M + 1 to MP_LAG_M + 12 after its
+    fiscal year-end, the latest report winning, matched to each security-month through
+    the security's gvkey."""
+    panel = world_data.lazy().select("id", "excntry", "eom", col("gvkey").cast(pl.Utf8))
+    reports = (
+        _mp_annual_char_reports(jkp_interim_dir, char)
+        .join(panel.select("gvkey").unique(), on="gvkey", how="semi")
+        .with_columns(_off=pl.int_ranges(MP_LAG_M + 1, 13 + MP_LAG_M))
+        .explode("_off")
+        .with_columns(
+            eom=col("datadate").dt.offset_by(pl.format("{}mo", col("_off"))).dt.month_end()
+        )
+        .sort(["gvkey", "eom", "datadate"], descending=[False, False, True])
+        .unique(["gvkey", "eom"], keep="first", maintain_order=True)
+        .select("gvkey", "eom", col(char).alias(out))
+    )
+    return (
+        panel.join(reports, on=["gvkey", "eom"])
+        .select("eom", "id", "excntry", out)
+        .sort("id", "eom")
+        .collect()
+    )
+
+
+def _mp_world_build_anomalies_panel(
+    world_data: pl.DataFrame, jkp_interim_dir: Path
+) -> dict[str, pl.DataFrame]:
     """Assemble per-anomaly (id, eom, excntry, value) frames into a unified panel."""
     anomalies = _mp_world_compute_jkp_anomalies(world_data)
+    for sy_name, jkp_col in MP_ANNUAL_JKP_CHAR.items():
+        anomalies[sy_name] = _mp_world_annual_char(
+            world_data, jkp_interim_dir, jkp_col, sy_name.lower()
+        )
     anomalies["MOMENTUM"] = _mp_world_compute_momentum(world_data)
     anomalies["COMPOSITE_ISSUE"] = _mp_world_compute_composite_issue(world_data)
     anomalies["STOCK_ISSUE"] = _mp_world_compute_stock_issue(world_data)
@@ -10010,7 +10048,7 @@ def _mp_world_outside_anomalies(
     ids = outside_keys.select("id").unique()
     data = _mp_world_load_world_data(interim_dir, start_dt, ids=ids)
     out = {}
-    for anom, a in _mp_world_build_anomalies_panel(data).items():
+    for anom, a in _mp_world_build_anomalies_panel(data, interim_dir).items():
         val_col = [c for c in a.columns if c not in ("id", "excntry", "eom")][0]
         out[anom] = (
             a.select("id", "excntry", "eom", col(val_col).alias("rank_var"))
@@ -10180,7 +10218,7 @@ def gen_mispricing_data(
         # jkp's `distress` characteristic.
         us_refs = _mp_compute_anomalies(mp_con, raw_dir, interim_dir, interim_dir)
         us_outside = _mp_us_outside_anomalies(mp_con, raw_dir, interim_dir, us_refs)
-        world_anomalies = _mp_world_build_anomalies_panel(world_data)
+        world_anomalies = _mp_world_build_anomalies_panel(world_data, interim_dir)
         world_outside = _mp_world_outside_anomalies(interim_dir, world_data)
 
         # 4. Per-stock panels, 2x3 double-sort legs, SMB panels. Screened-out

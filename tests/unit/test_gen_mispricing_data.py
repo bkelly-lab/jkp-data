@@ -67,6 +67,7 @@ from jkp.data.aux_functions import (
     _mp_spread_per_size_then_diff,
     _mp_truncate_thin,
     _mp_vw_monthly,
+    _mp_world_annual_char,
     _mp_world_compute_jkp_anomalies,
     _mp_world_load_world_data,
     _mp_world_monthly_lagged_me_panel,
@@ -440,52 +441,76 @@ class TestAccrualJkp:
 # ===========================================================================
 
 
+def _write_achars(path, gvkeys: list[str], datadates: list[date], gp: list[float]) -> None:
+    """achars_world with each report repeated over two public months, as jkp writes it."""
+    pl.DataFrame(
+        {
+            "gvkey": [g for g in gvkeys for _ in range(2)],
+            "datadate": [d for d in datadates for _ in range(2)],
+            "public_date": [
+                _eom(d.year + (d.month + k - 1) // 12, (d.month + k - 1) % 12 + 1)
+                for d in datadates
+                for k in (4, 5)
+            ],
+            "gp_at": [v for v in gp for _ in range(2)],
+        }
+    ).write_parquet(path / "achars_world.parquet")
+
+
 class TestGrossProfitFormula:
-    """US GP_ADJ: jkp's gp_at formula on acc_std_ann rows, SY's months 5-16 window."""
+    """US GP_ADJ: jkp's annual gp_at from achars_world, SY's months 5-16 window."""
 
     def _run(self, tmp_path) -> pl.DataFrame:
-        dd = _eom(2010, 12)
-        pl.DataFrame(
-            {
-                "gvkey": ["001000", "001000", "002000", "003000"],
-                "curcd": ["USD", "CAD", "USD", "USD"],
-                "datadate": [dd] * 4,
-                "gp": [None, 900.0, 50.0, 150.0],
-                "sale_x": [500.0, 1000.0, 100.0, 500.0],
-                "cogs": [300.0, 100.0, 50.0, 300.0],
-                "at_x": [1000.0, 1000.0, 0.0, 1000.0],
-            },
-            schema_overrides={"gp": pl.Float64},
-        ).write_parquet(tmp_path / "acc_std_ann.parquet")
+        dd, dd2 = _eom(2010, 12), _eom(2011, 6)
+        _write_achars(tmp_path, ["001000", "001000", "002000"], [dd, dd2, dd], [0.2, 0.3, 0.15])
         pl.DataFrame(
             {
                 "source_crsp": [1, 1, 1],
-                "gvkey": ["001000", "002000", "003000"],
-                "eom": [dd] * 3,
-                "id": [10001, 10002, 10003],
+                "gvkey": ["001000", "001000", "002000"],
+                "eom": [dd, dd2, dd],
+                "id": [10001, 10001, 10002],
             }
         ).write_parquet(tmp_path / "world_msf.parquet")
         months = [_eom(2011, m) for m in range(4, 13)] + [_eom(2012, m) for m in range(1, 6)]
         pl.DataFrame(
-            {"permno": [p for p in (10001, 10002, 10003) for _ in months], "eom": months * 3}
+            {"permno": [p for p in (10001, 10002) for _ in months], "eom": months * 2}
         ).write_parquet(tmp_path / "crsp_monthly.parquet")
         return _mp_compute_gross_profit(tmp_path, tmp_path)
 
-    def test_window_and_fallback(self, tmp_path, tolerance):
-        """No gp -> (sale_x - cogs) / at_x; the USD row wins over CAD; months 5-16."""
-        out = self._run(tmp_path).filter(pl.col("permno") == 10001)
+    def test_window(self, tmp_path, tolerance):
+        """A report sorts months 5-16 after its fiscal year-end."""
+        out = self._run(tmp_path).filter(pl.col("permno") == 10002)
         vals = dict(zip(out["eom"], out["gp_adj"], strict=True))
         assert vals[_eom(2011, 4)] is None and vals[_eom(2012, 5)] is None
         live = [vals[_eom(2011, m)] for m in range(5, 13)] + [
             vals[_eom(2012, m)] for m in range(1, 5)
         ]
-        np.testing.assert_allclose(live, [0.2] * 12, **tolerance.TIGHT)
+        np.testing.assert_allclose(live, [0.15] * 12, **tolerance.TIGHT)
 
-    def test_gp_used_and_zero_assets_dropped(self, tmp_path, tolerance):
-        out = self._run(tmp_path).filter(pl.col("eom") == _eom(2011, 6))
-        vals = dict(zip(out["permno"], out["gp_adj"], strict=True))
-        np.testing.assert_allclose(vals[10003], 0.15, **tolerance.TIGHT)
-        assert vals[10002] is None
+    def test_latest_report_wins(self, tmp_path, tolerance):
+        """The June 2011 report replaces the December 2010 one from November 2011."""
+        out = self._run(tmp_path).filter(pl.col("permno") == 10001)
+        vals = dict(zip(out["eom"], out["gp_adj"], strict=True))
+        np.testing.assert_allclose(vals[_eom(2011, 10)], 0.2, **tolerance.TIGHT)
+        np.testing.assert_allclose(vals[_eom(2011, 11)], 0.3, **tolerance.TIGHT)
+
+
+class TestWorldAnnualChar:
+    """Ex US GP_ADJ: the same achars_world reports and window, matched by gvkey."""
+
+    def test_window_and_latest_report(self, tmp_path, tolerance):
+        dd, dd2 = _eom(2010, 12), _eom(2011, 6)
+        _write_achars(tmp_path, ["900001", "900001"], [dd, dd2], [0.2, 0.3])
+        months = [_eom(2011, m) for m in range(4, 13)]
+        world = pl.DataFrame(
+            {"id": [1] * 9, "excntry": ["GBR"] * 9, "eom": months, "gvkey": ["900001"] * 9}
+        )
+        out = _mp_world_annual_char(world, tmp_path, "gp_at", "gp_adj")
+        vals = dict(zip(out["eom"], out["gp_adj"], strict=True))
+        assert _eom(2011, 4) not in vals
+        np.testing.assert_allclose(
+            [vals[_eom(2011, m)] for m in range(5, 13)], [0.2] * 6 + [0.3] * 2, **tolerance.TIGHT
+        )
 
 
 # ===========================================================================
@@ -1042,10 +1067,10 @@ class TestWorldJkpAnomalies:
                 **{c: [0.1, 0.2, 0.3, 0.5] for c in MP_WORLD_JKP_CHAR.values()},
             }
         )
-        gp = _mp_world_compute_jkp_anomalies(world)["GP_ADJ"].sort("eom")
+        ag = _mp_world_compute_jkp_anomalies(world)["ASSET_GROWTH"].sort("eom")
         # January has no previous month and May's previous month is a panel gap
-        assert gp["eom"].to_list() == eoms[1:3]
-        np.testing.assert_allclose(gp["gp_adj"].to_list(), [0.1, 0.2], **tolerance.TIGHT)
+        assert ag["eom"].to_list() == eoms[1:3]
+        np.testing.assert_allclose(ag["asset_growth"].to_list(), [0.1, 0.2], **tolerance.TIGHT)
 
 
 # ===========================================================================
