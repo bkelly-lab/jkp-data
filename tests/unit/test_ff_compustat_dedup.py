@@ -20,10 +20,13 @@ import polars as pl
 
 from jkp.data.aux_functions import (
     _report_announcements,
+    compute_ff_annual_characteristics,
+    drop_late_reports,
     link_accounting_to_securities,
     load_jkp_annual_accounting,
     select_ff_fiscal_records,
 )
+from jkp.data.paths import DataPaths
 
 
 def test_select_ff_fiscal_records_latest_record_per_year():
@@ -178,48 +181,116 @@ def test_ff_link_accounting_record_without_jkp_values_dropped(test_paths):
     assert link_accounting_to_securities(test_paths, comp).height == 0
 
 
-def test_ff_link_accounting_drops_ex_us_reports_announced_after_june(test_paths):
-    # Fiscal 2019 records for the June 2020 sort. Outside the US a report announced
-    # after June 2020 drops; one announced in June, one without a date, and a US
-    # report announced in September stay. The announcement is the earliest date
-    # after the fiscal year-end, whatever its source, up to
-    # ANNOUNCEMENT_MAX_LAG_MONTHS (12) after it; a later date counts as no date.
-    secs = [
-        (20001, "001", 0),  # announced 2020-06-15: known in June
-        (20002, "002", 0),  # announced 2020-07-02: dropped
-        (20003, "003", 0),  # no date after the fiscal year-end: known
-        (20004, "004", 0),  # IBES 2020-08-10, Compustat 2020-05-20: May, known
-        (10001, "005", 1),  # US, announced 2020-09-01: US unchanged
-        (20006, "006", 0),  # announced 2020-12-15, month 12: dropped
-        (20007, "007", 0),  # only 2021-01-05, month 13: no date, known
-    ]
+def _write_announcements(test_paths: DataPaths, rows: list[tuple[str, date, date]]) -> None:
+    """rows: (gvkey, period end, announcement date) in interim/announcement_dates."""
     pl.DataFrame(
-        [(i, date(2020, 6, 30), g, c) for i, g, c in secs],
+        rows, schema={"gvkey": pl.String, "datadate": pl.Date, "rdq": pl.Date}, orient="row"
+    ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
+
+
+def test_drop_late_reports(test_paths: DataPaths) -> None:
+    # Fiscal 2019 records feed the June 2020 sort. A record announced after June
+    # 2020 drops; one announced in June or without a date stays. The announcement
+    # is the earliest date after the fiscal year-end, up to
+    # ANNOUNCEMENT_MAX_LAG_MONTHS (12) after it; a later date counts as no date.
+    fy = date(2019, 12, 31)
+    _write_announcements(
+        test_paths,
+        [
+            ("001", fy, date(2020, 6, 15)),  # June: known
+            ("002", fy, date(2020, 7, 2)),  # July: dropped
+            ("003", fy, date(2019, 12, 31)),  # not after the fiscal year-end: no date
+            ("004", fy, date(2020, 8, 10)),  # earliest is May: known
+            ("004", fy, date(2020, 5, 20)),
+            ("005", fy, date(2020, 12, 15)),  # month 12: dropped
+            ("006", fy, date(2021, 1, 5)),  # month 13 only: no date, known
+            ("007", date(2019, 3, 31), date(2019, 5, 20)),  # March record: known
+        ],
+    )
+    acc = pl.DataFrame(
+        {
+            "gvkey": ["001", "002", "003", "004", "005", "006", "007", "007"],
+            "datadate": [fy] * 7 + [date(2019, 3, 31)],
+            "be_x": [1.0] * 8,
+        }
+    )
+    out = drop_late_reports(acc, _report_announcements(test_paths))
+    assert out.columns == acc.columns
+    assert sorted(out.select("gvkey", "datadate").rows()) == [
+        ("001", fy),
+        ("003", fy),
+        ("004", fy),
+        ("006", fy),
+        ("007", date(2019, 3, 31)),
+        ("007", fy),
+    ]
+
+
+def test_ff_link_accounting_ex_us_securities_use_ex_us_comp(test_paths: DataPaths) -> None:
+    # A US CRSP security links to comp, a security not from CRSP to ex_us_comp.
+    pl.DataFrame(
+        [(10001, date(2020, 6, 30), "001", 1), (20001, date(2020, 6, 30), "002", 0)],
         schema={"id": pl.Int64, "eom": pl.Date, "gvkey": pl.String, "source_crsp": pl.Int64},
         orient="row",
     ).with_columns(excntry=pl.lit("GBR")).write_parquet(
         test_paths.interim_dir / "world_msf.parquet"
     )
-    fy = date(2019, 12, 31)
+    comp = _comp([("001", 2019, 50.0, None, None), ("002", 2019, 50.0, None, None)])
+    ex_us_comp = _comp([("001", 2019, 70.0, None, None), ("002", 2019, 70.0, None, None)])
+    out = link_accounting_to_securities(test_paths, comp, ex_us_comp=ex_us_comp)
+    assert sorted(out.select("id", "be").rows()) == [(10001, 50.0), (20001, 70.0)]
+
+
+def test_compute_ff_annual_characteristics_late_report_gives_way(test_paths: DataPaths) -> None:
+    # Two GBR firms move their fiscal year-end from March to December 2019. Firm 001
+    # announces the December report in August 2020, after the June 2020 sort, so
+    # the sort takes its March report, public since May 2019. Firm 002 announces
+    # the December report in April 2020 and keeps it. The ids follow JKP's Compustat
+    # form, so no DFF permno matches them.
     pl.DataFrame(
-        [
-            ("comp_na", "001", fy, date(2020, 6, 15)),
-            ("comp_na", "002", fy, date(2020, 7, 2)),
-            ("comp_na", "003", fy, date(2019, 12, 31)),
-            ("ibes", "004", fy, date(2020, 8, 10)),
-            ("comp_na", "004", fy, date(2020, 5, 20)),
-            ("comp_na", "005", fy, date(2020, 9, 1)),
-            ("ibes", "006", fy, date(2020, 12, 15)),
-            ("ibes", "007", fy, date(2021, 1, 5)),
-        ],
-        schema={"source": pl.String, "gvkey": pl.String, "datadate": pl.Date, "rdq": pl.Date},
+        [(200100101, "001"), (200200101, "002")],
+        schema={"id": pl.Int64, "gvkey": pl.String},
         orient="row",
-    ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
-    comp = _comp([(g, 2019, 50.0, 0.1, 0.2) for _, g, _ in secs])
-    out = link_accounting_to_securities(
-        test_paths, comp, announced=_report_announcements(test_paths)
+    ).with_columns(
+        eom=pl.lit(date(2020, 6, 30)),
+        excntry=pl.lit("GBR"),
+        source_crsp=pl.lit(0),
+        permco=pl.lit(None, dtype=pl.Int64),
+    ).write_parquet(test_paths.interim_dir / "world_msf.parquet")
+    march, december = date(2019, 3, 31), date(2019, 12, 31)
+    pl.DataFrame(
+        {
+            "gvkey": ["001", "001", "002", "002"],
+            "curcd": ["GBP"] * 4,
+            "datadate": [march, december, march, december],
+            "source": ["GLOBAL"] * 4,
+            "be_x": [40.0, 60.0, 40.0, 60.0],
+            "ope_x": [None] * 4,
+            "mib": [None] * 4,
+            "mibt": [None] * 4,
+            "mibn": [None] * 4,
+        },
+        schema_overrides=dict.fromkeys(["ope_x", "mib", "mibt", "mibn"], pl.Float64),
+    ).write_parquet(test_paths.interim_dir / "acc_std_ann.parquet")
+    _write_achars_world(test_paths.interim_dir / "achars_world.parquet", [])
+    _write_announcements(
+        test_paths,
+        [
+            ("001", march, date(2019, 5, 20)),
+            ("001", december, date(2020, 8, 15)),
+            ("002", march, date(2019, 5, 20)),
+            ("002", december, date(2020, 4, 20)),
+        ],
     )
-    assert sorted(out["id"].to_list()) == [10001, 20001, 20003, 20004, 20007]
+    panel = pl.DataFrame(
+        {"id": [200100101, 200200101], "date": [december] * 2, "me": [100.0, 100.0]},
+        schema_overrides={"id": pl.Int64},
+    )
+    out = compute_ff_annual_characteristics(test_paths, panel)
+    assert sorted(out.select("id", "port_year", "be").rows()) == [
+        (200100101, 2020, 40.0),
+        (200200101, 2020, 60.0),
+    ]
 
 
 class TestEarlyLinks:
