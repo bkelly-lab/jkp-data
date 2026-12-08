@@ -151,8 +151,12 @@ def _write_msf(test_paths, rows: list[tuple[str, int, str | None, int, int | Non
 
 
 def _write_accounting(test_paths, rows: list[tuple[str, date, float, float]], at_gr1) -> None:
-    """acc_std_ann reports (gvkey, datadate, be_x, ni_x) on its monthly grid, and
-    achars_world at_gr1 per (gvkey, datadate)."""
+    """acc_std_ann reports (gvkey, datadate, be_x, ni_x) on its monthly grid,
+    achars_world at_gr1 per (gvkey, datadate), and an empty announcement_dates
+    (a test with announcement dates writes its own after this)."""
+    pl.DataFrame(
+        schema={"source": pl.Utf8, "gvkey": pl.Utf8, "datadate": pl.Date, "rdq": pl.Date}
+    ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
     _write_acc(test_paths.interim_dir / "acc_std_ann.parquet", rows)
     pl.DataFrame(
         {

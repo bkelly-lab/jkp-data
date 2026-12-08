@@ -11625,9 +11625,11 @@ def compute_hxz_annual_characteristics(paths: DataPaths) -> pl.DataFrame:
         FF builder's: JKP's fiscal records (select_ff_fiscal_records; I/A is
         at_gr1, BE is be_x, null when BE <= 0),
         linked through the gvkey on the security's June-y world_msf row
-        (link_accounting_to_securities), without the DFF splice.
+        (link_accounting_to_securities), without the DFF splice and, as in FF,
+        without the reports outside the US announced after the June sort.
     Steps:
-        1) Fiscal records linked to securities.
+        1) Fiscal records linked to securities; outside the US, a fiscal year y-1
+           record announced after June y drops (_report_announcements).
         2) A CRSP security's I/A also needs a world_msf row at the previous fiscal
            year-end: a lag from before the security traded, such as a pre-IPO year,
            is no lag. This is a stricter version of the FF link, which needs the
@@ -11651,7 +11653,9 @@ def compute_hxz_annual_characteristics(paths: DataPaths) -> pl.DataFrame:
         "id", "firm", port_year=pl.col("eom").dt.year()
     )
     records = link_accounting_to_securities(
-        paths, select_ff_fiscal_records(load_jkp_annual_accounting(paths))
+        paths,
+        select_ff_fiscal_records(load_jkp_annual_accounting(paths)),
+        announced=_report_announcements(paths),
     )
     return (
         records.with_columns(

@@ -131,7 +131,10 @@ Fama-French builder (documentation/ff_factors.md).
   `world_msf` on its June row, as in the Fama-French builder. In the US a stock
   also needs a `world_msf` row at the previous fiscal year-end, so a year
   before it traded, such as a pre-IPO year that Compustat backfilled, gives no
-  I/A.
+  I/A. Outside the US, as in the Fama-French builder, a fiscal year t-1 report
+  announced after June 30 of year t (the earliest date in
+  `announcement_dates`) is not known at the June sort and is not used, as if
+  it were missing; a report without an announcement date is used.
 - **Two fiscal calendars, US:** when a firm changes its fiscal year-end and two
   calendars report the same quarter end, the established calendar's quarter
   counts, as in JKP's accounting data.
