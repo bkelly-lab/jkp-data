@@ -75,13 +75,25 @@ June sorts; the sample screens decide only which stocks enter a sort.
   and French (2000) (`add_dff_book_equity`), including years where JKP's `be_x`
   is null because BE <= 0. Among a US company's records for a year, one with a BE
   comes first.
+- **Report timing, outside the US:** the June t sorts assume the fiscal year t-1
+  report is public by June 30, t. Outside the US, a report announced later is
+  not used that year, as if it were missing, so the stock gets no BE, OP or INV
+  that year. The announcement is the earliest date in announcement_dates
+  (Compustat's rdq or IBES's announcement date, any periodicity) for the gvkey's
+  period ending in the fiscal year-end month, after that month-end
+  (`_report_announcements`). A date more than `ANNOUNCEMENT_MAX_LAG_MONTHS` (12)
+  months after the fiscal year-end counts as no date: such dates come almost all
+  from IBES and many are recorded late, some after the firm had already announced
+  a later period. A report without an announcement date counts as public by June.
+  The US keeps French's convention.
 - **BE, every country:** JKP's `be_x` at the fiscal year t-1 record, in USD; a
   stock with BE <= 0 is not eligible for the B/M and OP sorts. Like French's, it
   has no deferred taxes for fiscal years ending in 1993 or later.
 - **OP, every country:** JKP's `ope_x` (EBITDA minus interest expense, a missing
   XINT counting as 0) over `be_x` plus minority interest, at the same record
-  (`load_jkp_annual_accounting`). French's numerator is revenue minus the cost
-  of goods sold, SG&A and interest expense.
+  (`load_jkp_annual_accounting`). OP is null when `be_x` plus minority interest
+  is zero or negative, since a negative denominator would flip its sign. French's
+  numerator is revenue minus the cost of goods sold, SG&A and interest expense.
 - **INV, every country:** JKP's `at_gr1` (`at_x` over `at_x` 12 months earlier,
   minus 1) at the fiscal year t-1 record. French's US rule grows assets over
   consecutive fiscal years whatever their spacing; `at_gr1` is null after a

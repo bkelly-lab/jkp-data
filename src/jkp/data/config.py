@@ -305,6 +305,14 @@ FF_CCM_BACKDATE_FROM = 1963
 FF_CCM_BACKDATE_THROUGH = 1966
 FF_CCM_BACKDATE_MAX_YEARS = 5
 
+# An earnings announcement dated more than this many months after the fiscal
+# year-end counts as no date (_report_announcements), so the report counts as
+# known. Our choice: of the Compustat Global annual reports with a date, 92% are
+# announced within 6 months; dates later than 12 months come almost all from IBES,
+# their frequency stops falling, and 15% of them are dated after the firm had
+# already announced a later period, against 2-3% in months 7-12.
+ANNOUNCEMENT_MAX_LAG_MONTHS = 12
+
 # ============================================================================
 # HXZ q-factor pipeline (gen_hxz_data)
 # ============================================================================
@@ -323,8 +331,9 @@ HXZ_ROW_START = date(1967, 1, 1)
 HXZ_US_ROE_MAX_LAG_MONTHS = 7
 
 # Ex-US annual Roe is usable from the month after its announcement (announcement_dates)
-# to MAX months after the announcement; an announcement more than MAX months after the
-# fiscal year end gives no Roe. A report without an announcement date counts as
+# to MAX months after the announcement (an announcement more than
+# ANNOUNCEMENT_MAX_LAG_MONTHS after the fiscal year end counts as no date). A report
+# without an announcement date counts as
 # announced the month before FALLBACK months after the fiscal year end, so it is usable
 # from FALLBACK months on: our choice, by which about 90% of the dated reports have
 # been announced.

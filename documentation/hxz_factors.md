@@ -43,7 +43,7 @@ market factor nor the expected-growth factor of the q5 model.
 One code path serves every country. The functions appear in build order in
 aux_functions.py:
 
-1. `announcement_dates`, a pipeline step run from main.py before `gen_hxz_data`,
+1. `announcement_dates`, a pipeline step run from main.py before `gen_ff_data`,
    writes `interim/announcement_dates.parquet`. It holds the announcement date
    (`rdq`, null when missing) of every Compustat North America fiscal quarter,
    and the announcement date (`anndats`) of every IBES non-US quarterly,
@@ -82,9 +82,7 @@ Fama-French builder (documentation/ff_factors.md).
   has no Roe until the next report, as in JKP's accounting data.
 - **Listing, US:** a stock counts as listed on NYSE, AMEX or NASDAQ when CRSP
   marks its trading status active (`tradingstatusflg = 'A'`) and its trading
-  regular way (`conditionaltype = 'RW'`) (technical document, footnote 1). As
-  with the other listing rules, the condition holds at the start or the end of
-  the month, so a stock that delists mid-month keeps its last return.
+  regular way (`conditionaltype = 'RW'`) (technical document, footnote 1).
 - **Breakpoints, US:** NYSE stocks.
 - **Exclusions:** financial firms, and firms with negative book equity in the
   size and I/A sorts.
@@ -110,6 +108,10 @@ Fama-French builder (documentation/ff_factors.md).
   delisting return (-30% for a performance-related delisting without one).
   Outside the US, a monthly return that covers more than one calendar month,
   because the stock had no return in the months between, is not used.
+- **Listing timing, US:** the listing condition is checked at the end of the
+  month in which a portfolio is formed. A stock that fails it then has no ME and
+  is outside the breakpoint pool that month, so it is not held the next month;
+  a stock that fails it only later keeps its return for the month it is held.
 - **Financial firms:** US: SIC 6000-6999. Elsewhere, the first classification
   present: NAICS sectors 52 and 53, else SIC 6000-6999, else GICS sectors 40
   and 60. A stock with no code counts as non-financial.
@@ -129,7 +131,15 @@ Fama-French builder (documentation/ff_factors.md).
   `world_msf` on its June row, as in the Fama-French builder. In the US a stock
   also needs a `world_msf` row at the previous fiscal year-end, so a year
   before it traded, such as a pre-IPO year that Compustat backfilled, gives no
-  I/A.
+  I/A. Outside the US, as in the Fama-French builder, a fiscal year t-1 report
+  announced after June 30 of year t is not known at the June sort and is not
+  used, as if it were missing; a report without an announcement date is used.
+  A report's announcement is the earliest date in `announcement_dates`
+  (Compustat `rdq` or IBES `anndats`) for the period ending in the fiscal
+  year-end month, after that month ends. A date more than 12 months after the
+  fiscal year-end (`ANNOUNCEMENT_MAX_LAG_MONTHS`) counts as no date: beyond 12
+  months the dates, almost all from IBES, stop thinning out and often fall
+  after the firm had already announced a later period.
 - **Two fiscal calendars, US:** when a firm changes its fiscal year-end and two
   calendars report the same quarter end, the established calendar's quarter
   counts, as in JKP's accounting data.
@@ -138,10 +148,8 @@ Fama-French builder (documentation/ff_factors.md).
   Zhang (2020). Roe is null without a report exactly 12 months earlier, for
   example after a change of fiscal year-end, and when that book equity is not
   positive. A report is used from the month after its announcement for 18
-  months (`HXZ_ROW_ROE_MAX_LAG_MONTHS`); the announcement is the earliest date
-  in `announcement_dates` (Compustat `rdq` or IBES `anndats`) for the period
-  ending in the fiscal year-end month, after that month ends. An announcement more than 18 months
-  after the fiscal year-end gives no Roe. A report without an announcement date
+  months (`HXZ_ROW_ROE_MAX_LAG_MONTHS`), with the announcement defined as for
+  I/A above. A report without an announcement date
   is used from 6 months after the fiscal year-end
   (`HXZ_ROW_ROE_FALLBACK_LAG_MONTHS`) to 23 months after it, a lag by which
   about 90% of the reports that have an announcement date had been announced.
@@ -159,5 +167,5 @@ Fama-French builder (documentation/ff_factors.md).
   return that spans several days kept whole. Its weight on the month's first
   trading day is its monthly weight, the ME at the end of the previous month.
   On a later day it is its `world_dsf` ME on the previous trading day; a day
-  without an ME keeps the last one. The daily portfolio returns therefore
+  without a positive ME keeps the last one. The daily portfolio returns therefore
   compound to the monthly ones only approximately.

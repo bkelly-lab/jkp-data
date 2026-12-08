@@ -1215,12 +1215,12 @@ def write_synthetic_wrds(out_dir: Path, seed: int = SEED) -> None:
     _write(gen_achars_world(acc_std_ann), out_dir, "achars_world")
     _write(gen_crsp_stksecurityinfohist(reg), out_dir, "crsp_stksecurityinfohist")
 
-    # HXZ inputs, from their own streams so the FF inputs above do not depend on them.
+    # Announcement-date and HXZ inputs, from their own stream so the inputs above do
+    # not depend on them.
     hrng = np.random.default_rng(seed + 2)
     fundq = gen_comp_fundq(reg, hrng)
     _write(fundq.with_columns(rp=pl.lit("Q")), out_dir, "comp_fundq")
     _write(gen_acc_std_qtr(fundq), out_dir, "acc_std_qtr")
-    _write(gen_crsp_stksecurityinfohist(reg), out_dir, "crsp_stksecurityinfohist")
     # No IBES rows: the synthetic firms are North American, dated by Compustat's rdq.
     write_empty_ibes_inputs(out_dir)
 
