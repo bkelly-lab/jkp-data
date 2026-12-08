@@ -305,22 +305,32 @@ class TestComputeDhsIssuanceCharacteristics:
     def test_ex_us_report_announced_after_june_gives_no_signal(self, test_paths):
         """Fiscal 2019 reports for the June 2020 sort: gvkey 100 announced in April
         2020 and gvkey 300 without a date count as known; gvkey 200, announced in
-        August 2020, is not known in June: neither NS nor IR."""
-        gvkeys = ("100", "200", "300")
+        August 2020, is not known in June: neither NS nor IR. Gvkey 400 moved its
+        year end from March to December: its December 2019 report, announced in
+        August 2020, gives way to its March 2019 report. Gvkey 500's 2018 report,
+        announced late for the June 2019 sort, still gives the 2018 book equity of
+        the June 2020 sort."""
+        gvkeys = ("100", "200", "300", "500")
         _write_issuance_inputs(
             test_paths,
             reports=[(g, d, 2.0, 0.1) for g in gvkeys
-                     for d in (date(2018, 12, 31), date(2019, 12, 31))],
+                     for d in (date(2018, 12, 31), date(2019, 12, 31))]
+            + [("400", date(2018, 3, 31), 2.0, 0.1), ("400", date(2019, 3, 31), 2.0, 0.3),
+               ("400", date(2019, 12, 31), 2.0, 0.5)],
             msf=[],
             prelim=[{"id": int(g) + 1, "gvkey": g, "eom": _JUN, "excntry": "GBR",
-                     "source_crsp": 0, "eqnpo_60m": 0.2} for g in gvkeys],
+                     "source_crsp": 0, "eqnpo_60m": 0.2} for g in (*gvkeys, "400")],
             announcements=[("100", date(2019, 12, 31), date(2020, 4, 20)),
-                           ("200", date(2019, 12, 31), date(2020, 8, 3))],
+                           ("200", date(2019, 12, 31), date(2020, 8, 3)),
+                           ("400", date(2019, 12, 31), date(2020, 8, 3)),
+                           ("500", date(2018, 12, 31), date(2019, 8, 5))],
         )  # fmt: skip
 
         out = compute_dhs_issuance_characteristics(test_paths).sort("id")
 
-        assert out["id"].to_list() == [101, 301]
+        assert out["id"].to_list() == [101, 301, 401, 501]
+        assert out.filter(pl.col("id") == 501)["ns"].is_not_null().item()
+        assert out.filter(pl.col("id") == 401)["ns"].item() == pytest.approx(math.log1p(0.3))
 
 
 class TestAssignDhsFinPortfolios:

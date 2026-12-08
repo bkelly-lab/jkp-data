@@ -185,8 +185,10 @@ announcement's value until that value's age limit.
   stock's company (gvkey); IR is `eqnpo_60m` in June without the 60-return
   requirement. A report announced after June 30 of year t, the earliest
   Compustat or IBES date for its fiscal period (as for the HXZ Roe outside the
-  US and the Fama-French sorts), is not known at the June t sort, so the stock has neither signal that
-  year. A report without an announcement date counts as known, as the June t /
+  US and the Fama-French sorts), is not known at the June t sort. An earlier
+  record of the same calendar year that was public by June, as after a change of
+  fiscal year end, takes its place, as in the Fama-French sorts; without one,
+  the stock has neither signal that year. A report without an announcement date counts as known, as the June t /
   fiscal year t-1 convention assumes. In the US the convention is kept as the
   authors apply it: 0.1% of sorted US stock-years have a report announced after
   June 30, against 2.4% outside the US. `abr` uses IBES announcement dates (`anndats`) of quarterly,

@@ -12407,29 +12407,41 @@ def compute_dhs_issuance_characteristics(paths: DataPaths) -> pl.DataFrame:
           firms that disappear in between (look-ahead).
         - Elsewhere: every world_data_prelim June row, with its gvkey's reports. A
           report announced after the June (_report_announcements) is not known at
-          the sort, so the stock has neither signal that year; a report without an
-          announcement date counts as known, as the June t / fiscal year t - 1
-          convention assumes.
+          the sort and drops before the latest report of the year is picked
+          (drop_late_reports, as the Fama-French factors), so an earlier record of
+          the same year that was public by June takes its place; without one, the
+          stock has neither signal that year. A report without an announcement date
+          counts as known, as the June t / fiscal year t - 1 convention assumes.
     Steps:
         1) The latest report per gvkey and fy.
         2) US: the reports linked to their CRSP securities, with the previous
            year's book equity; NS for June fy + 1, IR from world_data_prelim's US
            CRSP rows for June fy, with the book equity of the fy - 1 report.
         3) Elsewhere: the June rows of world_data_prelim with NS of fy = June year
-           - 1 and the book equity of the years before.
+           - 1 and the book equity of the years before, from the reports known at
+           the June.
     Output:
         Eager [id, port_year, ns, ir], one row per security and June (port_year)
         with either signal.
     """
     interim = paths.interim_dir
-    reports = (
+    annual = (
         pl.scan_parquet(interim / "acc_std_ann.parquet")
         .filter(pl.col("gvkey").is_not_null() & pl.col("source").is_not_null())
         .select(
             "gvkey", "datadate", "be_x", "csho_gr1", fy=pl.col("datadate").dt.year().cast(pl.Int32)
         )
-        .sort("gvkey", "fy", "datadate", "be_x")
-        .unique(["gvkey", "fy"], keep="last", maintain_order=True)
+    )
+
+    def latest_per_year(records: pl.LazyFrame) -> pl.LazyFrame:
+        return records.sort("gvkey", "fy", "datadate", "be_x").unique(
+            ["gvkey", "fy"], keep="last", maintain_order=True
+        )
+
+    reports = latest_per_year(annual)
+    # outside the US, the latest record of the year known at the June sort
+    row_reports = latest_per_year(
+        drop_late_reports(annual.collect(), _report_announcements(paths)).lazy()
     )
     ns = pl.col("csho_gr1").log1p()
     valid_ns = (pl.col("be_prev") >= 0) & (pl.col("ns") != 0)
@@ -12500,23 +12512,26 @@ def compute_dhs_issuance_characteristics(paths: DataPaths) -> pl.DataFrame:
         )
         .select("id", "gvkey", "ir", port_year=june_year)
         .join(
-            reports.with_columns(ns=ns, be_prev=_previous_year_be("gvkey"))
-            .with_columns(pl.col("gvkey").cast(pl.Utf8), fye=pl.col("datadate").dt.month_end())
-            .join(_report_announcements(paths), on=["gvkey", "fye"], how="left")
-            .select("gvkey", "ns", "be_prev", "be_x", "announced", port_year=pl.col("fy") + 1),
+            # the book equity of fy - 1 is public by the June after fy, late or not
+            row_reports.join(
+                reports.select("gvkey", be_prev="be_x", fy=pl.col("fy") + 1),
+                on=["gvkey", "fy"],
+                how="left",
+            ).select(
+                pl.col("gvkey").cast(pl.Utf8),
+                "be_prev",
+                "be_x",
+                ns=ns,
+                port_year=pl.col("fy") + 1,
+            ),
             on=["gvkey", "port_year"],
             how="left",
-        )
-        # a report announced after the June of the sort is not known then: no signal
-        .with_columns(
-            known=pl.col("announced").is_null()
-            | (pl.col("announced") <= pl.date(pl.col("port_year"), 6, 30))
         )
         .select(
             "id",
             "port_year",
-            ns=pl.when(valid_ns & pl.col("known")).then(pl.col("ns")),
-            ir=pl.when((pl.col("be_x") >= 0) & pl.col("known")).then(pl.col("ir")),
+            ns=pl.when(valid_ns).then(pl.col("ns")),
+            ir=pl.when(pl.col("be_x") >= 0).then(pl.col("ir")),
         )
     )
     return (
