@@ -26,6 +26,9 @@ BE and the early-link rule in `link_accounting_to_securities`, the permco unit i
 `compute_ff_annual_characteristics`) sit in those functions. Each
 characteristic is built once, in `compute_ff_annual_characteristics`, for the
 June sorts; the sample screens decide only which stocks enter a sort.
+`gen_ff_data` reads the announcement dates of the fiscal reports
+(interim/announcement_dates.parquet), so `announcement_dates` must run before it,
+as it does in main.py.
 
 ## Rules
 
@@ -77,8 +80,10 @@ June sorts; the sample screens decide only which stocks enter a sort.
   comes first.
 - **Report timing, outside the US:** the June t sorts assume the fiscal year t-1
   report is public by June 30, t. Outside the US, a report announced later is
-  not used that year, as if it were missing, so the stock gets no BE, OP or INV
-  that year. The announcement is the earliest date in announcement_dates
+  not used that year, as if it were missing: the stock takes the latest record
+  of fiscal year t-1 that was public by then (after a change of fiscal year-end,
+  the earlier record of the year), and otherwise gets no BE, OP or INV that year
+  (`drop_late_reports`). The announcement is the earliest date in announcement_dates
   (Compustat's rdq or IBES's announcement date, any periodicity) for the gvkey's
   period ending in the fiscal year-end month, after that month-end
   (`_report_announcements`). A date more than `ANNOUNCEMENT_MAX_LAG_MONTHS` (12)

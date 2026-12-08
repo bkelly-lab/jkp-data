@@ -133,7 +133,11 @@ Fama-French builder (documentation/ff_factors.md).
   before it traded, such as a pre-IPO year that Compustat backfilled, gives no
   I/A. Outside the US, as in the Fama-French builder, a fiscal year t-1 report
   announced after June 30 of year t is not known at the June sort and is not
-  used, as if it were missing; a report without an announcement date is used.
+  used, as if it were missing: an earlier record of the same fiscal year that
+  was public by June, for example after a change of fiscal year-end, takes its
+  place. A report without an announcement date is used.
+  As with any missing report, the stock then has no book equity either, so it
+  is in no HXZ portfolio from July t to June t+1.
   A report's announcement is the earliest date in `announcement_dates`
   (Compustat `rdq` or IBES `anndats`) for the period ending in the fiscal
   year-end month, after that month ends. A date more than 12 months after the
