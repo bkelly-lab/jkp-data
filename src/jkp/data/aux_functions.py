@@ -8784,8 +8784,10 @@ def _mp_announcement_windows(
     )
     ann = pl.when(col("us")).then(col("rdq")).otherwise(col("ibes_rdq"))
     interval = _mp_month_diff(col("datadate"), col("datadate").shift(1).over("gvkey"))
+    # interval reads the previous report, so reports must be in (gvkey, datadate) order
     return (
-        reports.join(rdq, on=["gvkey", "datadate"], how="left", maintain_order="left")
+        reports.sort("gvkey", "datadate")
+        .join(rdq, on=["gvkey", "datadate"], how="left", maintain_order="left")
         .join(ibes, on=["gvkey", "eom"], how="left", maintain_order="left")
         .with_columns(
             start=_mp_offset_months(
