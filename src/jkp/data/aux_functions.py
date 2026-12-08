@@ -8534,10 +8534,21 @@ def _mp_compute_oscore(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFrame
     """OSCORE = jkp's annual o_score (achars_world: Ohlson (1980) Model 1 on the _x items,
     prior-year net income 12 months earlier on jkp's monthly grid), on SY's annual timing
     (months 5-16 after datadate). US only, a report is kept when its permno also has a
-    linked report 12 months earlier (_mp_linked_last_year)."""
+    linked report 12 months earlier (_mp_linked_last_year) and act and lct are reported in
+    jkp's acc_std_ann, as in SY's raw items, so ca_x's and cl_x's fallbacks add no values."""
     char = MP_WORLD_JKP_CHAR["OSCORE"]
+    reported = (
+        pl.scan_parquet(jkp_interim_dir / "acc_std_ann.parquet")
+        .filter(col("act").is_not_null() & col("lct").is_not_null())
+        .select(col("gvkey").cast(pl.Utf8), "datadate")
+        .unique()
+    )
     reports = _mp_linked_last_year(
-        _mp_annual_char_reports(jkp_interim_dir, char), char, jkp_interim_dir
+        _mp_annual_char_reports(jkp_interim_dir, char).join(
+            reported, on=["gvkey", "datadate"], how="semi"
+        ),
+        char,
+        jkp_interim_dir,
     )
     out = _mp_us_annual_char(reports, char, "oscore", interim_dir, jkp_interim_dir)
     out.write_parquet(interim_dir / "oscore.parquet")
