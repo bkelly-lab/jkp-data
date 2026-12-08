@@ -11777,6 +11777,8 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
     )
     us = (
         us_quarters.lazy()
+        # A US quarter without an rdq after its quarter end is not used; unlike ex US,
+        # there is no fallback date.
         .filter(pl.col("rdq") > pl.col("datadate"))
         .select(
             "gvkey",
