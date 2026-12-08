@@ -38,6 +38,7 @@ from .config import (
     ABR_MAX_AGE_MONTHS,
     ABR_MAX_RET_LAG_DAYS,
     ABR_MIN_DAYS,
+    ABR_REGULAR_DAY_SHARE,
     ABR_WINDOW,
     BE_DEFERRED_TAX_END_YEAR,
     CALENDAR_RUN_MAX_GAP_DAYS,
@@ -8199,6 +8200,7 @@ def acc_chars_list():
         "cogs_gr1",
         "sga_gr1",
         "opex_gr1",
+        "csho_gr1",
         # 3yr Growth
         "at_gr3",
         "ca_gr3",
@@ -11488,13 +11490,44 @@ def announcement_dates(paths: DataPaths) -> None:
     pl.concat(parts).sink_parquet(paths.interim_dir / "announcement_dates.parquet")
 
 
-def _weekday_index(date: pl.Expr) -> pl.Expr:
-    """Number of weekdays from Monday 1960-01-04 to `date`, so that two indices differ by
-    the number of weekdays between their dates. Saturday and Sunday take the index of the
-    Friday before them."""
-    days = (date - pl.date(1960, 1, 4)).dt.total_days()
-    weeks = days // 7
-    return weeks * 5 + pl.min_horizontal(days - weeks * 7, pl.lit(4))
+def _abr_calendar(paths: DataPaths) -> pl.LazyFrame:
+    """
+    Description:
+        The day calendar of the abr window, per country: the days with a market
+        return, plus every date on a day of the week the country trades regularly
+        that year (more than ABR_REGULAR_DAY_SHARE of those days), so holidays count as days, as the
+        authors' intck('weekday') for a Monday-to-Friday market. Markets trading on
+        Saturday or Sunday count those days; a weekday a market does not trade
+        (Friday in a Sunday-to-Thursday week) is not a day, and a one-off weekend
+        session adds only itself.
+    Steps:
+        1) The days with a market return (market_returns_daily) of each country.
+        2) Every date from the country's first to its last such day; per (year, day
+           of the week), the share of those dates with a market return.
+        3) The dates with a market return or a share above ABR_REGULAR_DAY_SHARE, numbered in
+           date order.
+    Output:
+        Lazy [excntry, date, day]; two days differ by the number of calendar days
+        between them.
+    """
+    traded = pl.scan_parquet(paths.interim_dir / "market_returns_daily.parquet").select(
+        "excntry", "date"
+    )
+    regular = (
+        pl.col("traded")
+        .mean()
+        .over("excntry", pl.col("date").dt.year(), pl.col("date").dt.weekday())
+    )
+    return (
+        traded.group_by("excntry")
+        .agg(date=pl.date_ranges(pl.col("date").min(), pl.col("date").max()))
+        .explode("date")
+        .join(traded.unique().with_columns(traded=pl.lit(True)), on=["excntry", "date"], how="left")
+        .with_columns(pl.col("traded").fill_null(False))
+        .filter(pl.col("traded") | (regular > ABR_REGULAR_DAY_SHARE))
+        .sort("excntry", "date")
+        .select("excntry", "date", day=pl.int_range(pl.len()).over("excntry"))
+    )
 
 
 @measure_time
@@ -11502,8 +11535,8 @@ def announcement_return(paths: DataPaths) -> None:
     """
     Description:
         Earnings announcement return (abr) of each security-month: the security's return
-        minus its country's market return over the weekdays around its latest earnings
-        announcement, the signal of the post-earnings-announcement drift factor of
+        minus its country's market return over the days around its latest earnings
+        announcement, known at the month end as every JKP characteristic, the signal of the post-earnings-announcement drift factor of
         Daniel, Hirshleifer and Sun (2020).
     Steps:
         1) Announcements (announcement_dates): Compustat rdq for US securities, IBES
@@ -11512,19 +11545,20 @@ def announcement_return(paths: DataPaths) -> None:
            Sun's CCM link) or in the announcement month (IBES). A security keeps one announcement per
            fiscal period end, the earliest (on the same day, the shortest periodicity).
         2) abr of an announcement: the sum of ret - mkt_vw (market_returns_daily) over the
-           weekdays ABR_WINDOW around it, from world_dsf returns at most
+           days ABR_WINDOW around it on its country's calendar (_abr_calendar; an
+           announcement on a day off takes the day before), from world_dsf returns at most
            ABR_MAX_RET_LAG_DAYS days after the security's previous return, with at
            least ABR_MIN_DAYS returns. An announcement whose window ends after its month
            end gives no abr.
-        3) Each month, as Daniel, Hirshleifer and Sun: a security takes the abr of
-           its latest announcement before that month, and has none when the month is
-           more than ABR_MAX_AGE_MONTHS (by the report's periodicity) after the
-           fiscal period end of its latest announcement up to and including the
-           month, or that of the month before is. abr of month t is therefore the
-           signal their drift portfolio holds in month t, and is known at its end.
-           One departure: their code gives a month with two announcements, whose
-           month before has no abr, the abr of the later of the two, measured inside
-           the month the portfolio holds it; here that month has none.
+        3) Each month t, what is known at its end: a security takes the abr of its
+           announcement of the latest fiscal period (as JKP's accounting) announced up
+           to month t, and has none when month t + 1 is more than ABR_MAX_AGE_MONTHS
+           (by the report's periodicity) after that period end. abr of month t is the
+           signal Daniel, Hirshleifer and Sun's drift portfolio holds in month t + 1.
+           Two departures from their code, which avoid look-ahead: they measure the
+           age from the latest announcement up to and including the holding month, so
+           an announcement inside it keeps a stock in; and a month with two
+           announcements carries one in arbitrary order.
     Output:
         interim/announcement_return.parquet: [id, eom, abr], one row per world_msf
         security-month with an abr.
@@ -11560,14 +11594,22 @@ def announcement_return(paths: DataPaths) -> None:
         .filter((pl.col("excntry") == US_EXCNTRY) == (pl.col("source") == "comp_na"))
         .sort("id", "datadate", "rdq", "max_age")
         .unique(["id", "datadate"], keep="first", maintain_order=True)
-        .select("id", "eom", "datadate", "rdq", "max_age")
+        .select("id", "excntry", "eom", "datadate", "rdq", "max_age")
     )
-    rdq_day = _weekday_index(pl.col("rdq"))
+    calendar = _abr_calendar(paths).sort("date")
     window_days = (
-        announcements.select("id", "rdq")
+        announcements.select("id", "excntry", "rdq")
         .unique()
-        .filter(rdq_day + last <= _weekday_index(pl.col("rdq").dt.month_end()))
-        .with_columns(day=pl.int_ranges(rdq_day + first, rdq_day + last + 1))
+        .with_columns(month_end=pl.col("rdq").dt.month_end())
+        # an announcement or month end on a day off takes the calendar day before it
+        .sort("rdq")
+        .join_asof(calendar, left_on="rdq", right_on="date", by="excntry")
+        .rename({"day": "rdq_day"})
+        .sort("month_end")
+        .join_asof(calendar, left_on="month_end", right_on="date", by="excntry")
+        .filter(pl.col("rdq_day") + last <= pl.col("day"))
+        .with_columns(day=pl.int_ranges(pl.col("rdq_day") + first, pl.col("rdq_day") + last + 1))
+        .select("id", "rdq", "day")
         .explode("day")
     )
     excess_returns = (
@@ -11579,39 +11621,34 @@ def announcement_return(paths: DataPaths) -> None:
             ),
             on=["excntry", "date"],
         )
-        .select("id", day=_weekday_index(pl.col("date")), excess=pl.col("ret") - pl.col("mkt_vw"))
+        .join(calendar, on=["excntry", "date"])
+        .select("id", "day", excess=pl.col("ret") - pl.col("mkt_vw"))
     )
     abr = (
         window_days.join(excess_returns, on=["id", "day"])
         .group_by("id", "rdq")
-        .agg(abr=pl.col("excess").sum(), n_days=pl.len())
-        # a weekend trading day shares the Friday's index, so cap the count at the window
-        .filter(pl.col("n_days").is_between(ABR_MIN_DAYS, last - first + 1))
+        .agg(abr=pl.col("excess").sum(), n_days=pl.col("excess").count())
+        .filter(pl.col("n_days") >= ABR_MIN_DAYS)
     )
-    # Daniel, Hirshleifer and Sun's monthly alignment. Within a month, a later
-    # announcement comes first; the period end and age limit carry forward to the
-    # months without an announcement.
+    # Each month's announcement of the latest fiscal period carries forward to the
+    # months without one
     month = pl.col("eom").dt.year() * 12 + pl.col("eom").dt.month()
-    age = month - (pl.col("datadate").dt.year() * 12 + pl.col("datadate").dt.month())
+    period = pl.col("datadate").dt.year() * 12 + pl.col("datadate").dt.month()
     (
         pl.scan_parquet(interim / "world_msf.parquet")
         .select("id", "eom")
-        .join(announcements.join(abr, on=["id", "rdq"]), on=["id", "eom"], how="left")
-        .sort(["id", "eom", "rdq", "datadate"], descending=[False, False, True, True])
-        .with_columns(pl.col("datadate", "max_age").forward_fill().over("id"))
-        # months too long after the period end of the latest announcement drop out
-        .filter(age.is_null() | (age <= pl.col("max_age")))
-        .with_columns(pl.col("abr").forward_fill().over("id"))
-        # a month takes the previous kept month's abr, none across a dropped month.
-        # Unlike the authors' code, a second row of the same month takes none: theirs
-        # gives it the month's later announcement, an abr from inside the holding month
-        .with_columns(
-            abr=pl.when(month - month.shift(1).over("id") == 1).then(
-                pl.col("abr").shift(1).over("id")
-            )
+        .join(
+            announcements.join(abr, on=["id", "rdq"])
+            .sort("id", "eom", "datadate", "rdq")
+            .group_by("id", "eom", maintain_order=True)
+            .agg(pl.col("datadate", "max_age", "abr").last()),
+            on=["id", "eom"],
+            how="left",
         )
-        .filter(pl.col("abr").is_not_null())
-        .unique(["id", "eom"], keep="first", maintain_order=True)
+        .sort("id", "eom")
+        .with_columns(pl.col("datadate", "max_age", "abr").forward_fill().over("id"))
+        # none once the next month is too long after the period end
+        .filter(month + 1 - period <= pl.col("max_age"))
         .select("id", "eom", "abr")
         .sink_parquet(interim / "announcement_return.parquet")
     )

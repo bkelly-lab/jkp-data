@@ -69,7 +69,7 @@ Jensen is at Yale School of Management; \url{www.tijensen.com}. Kelly is at AQR 
 	year = {2023}
 }	
 	\end{verbatim}
-	\item The Global Factor Data includes 406 characteristics and their associated factor portfolios.  This is a superset of the 153 factors analyzed in Jensen, Kelly, and Pedersen (2023).
+	\item The Global Factor Data includes 407 characteristics and their associated factor portfolios.  This is a superset of the 153 factors analyzed in Jensen, Kelly, and Pedersen (2023).
         \item This documentation is grouped into sections covering data downloads, identifier variables, industry identifiers, helper functions, accounting characteristics, market-based characteristics, detailed characteristic construction, FX conversion rate construction, and factor details and citations.
             \begin{itemize}
                 \item Data downloads describe the files available on jkpfactors.com/factor-returns and their columns.
@@ -1706,6 +1706,8 @@ The abbreviation is used to refer to the accounting variable. A suffix of '\mbox
 	
 	Book Equity Growth 1yr & be\_gr1 & $\frac{BE\mbox{*}_t}{BE\mbox{*}_{t-12}} - 1 $ \\
 	
+	Shares Outstanding Growth 1yr & csho\_gr1 & $\frac{CSHO_t \times AJEX_t}{CSHO_{t-1} \times AJEX_{t-1}} - 1$ from the annual accounting data (CSHOI and AJEXI in the global data), as defined there; there is no quarterly version \\
+	
 	Preferred Stock Growth 1yr & pstk\_gr1 & $\frac{PSTK\mbox{*}_t}{PSTK\mbox{*}_{t-12}} - 1$\\
 	
 	Total Debt Growth 1yr & debt\_gr1 & $\frac{DEBT\mbox{*}_t}{DEBT\mbox{*}_{t-12}} - 1 $\\
@@ -2842,7 +2844,7 @@ These stock-level columns are also used as the daily return leg when constructin
 	
 	Residual Momentum - 12 Month & resff3\_12\_1 & $-1 + \prod_{n = 1}^{12} 1 + e_{t-n}$\\
 	
-	Earnings Announcement Return & abr & $\sum_{n = -2}^{1} (RET_{a+n} - MKT_{a+n})$ over the weekdays around $a$, the latest earnings announcement before the month whose window ends within its month (Compustat \texttt{rdq} in the US, IBES elsewhere), from at least two returns; $MKT$ is the country's value-weighted market return. As in Daniel, Hirshleifer and Sun (2020), it is the signal of the month's post-earnings-announcement drift portfolio, and is missing when the month or the month before is more than 6 months after the fiscal period end of the latest announcement up to that month (9 for semiannual and 15 for annual IBES reports).\\
+	Earnings Announcement Return & abr & $\sum_{n = -2}^{1} (RET_{a+n} - MKT_{a+n})$ from at least two returns, where $a$ is the announcement of the latest fiscal period announced by the end of the month (Compustat \texttt{rdq} in the US, IBES elsewhere) and $MKT$ is the country's value-weighted market return. Days are counted on the country's calendar: the days of the week it trades in more than half of the year's weeks, holidays included (the weekdays for a Monday-to-Friday market), and any other day with a market return. An announcement whose window ends after its month gives no value. As in Daniel, Hirshleifer and Sun (2020), it is the signal of the post-earnings-announcement drift portfolio formed at the end of the month, and is missing when the next month is more than 6 months after the end of $a$'s fiscal period (our choice for IBES reports: 9 for semiannual, 15 for annual).\\
 	
 	\hline
 	\multicolumn{3}{|c|}{\textbf{\hypertarget{factors2}{Daily Market Data}\footnote{{Many of the variables in this section are estimated using rolling windows of data, and the variables are estimated using a variety of window lengths: 21, 126, 252 and 1260 days. In this section, I refer to the number of days as m as a proxy for any of the possible window lengths.}}}} \\
@@ -3400,6 +3402,7 @@ Total Liabilities Growth 1yr & lt\_gr1 & & & & \\
 Current Liabilities Growth 1yr & cl\_gr1 & & & & \\
 Non-Current Liabilities Growth 1yr & ncl\_gr1 & & & & \\
 Book Equity Growth 1yr & be\_gr1 & & & & \\
+Shares Outstanding Growth 1yr & csho\_gr1 & & & & \\
 Preferred Stock Growth 1 yr & pstk\_gr1 & & & & \\
 Total Debt Growth 1yr & debt\_gr1 & & & & \\
 Cost of Goods Sold Growth 1yr & cogs\_gr1 & & & & \\

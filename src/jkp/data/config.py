@@ -332,16 +332,22 @@ HXZ_ROW_ROE_FALLBACK_LAG_MONTHS = 6
 HXZ_ROW_ROE_MAX_LAG_MONTHS = 18
 
 # Earnings announcement return (abr): the stock's return minus its country's market
-# return over the weekdays from ABR_WINDOW[0] to ABR_WINDOW[1] around the announcement
-# (two before through one after, as Daniel, Hirshleifer and Sun 2020), from at least
+# return over the days from ABR_WINDOW[0] to ABR_WINDOW[1] around the announcement on
+# the country's calendar (two before through one after, as Daniel, Hirshleifer and Sun
+# 2020, whose calendar is the weekdays), from at least
 # ABR_MIN_DAYS returns. A daily return more than ABR_MAX_RET_LAG_DAYS calendar days after
 # the security's previous return covers days outside the window and is not used: our
 # choice, the longest gap of a holiday weekend.
 ABR_WINDOW = (-2, 1)
 ABR_MIN_DAYS = 2
 ABR_MAX_RET_LAG_DAYS = 5
-# A month has no abr when it is more than ABR_MAX_AGE_MONTHS after the fiscal period
-# end of the security's latest announcement up to that month, by the report's
+# A day of the week is a day of the abr window calendar in a year when the country has
+# a market return on more than this share of those days (else only its traded dates).
+# Our choice: at 0.3 or 0.7 the calendar gains 7,494 or loses 5,965 of its 766,070
+# country-days (2026-12 data).
+ABR_REGULAR_DAY_SHARE = 0.5
+# Month t has no abr when month t + 1 is more than ABR_MAX_AGE_MONTHS after the end of
+# the latest fiscal period the security announced by the end of month t, by the report's
 # periodicity: 6 for quarterly reports, as Daniel, Hirshleifer and Sun; 9 for
 # semiannual and 15 for annual reports, our choice, so that the value lasts until the
 # next report is announced (Compustat quarterly reports count as QTR).
