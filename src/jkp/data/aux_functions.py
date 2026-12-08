@@ -8531,45 +8531,15 @@ def _mp_compute_gross_profit(interim_dir: Path, jkp_interim_dir: Path) -> pl.Dat
 
 
 def _mp_compute_oscore(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFrame:
-    """OSCORE = Ohlson (1980) Model 1 score (MP_OSCORE_BETAS) on SY's definitions,
-    from at, lt, act, lct, ni and pi in jkp's acc_std_ann; size = log(at), not
-    price-deflated. Prior-year ni is the same permno's report in the previous
-    calendar year of datadate (SY's cyear), the later one when that year has two.
-    On SY's annual timing (months 5-16
-    after datadate). Linked to permnos through world_msf; USD rows win a currency tie."""
-    reports = (
-        pl.scan_parquet(jkp_interim_dir / "acc_std_ann.parquet")
-        .filter((col("at") > 0) & (col("lt") != 0) & (col("act") != 0))
-        .with_columns(eom=col("datadate").dt.month_end(), cyear=col("datadate").dt.year())
-        .join(_mp_world_msf_link(jkp_interim_dir), on=["gvkey", "eom"])
-        .sort("permno", "datadate", col("curcd") != "USD")
-        .unique(["permno", "datadate"], keep="first", maintain_order=True)
+    """OSCORE = jkp's annual o_score (achars_world: Ohlson (1980) Model 1 on the _x items,
+    prior-year net income 12 months earlier on jkp's monthly grid), on SY's annual timing
+    (months 5-16 after datadate). US only, a report is kept when its permno also has a
+    linked report 12 months earlier (_mp_linked_last_year)."""
+    char = MP_WORLD_JKP_CHAR["OSCORE"]
+    reports = _mp_linked_last_year(
+        _mp_annual_char_reports(jkp_interim_dir, char), char, jkp_interim_dir
     )
-    # reports are in (permno, datadate) order: keep the year's latest report
-    prior_ni = reports.unique(["permno", "cyear"], keep="last", maintain_order=True).select(
-        "permno", col("cyear") + 1, lagni=col("ni")
-    )
-    b = MP_OSCORE_BETAS
-    oscore = (
-        reports.join(prior_ni, on=["permno", "cyear"])
-        .with_columns(
-            oscore=b["intercept"]
-            + b["SIZE"] * col("at").log()
-            + b["TLTA"] * safe_div("lt", "at", "tlta")
-            + b["WCTA"] * safe_div(col("act") - col("lct"), "at", "wcta")
-            + b["CLCA"] * safe_div("lct", "act", "clca")
-            + b["OENEG"] * (col("lt") > col("at")).cast(pl.Float64)
-            + b["NITA"] * safe_div("ni", "at", "nita")
-            + b["FUTL"] * safe_div("pi", "lt", "futl")
-            + b["INTWO"] * ((col("ni") < 0) & (col("lagni") < 0)).cast(pl.Float64)
-            # ni == lagni == 0 must give null, not NaN (NaN would rank above every value)
-            + b["CHIN"]
-            * safe_div(col("ni") - col("lagni"), col("ni").abs() + col("lagni").abs(), "chin")
-        )
-        .filter(col("oscore").is_not_null())
-        .collect()
-    )
-    out = _mp_expand_to_crsp_window(oscore, "oscore", interim_dir)
+    out = _mp_us_annual_char(reports, char, "oscore", interim_dir, jkp_interim_dir)
     out.write_parquet(interim_dir / "oscore.parquet")
     return out
 
