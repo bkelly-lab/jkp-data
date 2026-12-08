@@ -11577,8 +11577,11 @@ def announcement_return(paths: DataPaths) -> None:
         1) Announcements (announcement_dates): Compustat rdq for US securities, IBES
            anndats elsewhere, each matched to the securities that carry its gvkey in
            world_msf at the fiscal period end (Compustat, as Daniel, Hirshleifer and
-           Sun's CCM link) or in the announcement month (IBES). A security keeps one announcement per
-           fiscal period end, the earliest (on the same day, the shortest periodicity).
+           Sun's CCM link) or in the announcement month (IBES). A date in or before
+           the month of the period end, or more than ANNOUNCEMENT_MAX_LAG_MONTHS
+           after it, counts as no date. A
+           security keeps one announcement per fiscal period end, the earliest (on
+           the same day, the shortest periodicity).
         2) abr of an announcement: the sum of ret - mkt_vw (market_returns_daily) over the
            days ABR_WINDOW around it on its country's calendar (_abr_calendar; an
            announcement on a day off takes the day before), from world_dsf returns at most
@@ -11587,13 +11590,15 @@ def announcement_return(paths: DataPaths) -> None:
            end gives no abr.
         3) Each month t, what is known at its end: a security takes the abr of its
            announcement of the latest fiscal period (as JKP's accounting) announced up
-           to month t, and has none when month t + 1 is more than ABR_MAX_AGE_MONTHS
-           (by the report's periodicity) after that period end. abr of month t is the
-           signal Daniel, Hirshleifer and Sun's drift portfolio holds in month t + 1.
-           Two departures from their code, which avoid look-ahead: they measure the
-           age from the latest announcement up to and including the holding month, so
-           an announcement inside it keeps a stock in; and a month with two
-           announcements carries one in arbitrary order.
+           to month t, so a later announcement of an earlier period does not replace
+           it, and has none when month t + 1 is more than ABR_MAX_AGE_MONTHS (by the
+           report's periodicity) after that period end. abr of month t is the signal
+           Daniel, Hirshleifer and Sun's drift portfolio holds in month t + 1. Two
+           departures from their code: they measure the age from the latest
+           announcement up to and including the holding month, so an announcement
+           inside it keeps a stock in (look-ahead); and they carry the latest
+           announcement, of whichever period, and of two in one month one in
+           arbitrary order.
     Output:
         interim/announcement_return.parquet: [id, eom, abr], one row per world_msf
         security-month with an abr.
@@ -11605,7 +11610,19 @@ def announcement_return(paths: DataPaths) -> None:
     )
     announcements = (
         pl.scan_parquet(interim / "announcement_dates.parquet")
-        .filter(pl.col("rdq").is_not_null())
+        # a date in or before the period's month, or more than
+        # ANNOUNCEMENT_MAX_LAG_MONTHS after it, counts as no date, as in
+        # _report_announcements
+        .filter(
+            (pl.col("rdq") > pl.col("datadate").dt.month_end())
+            & (
+                pl.col("rdq").dt.month_end()
+                <= pl.col("datadate")
+                .dt.month_end()
+                .dt.offset_by(f"{ANNOUNCEMENT_MAX_LAG_MONTHS}mo")
+                .dt.month_end()
+            )
+        )
         .select(
             "source",
             "gvkey",
@@ -11665,8 +11682,8 @@ def announcement_return(paths: DataPaths) -> None:
         .agg(abr=pl.col("excess").sum(), n_days=pl.col("excess").count())
         .filter(pl.col("n_days") >= ABR_MIN_DAYS)
     )
-    # Each month's announcement of the latest fiscal period carries forward to the
-    # months without one
+    # Each month's announcement of the latest fiscal period so far carries forward to
+    # the months without one
     month = pl.col("eom").dt.year() * 12 + pl.col("eom").dt.month()
     period = pl.col("datadate").dt.year() * 12 + pl.col("datadate").dt.month()
     (
@@ -11676,7 +11693,13 @@ def announcement_return(paths: DataPaths) -> None:
             announcements.join(abr, on=["id", "rdq"])
             .sort("id", "eom", "datadate", "rdq")
             .group_by("id", "eom", maintain_order=True)
-            .agg(pl.col("datadate", "max_age", "abr").last()),
+            .agg(pl.col("datadate", "max_age", "abr").last())
+            # a later announcement of an earlier fiscal period does not replace one
+            .filter(
+                (pl.col("datadate") > pl.col("datadate").cum_max().shift(1).over("id")).fill_null(
+                    True
+                )
+            ),
             on=["id", "eom"],
             how="left",
         )
