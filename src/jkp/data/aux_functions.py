@@ -10098,8 +10098,11 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
           (build_ff_firm_panel). active_rw, monthly only (true on daily rows), is
           CIZ's trading status active (A) and regular-way trading (RW) at the
           row's own month end, HXZ's listing condition at formation
-          (build_hxz_panel); FF doesn't use it. ret_lag_dif is the world
-          file's, as in every country: JKP sets it to 1 on every CRSP row, so the
+          (build_hxz_panel); FF doesn't use it. Three more HXZ rule columns,
+          also unused by FF (build_hxz_panel, gen_hxz_data): fin_sic_only (financial
+          firms by SIC alone), size_pool_any_be (the size median counts stocks with
+          any book equity) and hxz_start (HXZ_US_START), all true or set in the US.
+          ret_lag_dif is the world file's, as in every country: JKP sets it to 1 on every CRSP row, so the
           gap rule never nulls a US return.
         - Elsewhere: JKP's main sample (common stock, main observation, primary
           security, main exchange). Monthly, as in the US, a security keeps a month
@@ -10110,7 +10113,8 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
           security; last_day_prc and bp_screen are true. size_grp small, large or
           mega forms the breakpoint pool (daily rows take it from the previous
           month's world_msf row, the latest known on every day of the month).
-          active_rw is true.
+          active_rw is true; fin_sic_only and size_pool_any_be are false;
+          hxz_start is HXZ_ROW_START.
         Returns are JKP's: in the US, CIZ's return plus CRSP's delisting return, and
         -30% where a bad delisting has none (prepare_crsp_sf).
     Steps:
@@ -10123,8 +10127,8 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
         3) Both with the rule columns, concatenated.
     Output:
         Lazy [excntry, id, sec, date, ret, me, me_company, prc, ret_lag_dif, w_cls,
-        bp_pool, bp_screen, last_day_prc, active_rw], one row per US class or other
-        security.
+        bp_pool, bp_screen, last_day_prc, active_rw, fin_sic_only, size_pool_any_be,
+        hxz_start], one row per US class or other security.
     """
     monthly = freq == "monthly"
     permno = pl.col("permno").cast(pl.Int64)
@@ -10218,6 +10222,9 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
             bp_screen="bp_screen",
             last_day_prc="last_day_prc",
             active_rw="active_rw",
+            fin_sic_only=pl.lit(True),
+            size_pool_any_be=pl.lit(True),
+            hxz_start=pl.lit(HXZ_US_START),
         )
     )
     listed = (pl.col("common") == 1) & (pl.col("obs_main") == 1) & (pl.col("exch_main") == 1)
@@ -10249,6 +10256,9 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
         bp_screen=pl.lit(True),
         last_day_prc=pl.lit(True),
         active_rw=pl.lit(True),
+        fin_sic_only=pl.lit(False),
+        size_pool_any_be=pl.lit(False),
+        hxz_start=pl.lit(HXZ_ROW_START),
     )
     return pl.concat([us, other], how="vertical_relaxed")
 
@@ -11854,14 +11864,15 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
            security's ME and bp_pool in the previous calendar month, when the Roe
            sort is formed; null when it has no row there. A row without ME stays, in
            every country.
-        4) Industry, which decides sort eligibility, from JKP's world_msf. US:
-           is_fin is SIC 6000-6999. Elsewhere the first classification present: NAICS
-           sector 52 or 53, else SIC 6000-6999, else GICS sector 40 or 60. With no
-           code, non-financial. size_pool_any_be: the US size median counts stocks
-           with any BE (size_breakpoints, "hxz").
+        4) Industry, which decides sort eligibility, from JKP's world_msf. Where the
+           universe sets fin_sic_only (the US), is_fin is SIC 6000-6999; elsewhere
+           the first classification present: NAICS sector 52 or 53, else SIC
+           6000-6999, else GICS sector 40 or 60. With no code, non-financial.
+           size_pool_any_be (the size median counts stocks with any BE;
+           size_breakpoints, "hxz") and hxz_start come from the universe.
     Output:
         Eager [excntry, id, date, ret, me, me_lag1, bp_pool, pool_lag1, is_fin,
-        size_pool_any_be].
+        size_pool_any_be, hxz_start].
     """
     previous_month = pl.col("date").dt.offset_by("-1mo").dt.month_end()
     lag_ok = pl.col("date").shift(1).over("sec") == previous_month
@@ -11877,6 +11888,9 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
             "date",
             "me",
             "bp_pool",
+            "fin_sic_only",
+            "size_pool_any_be",
+            "hxz_start",
             id="sec",
             ret=pl.when(pl.col("ret_lag_dif") <= _ff_max_gap("monthly")).then(pl.col("ret")),
             me_lag1=pl.when(lag_ok).then(pl.col("me").shift(1).over("sec")),
@@ -11891,7 +11905,7 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
         how="left",
     )
     is_fin = (
-        pl.when(pl.col("excntry") == US_EXCNTRY)
+        pl.when(pl.col("fin_sic_only"))
         .then(pl.col("sic").is_between(6000, 6999))
         .when(pl.col("naics").is_not_null())
         .then(pl.col("naics").cast(pl.Utf8).str.slice(0, 2).is_in(["52", "53"]))
@@ -11909,8 +11923,9 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
         "me_lag1",
         "bp_pool",
         "pool_lag1",
+        "size_pool_any_be",
+        "hxz_start",
         is_fin=is_fin,
-        size_pool_any_be=pl.col("excntry") == US_EXCNTRY,
     ).collect()
 
 
@@ -12050,8 +12065,8 @@ def gen_hxz_data(
         2) The I/A and Roe tables (compute_hxz_annual_characteristics,
            compute_hxz_roe_by_month).
         3) Monthly panel (build_hxz_panel); size, I/A and Roe portfolios from those
-           tables (assign_hxz_portfolios), from HXZ_US_START in the US and
-           HXZ_ROW_START elsewhere.
+           tables (assign_hxz_portfolios), from each row's hxz_start (HXZ_US_START
+           in the US, HXZ_ROW_START elsewhere; load_ff_universe).
         4) Monthly factors (compute_hxz_factor_returns), weighted by ME at the end
            of the previous month.
         5) Daily factors: the monthly holdings on each trading day, weighted by
@@ -12061,18 +12076,12 @@ def gen_hxz_data(
         - <monthly_factors_path> [excntry, eom, me_hxz, ia_hxz, roe_hxz]
         - <daily_factors_path> [excntry, date, me_hxz, ia_hxz, roe_hxz]
     """
-    first_month = (
-        pl.when(pl.col("excntry") == US_EXCNTRY)
-        .then(pl.lit(HXZ_US_START))
-        .otherwise(pl.lit(HXZ_ROW_START))
-    )
-
     annual = compute_hxz_annual_characteristics(paths)
     roe = compute_hxz_roe_by_month(paths, compute_hxz_us_quarterly_roe(paths))
 
     panel_m = (
         assign_hxz_portfolios(build_hxz_panel(paths), annual, roe)
-        .filter(pl.col("date") >= first_month)
+        .filter(pl.col("date") >= pl.col("hxz_start"))
         .with_columns(pl.col("date").dt.month_end(), w=pl.col("me_lag1"))
     )
     del annual, roe
