@@ -35,7 +35,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
-from jkp.data.aux_functions import drop_non_trading_days
+from jkp.data.aux_functions import drop_non_trading_days, safe_div
 from jkp.data.config import BE_DEFERRED_TAX_END_YEAR
 
 SEED = 42
@@ -1026,7 +1026,9 @@ def gen_market_returns_daily(world_dsf: pl.DataFrame) -> pl.DataFrame:
         .group_by("excntry", "date", "eom")
         .agg(
             stocks=pl.len(),
-            mkt_vw=(pl.col("ret") * pl.col("me_lag1")).sum() / pl.col("me_lag1").sum(),
+            mkt_vw=safe_div(
+                (pl.col("ret") * pl.col("me_lag1")).sum(), pl.col("me_lag1").sum(), "mkt_vw"
+            ),
         )
     )
     return (

@@ -39,7 +39,6 @@ _PANEL_SCHEMA = {
     "me": pl.Float64,
     "me_lag1": pl.Float64,
     "bp_pool": pl.Boolean,
-    "pool_lag1": pl.Boolean,
     "is_fin": pl.Boolean,
     "is_fin_lag1": pl.Boolean,
     "is_fin_june": pl.Boolean,
@@ -51,7 +50,6 @@ def _panel(rows: list[dict]) -> pl.DataFrame:
     NYSE non-financial stock with ME 5 and me_lag1 5, in the pool and non-financial
     last month."""
     defaults = {"excntry": US_EXCNTRY, "ret": 0.01, "me": 5.0, "me_lag1": 5.0, "bp_pool": True,
-                "pool_lag1": True,
                 "is_fin": False, "is_fin_lag1": False, "is_fin_june": False}  # fmt: skip
     return pl.DataFrame([defaults | r for r in rows], schema=_PANEL_SCHEMA)
 
@@ -97,7 +95,7 @@ class TestBuildDhsPanel:
         assert out["me_lag1"].to_list() == [None, None, None]
 
     def test_lags_are_the_previous_months(self, test_paths):
-        """February's me_lag1 and pool_lag1 are January's ME and pool membership."""
+        """February's me_lag1 is January's ME."""
         _write_panel_inputs(
             test_paths,
             [
@@ -109,7 +107,6 @@ class TestBuildDhsPanel:
         out = build_dhs_panel(test_paths).sort("date")
 
         assert out["me_lag1"].to_list() == [None, 10.0]
-        assert out["pool_lag1"].to_list() == [None, True]
         assert out["bp_pool"].to_list() == [True, False]
 
     def test_us_stale_price_keeps_its_me(self, test_paths):
@@ -180,10 +177,17 @@ def _write_issuance_inputs(
     reports: list[tuple[str, date, float | None, float | None]],
     msf: list[tuple[int, str, date]],
     prelim: list[dict],
+    announcements: list[tuple[str, date, date]] = (),
 ) -> None:
     """acc_std_ann reports (gvkey, datadate, be_x, csho_gr1); world_msf links (id,
     gvkey, eom) of CRSP securities; world_data_prelim rows giving id, gvkey, eom and
-    what differs from a US CRSP row with a return."""
+    what differs from a US CRSP row with a return; announcement_dates (gvkey,
+    datadate, rdq)."""
+    pl.DataFrame(
+        list(announcements),
+        schema={"gvkey": pl.Utf8, "datadate": pl.Date, "rdq": pl.Date},
+        orient="row",
+    ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
     pl.DataFrame(
         reports,
         schema={"gvkey": pl.Utf8, "datadate": pl.Date, "be_x": pl.Float64,
@@ -263,6 +267,26 @@ class TestComputeDhsIssuanceCharacteristics:
 
         assert out.rows() == [(1, 2020, None, pytest.approx(0.3))]
 
+    def test_us_ir_window_is_60_calendar_months(self, test_paths):
+        """Permno 1 has 60 returns up to June 2020, but none from March to August
+        2017, when it has no rows: no IR."""
+        months = [
+            m
+            for m in _months(date(2015, 1, 31), _JUN)
+            if not date(2017, 3, 1) <= m <= date(2017, 8, 31)
+        ]
+        prelim = [{"id": 1, "gvkey": "001", "eom": m, "eqnpo_60m": -0.3 if m == _JUN else None}
+                  for m in months]  # fmt: skip
+        _write_issuance_inputs(
+            test_paths,
+            reports=[("001", date(2019, 12, 31), 4.0, 0.0)],
+            msf=[(1, "001", date(2019, 12, 31))],
+            prelim=prelim,
+        )
+
+        assert len(months) == 60
+        assert compute_dhs_issuance_characteristics(test_paths).is_empty()
+
     def test_ex_us_by_gvkey_on_june_rows(self, test_paths):
         """Security 101 (gvkey 100): NS of fiscal 2019 with 2018 book equity, IR with
         2019 book equity."""
@@ -277,6 +301,26 @@ class TestComputeDhsIssuanceCharacteristics:
         out = compute_dhs_issuance_characteristics(test_paths)
 
         assert out.rows() == [(101, 2020, pytest.approx(math.log1p(0.1)), pytest.approx(-0.2))]
+
+    def test_ex_us_report_announced_after_june_gives_no_signal(self, test_paths):
+        """Fiscal 2019 reports for the June 2020 sort: gvkey 100 announced in April
+        2020 and gvkey 300 without a date count as known; gvkey 200, announced in
+        August 2020, is not known in June: neither NS nor IR."""
+        gvkeys = ("100", "200", "300")
+        _write_issuance_inputs(
+            test_paths,
+            reports=[(g, d, 2.0, 0.1) for g in gvkeys
+                     for d in (date(2018, 12, 31), date(2019, 12, 31))],
+            msf=[],
+            prelim=[{"id": int(g) + 1, "gvkey": g, "eom": _JUN, "excntry": "GBR",
+                     "source_crsp": 0, "eqnpo_60m": 0.2} for g in gvkeys],
+            announcements=[("100", date(2019, 12, 31), date(2020, 4, 20)),
+                           ("200", date(2019, 12, 31), date(2020, 8, 3))],
+        )  # fmt: skip
+
+        out = compute_dhs_issuance_characteristics(test_paths).sort("id")
+
+        assert out["id"].to_list() == [101, 301]
 
 
 class TestAssignDhsFinPortfolios:
@@ -353,6 +397,17 @@ class TestAssignDhsFinPortfolios:
         jul = _ports(out, "fin_port", _JUL)
         assert jul == {1: "SL", 2: "SM", 3: "SM", 4: "SL", 5: "SM", 6: "SH"}
 
+    def test_a_june_pool_stock_without_a_july_return_sets_breakpoints(self):
+        """Stock 3 is in the June pool and delists at the end of June: with 1 and 2
+        it makes the 3 stocks the breakpoints need."""
+        panel = pl.concat([self._held([1, 2]), self._held([3], months=(_JUN,))])
+        out = assign_dhs_fin_portfolios(
+            panel, _issuance([(i, 2020, None, i / 10) for i in (1, 2, 3)]), self._MEDIAN,
+            min_stocks_bp=3,
+        )  # fmt: skip
+
+        assert sorted(_ports(out, "fin_port", _JUL)) == [1, 2]
+
     def test_financial_screen_at_formation(self):
         """Stock 1 was financial in June: not sorted for the year. Stock 2 becomes
         financial in July, after formation: sorted in July and August."""
@@ -390,10 +445,13 @@ class TestAssignDhsPeadPortfolios:
         13 becomes financial in July, after formation, and is sorted."""
         abr = {i: i / 100 for i in range(1, 11)} | {11: 0.5, 12: 0.5, 13: 0.5}
         panel = _panel(
-            [{"id": i, "date": _JUL, "me_lag1": 20.0 if i == 10 else 5.0} for i in range(1, 11)]
+            [{"id": i, "date": _JUN, "me": 20.0 if i == 10 else 5.0} for i in range(1, 11)]
+            + [{"id": i, "date": _JUL, "me_lag1": 20.0 if i == 10 else 5.0} for i in range(1, 11)]
             + [
                 {"id": 11, "date": _JUL, "me_lag1": None},
+                {"id": 12, "date": _JUN, "is_fin": True},
                 {"id": 12, "date": _JUL, "is_fin_lag1": True},
+                {"id": 13, "date": _JUN},
                 {"id": 13, "date": _JUL, "is_fin": True},
             ]
         )
@@ -412,9 +470,8 @@ class TestAssignDhsPeadPortfolios:
         """Stock 4 is in the pool in July but not in June: it doesn't set July's
         breakpoints (from 1-3), but is sorted on them."""
         panel = _panel(
-            [{"id": i, "date": _JUL} for i in (1, 2, 3)]
-            + [{"id": 4, "date": _JUL, "pool_lag1": False}]
-        )
+            [{"id": i, "date": d} for i in (1, 2, 3, 4) for d in (_JUN, _JUL)]
+        ).with_columns(bp_pool=(pl.col("id") != 4) | (pl.col("date") == _JUL))
         out = assign_dhs_pead_portfolios(
             panel,
             pl.DataFrame({"id": [1, 2, 3, 4], "eom": [_JUN] * 4, "abr": [0.1, 0.2, 0.3, 0.9]}),
@@ -424,8 +481,23 @@ class TestAssignDhsPeadPortfolios:
 
         assert _ports(out, "pead_port", _JUL) == {1: "SL", 2: "SM", 3: "SM", 4: "SH"}
 
+    def test_a_pool_stock_without_a_return_in_the_holding_month_sets_breakpoints(self):
+        """Stock 3 is in June's pool with an abr and delists at the end of June: with
+        1 and 2 it makes the 3 stocks July's breakpoints need."""
+        panel = _panel(
+            [{"id": i, "date": d} for i in (1, 2) for d in (_JUN, _JUL)] + [{"id": 3, "date": _JUN}]
+        )
+        out = assign_dhs_pead_portfolios(
+            panel,
+            pl.DataFrame({"id": [1, 2, 3], "eom": [_JUN] * 3, "abr": [0.1, 0.2, 0.3]}),
+            _size_medians([(US_EXCNTRY, _JUN, 10.0)]),
+            min_stocks_bp=3,
+        )
+
+        assert sorted(_ports(out, "pead_port", _JUL)) == [1, 2]
+
     def test_no_previous_median_no_sort(self):
-        panel = _panel([{"id": i, "date": _JUL} for i in range(1, 4)])
+        panel = _panel([{"id": i, "date": d} for i in range(1, 4) for d in (_JUN, _JUL)])
         out = assign_dhs_pead_portfolios(
             panel,
             pl.DataFrame({"id": [1, 2, 3], "eom": [_JUN] * 3, "abr": [0.1, 0.2, 0.3]}),

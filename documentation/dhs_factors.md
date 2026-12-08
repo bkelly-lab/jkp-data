@@ -95,7 +95,8 @@ with the Fama-French builder (documentation/ff_factors.md).
   20th percentile, high above its 80th (`DHS_QUINTILE_BREAKPOINTS`). A stock has
   no signal when the holding month is more than 6 months after the end of the
   announced fiscal quarter.
-- **US sample for IR:** a return in each of the 60 months up to the June.
+- **US sample for IR:** a return in each of the 60 calendar months up to the
+  June.
 - **Breakpoints, US:** NYSE stocks.
 - **Exclusions:** financial firms (US: SIC 6000-6999), and stock-months without
   a return or a positive ME.
@@ -104,16 +105,18 @@ with the Fama-French builder (documentation/ff_factors.md).
 ## Departures from the authors' code
 
 The first four rules remove information that is not known when the portfolio
-is formed. The others replace a choice the code makes in arbitrary order, count
-a shared announcement window once, and extend the authors' weekday calendar to
-markets with other trading weeks.
+is formed. The others carry the latest fiscal period instead of the latest
+announcement, count a shared announcement window once, and extend the authors'
+weekday calendar to markets with other trading weeks.
 
-- **Breakpoint pool at formation, every country.** The authors take the
-  breakpoint stocks (NYSE in the US) by their exchange in the first month the
+- **Breakpoint stocks at formation, every country.** The authors take the
+  breakpoint stocks (NYSE in the US) from the rows of the first month the
   portfolio is held: July for FIN, the holding month for PEAD. A stock that
-  leaves NYSE during July is therefore left out of breakpoints that were set at
-  the end of June. We use the pool at formation: June for FIN, the end of the
-  previous month for PEAD.
+  leaves NYSE during July, or has no July return because it delisted at the end
+  of June, is therefore left out of breakpoints that were set at the end of
+  June. We take the breakpoint stocks from the formation month's rows: June for
+  FIN, the previous month for PEAD, with their exchange, financial status and
+  signal then.
 - **Financial screen at formation, every country.** The authors drop a stock in
   each holding month in which it is financial. FIN drops the stocks that were
   financial in the June of formation, by the stock's most recent industry code
@@ -128,9 +131,11 @@ markets with other trading weeks.
   of the signal from the latest announcement up to the end of the holding
   month, so an announcement during the holding month can keep a stock in PEAD.
   We use only announcements made by the end of the previous month.
-- **Two announcements in one month.** The authors' code keeps one of them,
-  chosen by row order. We keep the announcement of the latest fiscal period, as
-  JKP's accounting characteristics do.
+- **Latest fiscal period.** The authors' code carries the stock's latest
+  announcement, whatever its fiscal period, and of two announcements in one
+  month keeps one, chosen by row order. We carry the announcement of the latest
+  fiscal period announced so far, as JKP's accounting characteristics do, so a
+  later announcement of an earlier period does not replace it.
 - **Several quarters announced on the same day.** The announcement counts once
   and its age runs from the latest quarter end. The authors' code joins the
   window's returns once per quarter, which multiplies both their count and
@@ -178,11 +183,23 @@ announcement's value until that value's age limit.
   stocks.
 - **Signals outside the US:** NS from the report of fiscal year t-1 of the
   stock's company (gvkey); IR is `eqnpo_60m` in June without the 60-return
-  requirement. `abr` uses IBES announcement dates (`anndats`) of quarterly,
+  requirement. A report announced after June 30 of year t, the earliest
+  Compustat or IBES date for its fiscal period (as for the HXZ Roe outside the
+  US and the Fama-French sorts), is not known at the June t sort, so the stock has neither signal that
+  year. A report without an announcement date counts as known, as the June t /
+  fiscal year t-1 convention assumes. In the US the convention is kept as the
+  authors apply it: 0.1% of sorted US stock-years have a report announced after
+  June 30, against 2.4% outside the US. `abr` uses IBES announcement dates (`anndats`) of quarterly,
   semiannual and annual reports; a semiannual report's value lasts until 9
   months after its period end and an annual one's until 15
   (`ABR_MAX_AGE_MONTHS`), so that the value stays available until the next
   report is due.
+- **Announcement dates, every country:** a date more than 12 months after the
+  period end (`ANNOUNCEMENT_MAX_LAG_MONTHS`) counts as no date, in `abr` and in
+  the FIN rule above, as in the Fama-French and HXZ factors. Such dates come
+  almost all from IBES and often fall after the firm had already announced a
+  later period. A date in the month of the period end or before it also counts
+  as no date (the authors drop dates up to the period end itself).
 - **Gaps in daily returns, every country:** a daily return more than
   `ABR_MAX_RET_LAG_DAYS` (5) days after the stock's previous return covers days
   outside the `abr` window and is not used.

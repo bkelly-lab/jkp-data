@@ -11581,8 +11581,11 @@ def announcement_return(paths: DataPaths) -> None:
         1) Announcements (announcement_dates): Compustat rdq for US securities, IBES
            anndats elsewhere, each matched to the securities that carry its gvkey in
            world_msf at the fiscal period end (Compustat, as Daniel, Hirshleifer and
-           Sun's CCM link) or in the announcement month (IBES). A security keeps one announcement per
-           fiscal period end, the earliest (on the same day, the shortest periodicity).
+           Sun's CCM link) or in the announcement month (IBES). A date in or before
+           the month of the period end, or more than ANNOUNCEMENT_MAX_LAG_MONTHS
+           after it, counts as no date. A
+           security keeps one announcement per fiscal period end, the earliest (on
+           the same day, the shortest periodicity).
         2) abr of an announcement: the sum of ret - mkt_vw (market_returns_daily) over the
            days ABR_WINDOW around it on its country's calendar (_abr_calendar; an
            announcement on a day off takes the day before), from world_dsf returns at most
@@ -11591,13 +11594,15 @@ def announcement_return(paths: DataPaths) -> None:
            end gives no abr.
         3) Each month t, what is known at its end: a security takes the abr of its
            announcement of the latest fiscal period (as JKP's accounting) announced up
-           to month t, and has none when month t + 1 is more than ABR_MAX_AGE_MONTHS
-           (by the report's periodicity) after that period end. abr of month t is the
-           signal Daniel, Hirshleifer and Sun's drift portfolio holds in month t + 1.
-           Two departures from their code, which avoid look-ahead: they measure the
-           age from the latest announcement up to and including the holding month, so
-           an announcement inside it keeps a stock in; and a month with two
-           announcements carries one in arbitrary order.
+           to month t, so a later announcement of an earlier period does not replace
+           it, and has none when month t + 1 is more than ABR_MAX_AGE_MONTHS (by the
+           report's periodicity) after that period end. abr of month t is the signal
+           Daniel, Hirshleifer and Sun's drift portfolio holds in month t + 1. Two
+           departures from their code: they measure the age from the latest
+           announcement up to and including the holding month, so an announcement
+           inside it keeps a stock in (look-ahead); and they carry the latest
+           announcement, of whichever period, and of two in one month one in
+           arbitrary order.
     Output:
         interim/announcement_return.parquet: [id, eom, abr], one row per world_msf
         security-month with an abr.
@@ -11609,7 +11614,19 @@ def announcement_return(paths: DataPaths) -> None:
     )
     announcements = (
         pl.scan_parquet(interim / "announcement_dates.parquet")
-        .filter(pl.col("rdq").is_not_null())
+        # a date in or before the period's month, or more than
+        # ANNOUNCEMENT_MAX_LAG_MONTHS after it, counts as no date, as in
+        # _report_announcements
+        .filter(
+            (pl.col("rdq") > pl.col("datadate").dt.month_end())
+            & (
+                pl.col("rdq").dt.month_end()
+                <= pl.col("datadate")
+                .dt.month_end()
+                .dt.offset_by(f"{ANNOUNCEMENT_MAX_LAG_MONTHS}mo")
+                .dt.month_end()
+            )
+        )
         .select(
             "source",
             "gvkey",
@@ -11669,8 +11686,8 @@ def announcement_return(paths: DataPaths) -> None:
         .agg(abr=pl.col("excess").sum(), n_days=pl.col("excess").count())
         .filter(pl.col("n_days") >= ABR_MIN_DAYS)
     )
-    # Each month's announcement of the latest fiscal period carries forward to the
-    # months without one
+    # Each month's announcement of the latest fiscal period so far carries forward to
+    # the months without one
     month = pl.col("eom").dt.year() * 12 + pl.col("eom").dt.month()
     period = pl.col("datadate").dt.year() * 12 + pl.col("datadate").dt.month()
     (
@@ -11680,7 +11697,13 @@ def announcement_return(paths: DataPaths) -> None:
             announcements.join(abr, on=["id", "rdq"])
             .sort("id", "eom", "datadate", "rdq")
             .group_by("id", "eom", maintain_order=True)
-            .agg(pl.col("datadate", "max_age", "abr").last()),
+            .agg(pl.col("datadate", "max_age", "abr").last())
+            # a later announcement of an earlier fiscal period does not replace one
+            .filter(
+                (pl.col("datadate") > pl.col("datadate").cum_max().shift(1).over("id")).fill_null(
+                    True
+                )
+            ),
             on=["id", "eom"],
             how="left",
         )
@@ -12263,13 +12286,12 @@ def build_dhs_panel(paths: DataPaths) -> pl.DataFrame:
         3) is_fin from JKP's world_msf (_is_financial); is_fin_june, FIN's financial
            screen at formation: is_fin of the stock's last world_msf month up to the
            June that starts the July-June year, else the month's.
-        4) me_lag1, the weight, and pool_lag1 and is_fin_lag1, the PEAD breakpoint
-           pool and financial screen at formation: ME, bp_pool and is_fin of the
-           stock's previous kept row when that row is the previous calendar month,
-           else null.
+        4) me_lag1, the weight, and is_fin_lag1, PEAD's financial screen at
+           formation: ME and is_fin of the stock's previous kept row when that row is
+           the previous calendar month, else null.
     Output:
         Eager [excntry, id, date, ret, me, me_lag1, bp_pool, is_fin, is_fin_lag1,
-        is_fin_june, pool_lag1].
+        is_fin_june].
     """
     previous_month = pl.col("date").dt.offset_by("-1mo").dt.month_end()
     industry = pl.scan_parquet(paths.interim_dir / "world_msf.parquet").select(
@@ -12310,7 +12332,7 @@ def build_dhs_panel(paths: DataPaths) -> pl.DataFrame:
                 f"{c}_lag1": pl.when(pl.col("date").shift(1).over("id") == previous_month).then(
                     pl.col(c).shift(1).over("id")
                 )
-                for c in ("me", "bp_pool", "is_fin")
+                for c in ("me", "is_fin")
             }
         )
         .select(
@@ -12324,7 +12346,6 @@ def build_dhs_panel(paths: DataPaths) -> pl.DataFrame:
             "is_fin",
             "is_fin_lag1",
             "is_fin_june",
-            pool_lag1="bp_pool_lag1",
         )
         .collect()
     )
@@ -12354,11 +12375,15 @@ def compute_dhs_issuance_characteristics(paths: DataPaths) -> pl.DataFrame:
           report per security and year (the latest), from Compustat fiscal year
           DHS_FIRST_YEAR, whose report has no NS; book equity is lagged along the
           security, so it may come from the security's previous gvkey. IR needs a
-          return in each of the 60 months up to the June, counting from
+          return in each of the 60 calendar months up to the June, counting from
           DHS_FIRST_YEAR. One departure: the authors also require the security's
           report of fy = June year, usually filed the next spring, which drops
           firms that disappear in between (look-ahead).
-        - Elsewhere: every world_data_prelim June row, with its gvkey's reports.
+        - Elsewhere: every world_data_prelim June row, with its gvkey's reports. A
+          report announced after the June (_report_announcements) is not known at
+          the sort, so the stock has neither signal that year; a report without an
+          announcement date counts as known, as the June t / fiscal year t - 1
+          convention assumes.
     Steps:
         1) The latest report per gvkey and fy.
         2) US: the reports linked to their CRSP securities, with the previous
@@ -12417,8 +12442,16 @@ def compute_dhs_issuance_characteristics(paths: DataPaths) -> pl.DataFrame:
     us_ir = (
         prelim.filter((pl.col("excntry") == US_EXCNTRY) & (pl.col("source_crsp") == 1))
         .sort("id", "eom")
-        .with_columns(n_valid=full_window.cast(pl.Int32).rolling_sum(60, min_samples=60).over("id"))
-        .filter((pl.col("eom").dt.month() == 6) & (pl.col("n_valid") == 60))
+        .with_columns(
+            n_valid=full_window.cast(pl.Int32).rolling_sum(60, min_samples=60).over("id"),
+            first_eom=pl.col("eom").shift(59).over("id"),
+        )
+        # 60 returns in the 60 calendar months up to the June
+        .filter(
+            (pl.col("eom").dt.month() == 6)
+            & (pl.col("n_valid") == 60)
+            & (pl.col("first_eom") == pl.col("eom").dt.offset_by("-59mo").dt.month_end())
+        )
         .select("id", "ir", fy=june_year)
     )
     us = us_reports.select(
@@ -12441,17 +12474,23 @@ def compute_dhs_issuance_characteristics(paths: DataPaths) -> pl.DataFrame:
         )
         .select("id", "gvkey", "ir", port_year=june_year)
         .join(
-            reports.with_columns(ns=ns, be_prev=_previous_year_be("gvkey")).select(
-                "gvkey", "ns", "be_prev", "be_x", port_year=pl.col("fy") + 1
-            ),
+            reports.with_columns(ns=ns, be_prev=_previous_year_be("gvkey"))
+            .with_columns(pl.col("gvkey").cast(pl.Utf8), fye=pl.col("datadate").dt.month_end())
+            .join(_report_announcements(paths), on=["gvkey", "fye"], how="left")
+            .select("gvkey", "ns", "be_prev", "be_x", "announced", port_year=pl.col("fy") + 1),
             on=["gvkey", "port_year"],
             how="left",
+        )
+        # a report announced after the June of the sort is not known then: no signal
+        .with_columns(
+            known=pl.col("announced").is_null()
+            | (pl.col("announced") <= pl.date(pl.col("port_year"), 6, 30))
         )
         .select(
             "id",
             "port_year",
-            ns=pl.when(valid_ns).then(pl.col("ns")),
-            ir=pl.when(pl.col("be_x") >= 0).then(pl.col("ir")),
+            ns=pl.when(valid_ns & pl.col("known")).then(pl.col("ns")),
+            ir=pl.when((pl.col("be_x") >= 0) & pl.col("known")).then(pl.col("ir")),
         )
     )
     return (
@@ -12465,10 +12504,10 @@ def _dhs_size(me: str) -> pl.Expr:
     """The authors' size split against sizemedn: B above it, S at or below it or
     without ME, null (not sorted) without a median."""
     return (
-        pl.when(pl.col(me).is_null())
-        .then(pl.lit("S"))
-        .when(pl.col("sizemedn").is_null())
+        pl.when(pl.col("sizemedn").is_null())
         .then(None)
+        .when(pl.col(me).is_null())
+        .then(pl.lit("S"))
         .when(pl.col(me) > pl.col("sizemedn"))
         .then(pl.lit("B"))
         .otherwise(pl.lit("S"))
@@ -12488,10 +12527,11 @@ def assign_dhs_fin_portfolios(
         A stock-month is sorted when the stock has NS or IR
         (compute_dhs_issuance_characteristics) for the year and was not financial
         in the June of formation (is_fin_june; the authors screen each holding
-        month). Breakpoints
-        are per country and year over the stocks in the breakpoint pool in June,
-        when the sort is formed (the authors read the pool in the first holding
-        month), with min_stocks_bp pool stocks: NS L at or below
+        month). Breakpoints are per country and year over the June rows of the
+        stocks in the breakpoint pool and not financial in June, when the sort is
+        formed (the authors take the stocks of the pool in the first holding month,
+        so a stock without a July return does not count), with min_stocks_bp
+        stocks: NS L at or below
         the median of the negative NS, H above the 70th percentile of the positive
         NS (DHS_NS_*_BREAKPOINT); IR L at or below its 20th and H above its 80th
         percentile (DHS_QUINTILE_BREAKPOINTS); otherwise M, and no class without
@@ -12499,10 +12539,9 @@ def assign_dhs_fin_portfolios(
         likewise, else M; not sorted with neither class. Size by the stock's ME in
         the June of port_year against that June's size median (_dhs_size).
     Steps:
-        1) Sorted stock-months; one row per stock and year, its first, with its June
-           pool membership.
-        2) NS and IR breakpoints per (excntry, port_year) (country_breakpoints);
-           the issuance class.
+        1) Sorted stock-months; one row per stock and year, its first.
+        2) NS and IR breakpoints per (excntry, port_year) from the June pool rows
+           (country_breakpoints); the issuance class.
         3) June size; fin_port on every sorted month.
     Output:
         Eager [id, date, fin_port], e.g. "SL".
@@ -12514,20 +12553,25 @@ def assign_dhs_fin_portfolios(
         .with_columns(port_year=july_june_year())
         .join(issuance, on=["id", "port_year"])
     )
-    june_pool = panel.filter(pl.col("date").dt.month() == 6).select(
-        "id", june_pool="bp_pool", port_year=july_june_year() + 1
+    # the breakpoint stocks at formation: June rows of non-financial pool stocks
+    formation = (
+        panel.filter(
+            (pl.col("date").dt.month() == 6)
+            & ~pl.col("is_fin")
+            & pl.col("bp_pool").fill_null(False)
+        )
+        .select("excntry", "id", port_year=july_june_year() + 1)
+        .join(issuance, on=["id", "port_year"])
     )
-    stocks = (
-        sorted_months.sort("id", "date")
-        .unique(["id", "port_year"], keep="first", maintain_order=True)
-        .join(june_pool, on=["id", "port_year"], how="left")
+    stocks = sorted_months.sort("id", "date").unique(
+        ["id", "port_year"], keep="first", maintain_order=True
     )
     breaks = [
         country_breakpoints(
-            stocks,
+            formation,
             spec,
             group_keys=year_keys,
-            pool=pl.col("june_pool").fill_null(False) & signal,
+            pool=signal,
             min_stocks=min_stocks_bp,
         )
         for spec, signal in [
@@ -12570,14 +12614,16 @@ def assign_dhs_fin_portfolios(
             .otherwise(pl.lit("M")),
         )
     )
-    june_size = (
-        panel.filter(pl.col("date").dt.month() == 6)
-        .join(size_medians, on=["excntry", "date"], how="left")
-        .select("id", "sizemedn", me_june="me", port_year=july_june_year() + 1)
+    june_me = panel.filter(pl.col("date").dt.month() == 6).select(
+        "id", me_june="me", port_year=july_june_year() + 1
+    )
+    june_median = size_medians.filter(pl.col("date").dt.month() == 6).select(
+        "excntry", "sizemedn", port_year=pl.col("date").dt.year().cast(pl.Int32)
     )
     return (
         sorted_months.join(issuance_class, on=["id", "port_year"])
-        .join(june_size, on=["id", "port_year"], how="left")
+        .join(june_me, on=["id", "port_year"], how="left")
+        .join(june_median, on=["excntry", "port_year"], how="left")
         .select("id", "date", fin_port=_dhs_size("me_june") + pl.col("issuance"))
         .filter(pl.col("fin_port").is_not_null())
     )
@@ -12595,14 +12641,17 @@ def assign_dhs_pead_portfolios(
         announcement return (L, M, H), formed each month. A stock-month is sorted
         when the stock was not financial at the end of the previous month
         (is_fin_lag1; the authors screen the holding month), has an abr at the end
-        of the previous month (announcement_return) and ME then (me_lag1). Breakpoints per (excntry, date) over the stocks in the
-        breakpoint pool at the end of the previous month, when the sort is formed
-        (pool_lag1; the authors read the pool in the holding month), with
-        min_stocks_bp pool stocks: L at or below the 20th and H above the 80th
+        of the previous month (announcement_return) and ME then (me_lag1).
+        Breakpoints per (excntry, date) over the previous month's rows of the
+        stocks in the breakpoint pool, not financial and with an abr then, when the
+        sort is formed (the authors take the stocks of the pool in the holding
+        month, so a stock without a return in it does not count), with
+        min_stocks_bp stocks: L at or below the 20th and H above the 80th
         percentile (DHS_QUINTILE_BREAKPOINTS), else M. Size by me_lag1 against the
         previous month's size median (_dhs_size).
     Steps:
-        1) Sorted stock-months; abr breakpoints (country_breakpoints).
+        1) Sorted stock-months; abr breakpoints from the previous month's pool rows
+           (country_breakpoints).
         2) The previous month's size median; pead_port.
     Output:
         Eager [id, date, pead_port], e.g. "BH".
@@ -12618,11 +12667,16 @@ def assign_dhs_pead_portfolios(
         ),
         on=["id", "date"],
     ).filter(~pl.col("is_fin_lag1").fill_null(True) & pl.col("me_lag1").is_not_null())
+    # the breakpoint stocks at formation: the previous month's rows of the stocks
+    # in the pool, not financial, with an abr
+    formation = panel.join(
+        abr.select(pl.col("id").cast(pl.Int64), "abr", date="eom"), on=["id", "date"]
+    ).with_columns(date=pl.col("date").dt.offset_by("1mo").dt.month_end())
     breaks = country_breakpoints(
-        sorted_months,
+        formation,
         [("abr", lo, "abr_lo"), ("abr", hi, "abr_hi")],
         group_keys=keys,
-        pool=pl.col("pool_lag1").fill_null(False),
+        pool=~pl.col("is_fin") & pl.col("bp_pool").fill_null(False),
         min_stocks=min_stocks_bp,
     )
     previous_median = size_medians.select(

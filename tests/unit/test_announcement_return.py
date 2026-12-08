@@ -76,6 +76,11 @@ def _write_inputs(test_paths, announcements: list[tuple]) -> None:
     ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
 
 
+def _month_ends(y0: int, m0: int, y1: int, m1: int) -> list[date]:
+    """Month ends from (y0, m0) to (y1, m1)."""
+    return list(pl.date_range(date(y0, m0, 1), date(y1, m1, 1), "1mo", eager=True).dt.month_end())
+
+
 def _abr(test_paths, i: int) -> dict[date, float]:
     out = pl.read_parquet(test_paths.interim_dir / "announcement_return.parquet")
     assert out.columns == ["id", "eom", "abr"]
@@ -194,6 +199,49 @@ class TestAnnouncementReturn:
         assert max(abr) == date(2020, 2, 29)
         expected = (12 + 13 + 14 + 15) / 1000 - 4 * MKT
         assert all(v == pytest.approx(expected, abs=1e-12) for v in abr.values())
+
+    def test_a_date_over_twelve_months_after_the_period_end_is_no_date(self, test_paths):
+        """Annual IBES reports: GBR's year to 2018-03-31 announced 13 months later
+        (Wednesday 2019-04-17) counts as undated, so it gives no abr; KOR's year to
+        2018-06-30 announced 12 months later (Wednesday 2019-06-12) gives abr, stored
+        from June to August 2019, held up to 15 months after the period end."""
+        _write_inputs(
+            test_paths,
+            [
+                ("ibes", "002", date(2018, 3, 31), date(2019, 4, 17), "ANN"),
+                ("ibes", "006", date(2018, 6, 30), date(2019, 6, 12), "ANN"),
+            ],
+        )
+        announcement_return(test_paths)
+        assert _abr(test_paths, 2) == {}
+        abr = _abr(test_paths, 6)
+        assert sorted(abr) == [date(2019, 6, 30), date(2019, 7, 31), date(2019, 8, 31)]
+        expected = (10 + 11 + 12 + 13) / 1000 - 4 * MKT
+        assert all(v == pytest.approx(expected, abs=1e-12) for v in abr.values())
+
+    def test_a_later_announcement_of_an_earlier_period_does_not_replace_it(self, test_paths):
+        """GBR announces its half-year to 2019-06-30 on Wednesday 2019-08-14 and then,
+        on Wednesday 2019-10-16, its year to 2018-12-31. October keeps the half-year's
+        abr, held up to 9 months after its period end (stored to February 2020)."""
+        _write_inputs(
+            test_paths,
+            [
+                ("ibes", "002", date(2019, 6, 30), date(2019, 8, 14), "SAN"),
+                ("ibes", "002", date(2018, 12, 31), date(2019, 10, 16), "ANN"),
+            ],
+        )
+        announcement_return(test_paths)
+        abr = _abr(test_paths, 2)
+        assert sorted(abr) == _month_ends(2019, 8, 2020, 2)
+        august = (12 + 13 + 14 + 15) / 1000 - 4 * MKT
+        assert all(v == pytest.approx(august, abs=1e-12) for v in abr.values())
+
+    def test_a_date_in_the_month_of_the_period_end_is_no_date(self, test_paths):
+        """A Compustat date of 2019-03-20 for the quarter to 2019-03-31 comes before the
+        quarter ends, so it gives no abr, as in the authors' code."""
+        _write_inputs(test_paths, [("comp_na", "005", date(2019, 3, 31), date(2019, 3, 20), "Q")])
+        announcement_return(test_paths)
+        assert _abr(test_paths, 5) == {}
 
     def test_too_few_window_returns_give_no_abr(self, test_paths):
         """Security 3 has one return in its window; security 4 has four, but three of

@@ -175,7 +175,7 @@ def _prelim_columns() -> set[str]:
 
 
 def _right_side_columns() -> dict[str, set[str]]:
-    """Non-key columns of the six merge_world_data_prelim right-side inputs.
+    """Non-key columns of the seven merge_world_data_prelim right-side inputs.
 
     Read from the producers' golden fixtures where one exists. mp_factors and
     market_chars_d have no fixture yet and are listed by hand (#304).
