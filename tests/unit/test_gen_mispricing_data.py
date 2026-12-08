@@ -38,11 +38,12 @@ from jkp.data.aux_functions import (
     _mp_anomaly_pct_panel,
     _mp_build_comp_us_inputs,
     _mp_compute_accrual,
-    _mp_compute_ag_inv_noa,
     _mp_compute_asset_growth,
     _mp_compute_composite_issue,
     _mp_compute_gross_profit,
+    _mp_compute_invasset,
     _mp_compute_momentum,
+    _mp_compute_noa,
     _mp_compute_nsi,
     _mp_compute_oscore,
     _mp_compute_roa,
@@ -458,14 +459,21 @@ class TestAccrualJkp:
 # ===========================================================================
 
 
-class TestAssetGrowthJkp:
-    """US ASSET_GROWTH = jkp's annual at_gr1, months 5-16, kept only when the permno also has
-    a linked report 12 months earlier. gvkey 002000's 2009-12 report is not linked to its
-    permno (pre-listing): no value."""
+_LAGGED_ANNUAL = [
+    (_mp_compute_asset_growth, "at_gr1", "asset_growth"),
+    (_mp_compute_invasset, "ppeinv_gr1a", "invasset"),
+]
 
-    def _run(self, tmp_path) -> pl.DataFrame:
+
+@pytest.mark.parametrize(("func", "char", "out"), _LAGGED_ANNUAL)
+class TestLaggedAnnualJkp:
+    """US ASSET_GROWTH (at_gr1) and INVASSET (ppeinv_gr1a) from jkp's annual characteristics,
+    months 5-16, kept only when the permno also has a linked report 12 months earlier.
+    gvkey 002000's 2009-12 report is not linked to its permno (pre-listing): no value."""
+
+    def _run(self, tmp_path, func, char) -> pl.DataFrame:
         dd0, dd1 = _eom(2009, 12), _eom(2010, 12)
-        _write_achars(tmp_path, ["001000", "002000"], [dd1, dd1], [0.1, 0.2], "at_gr1")
+        _write_achars(tmp_path, ["001000", "002000"], [dd1, dd1], [0.1, 0.2], char)
         pl.DataFrame(
             {
                 "gvkey": ["001000", "001000", "002000", "002000"],
@@ -485,20 +493,20 @@ class TestAssetGrowthJkp:
         pl.DataFrame(
             {"permno": [p for p in (10001, 10002) for _ in months], "eom": months * 2}
         ).write_parquet(tmp_path / "crsp_monthly.parquet")
-        return _mp_compute_asset_growth(tmp_path, tmp_path)
+        return func(tmp_path, tmp_path)
 
-    def test_window(self, tmp_path, tolerance):
-        out = self._run(tmp_path).filter(pl.col("permno") == 10001)
-        vals = dict(zip(out["eom"], out["asset_growth"], strict=True))
+    def test_window(self, tmp_path, tolerance, func, char, out):
+        res = self._run(tmp_path, func, char).filter(pl.col("permno") == 10001)
+        vals = dict(zip(res["eom"], res[out], strict=True))
         assert vals[_eom(2011, 4)] is None and vals[_eom(2012, 5)] is None
         live = [vals[_eom(2011, m)] for m in range(5, 13)] + [
             vals[_eom(2012, m)] for m in range(1, 5)
         ]
         np.testing.assert_allclose(live, [0.1] * 12, **tolerance.TIGHT)
 
-    def test_unlinked_last_year_has_no_value(self, tmp_path):
-        out = self._run(tmp_path).filter(pl.col("permno") == 10002)
-        assert out["asset_growth"].is_null().all()
+    def test_unlinked_last_year_has_no_value(self, tmp_path, func, char, out):
+        res = self._run(tmp_path, func, char).filter(pl.col("permno") == 10002)
+        assert res[out].is_null().all()
 
 
 class TestGrossProfitFormula:
@@ -735,8 +743,8 @@ class TestNsiJkp:
         assert vals.get((10002, _eom(2011, 6))) is None
 
 
-class TestAgInvJkp:
-    """US INVASSET and NOA from acc_std_ann, last year = the permno's linked
+class TestNoaJkp:
+    """US NOA from acc_std_ann, last year = the permno's linked
     report in the previous calendar year, months 5-16. noa_x = 0.4 at_x and ivao = 2 on
     every row, so NOA = (0.4 at_x + 2) / last year's at_x, except for gvkey 003000, whose
     noa_x is null: NOA falls back to SY's -che + dlc + dltt + mib + pstk + ceq = 45 (mib
@@ -810,10 +818,10 @@ class TestAgInvJkp:
         pl.DataFrame(
             {"permno": [p for p in permnos for _ in months], "eom": months * len(permnos)}
         ).write_parquet(tmp_path / "crsp_monthly.parquet")
-        _mp_compute_ag_inv_noa(tmp_path, tmp_path)
+        _mp_compute_noa(tmp_path, tmp_path)
         return {
             (name, p, e): v
-            for name in ["invasset", "noa"]
+            for name in ["noa"]
             for p, e, v in pl.read_parquet(tmp_path / f"{name}.parquet")
             .select("permno", "eom", name)
             .iter_rows()
@@ -821,19 +829,13 @@ class TestAgInvJkp:
 
     def test_known_values_window_and_usd_tie(self, tmp_path, tolerance):
         vals = self._run(tmp_path)
-        for name, expected in [("invasset", 0.15), ("noa", 0.46)]:
+        for name, expected in [("noa", 0.46)]:
             assert vals[(name, 10001, _eom(2011, 4))] is None
             assert vals[(name, 10001, _eom(2012, 5))] is None
             live = [vals[(name, 10001, _eom(2011, m))] for m in range(5, 13)] + [
                 vals[(name, 10001, _eom(2012, m))] for m in range(1, 5)
             ]
             np.testing.assert_allclose(live, [expected] * 12, **tolerance.TIGHT)
-
-    def test_previous_calendar_year_report_is_last_year(self, tmp_path, tolerance):
-        vals = self._run(tmp_path)
-        np.testing.assert_allclose(
-            vals[("invasset", 10003, _eom(2011, 6))], 0.15, **tolerance.TIGHT
-        )
 
     def test_noa_falls_back_to_sy_formula_without_noa_x(self, tmp_path, tolerance):
         vals = self._run(tmp_path)
@@ -842,14 +844,11 @@ class TestAgInvJkp:
     def test_noa_needs_ceq(self, tmp_path, tolerance):
         vals = self._run(tmp_path)
         assert vals[("noa", 10006, _eom(2011, 6))] is None
-        np.testing.assert_allclose(
-            vals[("invasset", 10006, _eom(2011, 6))], 0.15, **tolerance.TIGHT
-        )
 
     @pytest.mark.parametrize("permno", [10002, 10004, 10005])
     def test_zero_unlisted_or_gapped_lag_has_no_value(self, tmp_path, permno):
         vals = self._run(tmp_path)
-        assert vals[("invasset", permno, _eom(2011, 6))] is None
+        assert vals[("noa", permno, _eom(2011, 6))] is None
 
 
 # ===========================================================================
@@ -1107,10 +1106,10 @@ class TestWorldJkpAnomalies:
                 **{c: [0.1, 0.2, 0.3, 0.5] for c in MP_WORLD_JKP_CHAR.values()},
             }
         )
-        ag = _mp_world_compute_jkp_anomalies(world)["INVASSET"].sort("eom")
+        ag = _mp_world_compute_jkp_anomalies(world)["NOA"].sort("eom")
         # January has no previous month and May's previous month is a panel gap
         assert ag["eom"].to_list() == eoms[1:3]
-        np.testing.assert_allclose(ag["invasset"].to_list(), [0.1, 0.2], **tolerance.TIGHT)
+        np.testing.assert_allclose(ag["noa"].to_list(), [0.1, 0.2], **tolerance.TIGHT)
 
 
 # ===========================================================================
