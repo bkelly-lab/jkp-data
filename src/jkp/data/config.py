@@ -400,12 +400,14 @@ MP_WORLD_JKP_CHAR = {
 # SY anomalies taken from jkp's annual characteristics (achars_world) in the US and ex
 # US alike, on SY's annual timing: a report sorts the returns of months MP_LAG_M + 1 to
 # MP_LAG_M + 12 after its fiscal year-end, the latest report winning. US ACCRUAL_ADJ
-# also keeps only reports with SY's accrual items (_mp_compute_accrual).
+# also keeps only reports with SY's accrual items (_mp_compute_accrual). STOCK_ISSUE is
+# log(1 + csho_c_gr1).
 MP_ANNUAL_JKP_CHAR = {
     "ACCRUAL_ADJ": "acc_at",  # higher accruals -> overpriced (asc)
     "ASSET_GROWTH": "at_gr1",  # higher growth -> overpriced (asc)
     "GP_ADJ": "gp_at",  # higher GP -> underpriced; flip -> descending sort
     "INVASSET": "ppeinv_gr1a",  # higher invest -> overpriced (asc)
+    "STOCK_ISSUE": "csho_c_gr1",  # higher issuance -> overpriced (asc)
 }
 
 

@@ -689,9 +689,10 @@ class TestOscoreFormula:
 
 
 class TestNsiJkp:
-    """US STOCK_ISSUE = log(1 + csho_c_gr1) from acc_std_ann reports, months 5-16. Permno
-    10001 has reports at 2009-12 (csho_c_gr1 0.5, its first linked report: no value) and
-    2010-12 (0.1: log 1.1); permno 10002's 2010-12 csho_c_gr1 is missing: no value, not 0."""
+    """US STOCK_ISSUE = log(1 + csho_c_gr1) from achars_world, months 5-16, kept only when
+    the permno also has a linked report 12 months earlier. Permno 10001 has linked reports
+    at 2009-12 (no report a year earlier: no value) and 2010-12 (0.1: log 1.1); permno
+    10002's 2010-12 csho_c_gr1 is missing: no value, not 0."""
 
     PERMNOS = {"001000": 10001, "002000": 10002}
 
@@ -703,7 +704,6 @@ class TestNsiJkp:
                 "curcd": ["USD"] * 4,
                 "datadate": [d0, d1, d0, d1],
                 "source": ["NA"] * 4,
-                "csho_c_gr1": [0.5, 0.1, 0.2, None],
             }
         )
         acc.write_parquet(tmp_path / "acc_std_ann.parquet")
@@ -713,6 +713,9 @@ class TestNsiJkp:
             eom="datadate",
             id=pl.col("gvkey").replace_strict(self.PERMNOS),
         ).write_parquet(tmp_path / "world_msf.parquet")
+        _write_achars(
+            tmp_path, ["001000", "001000", "002000"], [d0, d1, d0], [0.5, 0.1, 0.2], "csho_c_gr1"
+        )
         months = [_eom(y, m) for y in (2010, 2011, 2012) for m in range(1, 13)]
         pl.DataFrame(
             {
@@ -720,8 +723,7 @@ class TestNsiJkp:
                 "eom": months * len(self.PERMNOS),
             }
         ).write_parquet(tmp_path / "crsp_monthly.parquet")
-        _mp_compute_nsi(tmp_path, tmp_path)
-        out = pl.read_parquet(tmp_path / "stock_issue.parquet")
+        out = _mp_compute_nsi(tmp_path, tmp_path)
         return {(p, e): v for p, e, v in out.select("permno", "eom", "stock_issue").iter_rows()}
 
     def test_known_value_and_window(self, tmp_path, tolerance):
@@ -733,7 +735,7 @@ class TestNsiJkp:
         ]
         np.testing.assert_allclose(live, [np.log(1.1)] * 12, **tolerance.TIGHT)
 
-    def test_first_linked_report_has_no_value(self, tmp_path):
+    def test_no_linked_report_a_year_earlier_has_no_value(self, tmp_path):
         vals = self._run(tmp_path)
         assert vals.get((10001, _eom(2010, 6))) is None
         assert vals.get((10002, _eom(2010, 6))) is None

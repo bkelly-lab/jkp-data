@@ -8608,26 +8608,19 @@ def _mp_compute_oscore(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFrame
     return out
 
 
-def _mp_compute_nsi(interim_dir: Path, jkp_interim_dir: Path) -> None:
-    """STOCK_ISSUE = log(1 + csho_c_gr1) from jkp's acc_std_ann reports: the change in Compustat
-    shares, adjusted with SY's adjex_c, since the report one fiscal year earlier. SY's extract
-    holds only reports linked to the permno, so a permno's first linked report has no value;
-    otherwise missing where csho_c_gr1 is missing. On SY's annual timing (months 5-16 after
-    datadate). Linked to permnos through world_msf; USD rows win a currency tie."""
-    ns = (
-        pl.scan_parquet(jkp_interim_dir / "acc_std_ann.parquet")
-        .filter(col("source").is_not_null())
-        .select("gvkey", "curcd", "datadate", "csho_c_gr1", eom=col("datadate").dt.month_end())
-        .join(_mp_world_msf_link(jkp_interim_dir), on=["gvkey", "eom"])
-        .sort("permno", "datadate", col("curcd") != "USD")
-        .unique(["permno", "datadate"], keep="first", maintain_order=True)
-        .filter((col("permno").cum_count().over("permno") > 1) & (1 + col("csho_c_gr1") > 0))
-        .select("permno", "datadate", stock_issue=(1 + col("csho_c_gr1")).log())
-        .collect()
-    )
-    _mp_expand_to_crsp_window(ns, "stock_issue", interim_dir).write_parquet(
-        interim_dir / "stock_issue.parquet"
-    )
+def _mp_compute_nsi(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFrame:
+    """STOCK_ISSUE = log(1 + csho_c_gr1), jkp's annual characteristic (achars_world: the
+    change in Compustat shares, adjusted with SY's adjex_c, since the report one fiscal
+    year earlier), on SY's annual timing (months 5-16 after datadate). US only, a report
+    is kept when its permno also has a linked report 12 months earlier
+    (_mp_linked_last_year). Missing where csho_c_gr1 is missing, not 0."""
+    char = MP_ANNUAL_JKP_CHAR["STOCK_ISSUE"]
+    reports = _mp_linked_last_year(
+        _mp_annual_char_reports(jkp_interim_dir, char), char, jkp_interim_dir
+    ).with_columns(col(char).log1p())
+    out = _mp_us_annual_char(reports, char, "stock_issue", interim_dir, jkp_interim_dir)
+    out.write_parquet(interim_dir / "stock_issue.parquet")
+    return out
 
 
 def _mp_compute_noa(interim_dir: Path, jkp_interim_dir: Path) -> None:
@@ -9225,9 +9218,9 @@ def _mp_compute_anomalies(
 ) -> dict[str, pl.DataFrame]:
     """US SY anomalies (incl. CHS DISTRESS) from the crsp_monthly, crsp_daily and
     compustat_annual/quarterly parquets in interim_dir, one parquet each there;
-    MOMENTUM and COMPOSITE_ISSUE from jkp's market_chars_m and world_msf, ACCRUAL_ADJ and
-    GP_ADJ from jkp's achars_world, OSCORE, STOCK_ISSUE, ASSET_GROWTH, INVASSET and NOA from
-    jkp's acc_std_ann and ROA from jkp's acc_std_qtr in jkp_interim_dir.
+    MOMENTUM and COMPOSITE_ISSUE from jkp's market_chars_m and world_msf, ACCRUAL_ADJ,
+    GP_ADJ, ASSET_GROWTH, INVASSET and STOCK_ISSUE from jkp's achars_world, OSCORE and NOA
+    from jkp's acc_std_ann and ROA from jkp's acc_std_qtr in jkp_interim_dir.
     Returns the DISTRESS cross-sectional references used (_mp_compute_distress)."""
     _mp_compute_accrual(interim_dir, jkp_interim_dir)
     _mp_compute_gross_profit(interim_dir, jkp_interim_dir)
@@ -9963,11 +9956,10 @@ def _mp_world_load_world_data(
         "primary_sec",
         "obs_main",
         "exch_main",
-        # market chars backing the MOMENTUM / COMPOSITE_ISSUE / STOCK_ISSUE
-        # anomalies (see _mp_world_compute_* for the verified mappings)
+        # market chars backing the MOMENTUM / COMPOSITE_ISSUE anomalies
+        # (see _mp_world_compute_* for the verified mappings)
         "ret_12_1",
         "eqnpo_12m",
-        "chcsho_12m",
     ] + list(MP_WORLD_JKP_CHAR.values())
     scan = pl.scan_parquet(p).filter((col("excntry") != "USA") & (col("eom") >= start_dt))
     if ids is None:
@@ -9981,7 +9973,7 @@ def _mp_world_load_world_data(
         scan = scan.join(ids.lazy(), on="id", how="semi")
     gap_ret = pl.when(col("ret_lag_dif") == 1).then(col("ret")).otherwise(None)
     df = scan.with_columns(ret=gap_ret).select(cols_keep).collect()
-    floats = ["me", "prc", "ret", "adjfct", "shares", "ret_12_1", "eqnpo_12m", "chcsho_12m"] + list(
+    floats = ["me", "prc", "ret", "adjfct", "shares", "ret_12_1", "eqnpo_12m"] + list(
         MP_WORLD_JKP_CHAR.values()
     )
     return df.with_columns(
@@ -10037,17 +10029,6 @@ def _mp_world_compute_composite_issue(world_data: pl.DataFrame) -> pl.DataFrame:
     return _mp_world_lag_char(world_data, -col("eqnpo_12m"), 5, "composite_issue")
 
 
-def _mp_world_compute_stock_issue(world_data: pl.DataFrame) -> pl.DataFrame:
-    """SY net stock issuance(t) = log 12m split-adjusted share growth through
-    t-1 = log(1 + chcsho_12m(t-1)) — the same jkp characteristic (and null->0
-    'no issuance' fill) the DHS NS char uses. Month-t share counts are not
-    observable at formation, hence the 1-month lag."""
-    lc = pl.when((1 + col("chcsho_12m")) > 0).then((1 + col("chcsho_12m")).log())
-    return _mp_world_lag_char(world_data, lc.otherwise(None), 1, "stock_issue").with_columns(
-        stock_issue=col("stock_issue").fill_null(0.0)
-    )
-
-
 def _mp_world_annual_char(
     world_data: pl.DataFrame, jkp_interim_dir: Path, char: str, out: str
 ) -> pl.DataFrame:
@@ -10087,7 +10068,7 @@ def _mp_world_build_anomalies_panel(
         )
     anomalies["MOMENTUM"] = _mp_world_compute_momentum(world_data)
     anomalies["COMPOSITE_ISSUE"] = _mp_world_compute_composite_issue(world_data)
-    anomalies["STOCK_ISSUE"] = _mp_world_compute_stock_issue(world_data)
+    anomalies["STOCK_ISSUE"] = anomalies["STOCK_ISSUE"].with_columns(col("stock_issue").log1p())
     return anomalies
 
 
@@ -10822,6 +10803,8 @@ def acc_chars_list():
         "dbnetis_at",
         "dltnetis_at",
         "dstnetis_at",
+        # Shares Outstanding Growth (Stambaugh-Yuan net stock issues)
+        "csho_c_gr1",
         # Equity Payout
         "eqnpo_at",
         "eqbb_at",
