@@ -81,6 +81,7 @@ from .config import (
     MP_OSCORE_BETAS,
     MP_PERF_PCT_COLS,
     MP_POSITIVE_ANOMALIES,
+    MP_ROA_QTR_SCALE,
     MP_START_FACTOR_EOM,
     MP_WORLD_JKP_CHAR,
     US_EXCNTRY,
@@ -6370,7 +6371,8 @@ def add_profit_scaled_by_lagged_vars(df):
         Profitability scaled by prior-period assets/equity (lag-12).
 
     Steps:
-        1) Compute op_atl1, gp_atl1, ope_bel1, cop_atl1 using safe_div mode 4 (lagged den>0).
+        1) Compute op_atl1, gp_atl1, ope_bel1, cop_atl1, ni_atl1 using safe_div mode 4 (lagged
+           den>0).
 
     Output:
         DataFrame with lag-scaled profitability ratios.
@@ -6381,6 +6383,7 @@ def add_profit_scaled_by_lagged_vars(df):
             safe_div("gp_x", "at_x", "gp_atl1", 4),
             safe_div("ope_x", "be_x", "ope_bel1", 4),
             safe_div("cop_x", "at_x", "cop_atl1", 4),
+            safe_div("ni_x", "at_x", "ni_atl1", 4),
         ]
     )
     return df
@@ -8729,6 +8732,98 @@ def _mp_compute_roa(
     return out
 
 
+def _mp_us_firm_months(jkp_interim_dir: Path) -> pl.LazyFrame:
+    """[gvkey, eom, us]: whether the firm's primary security in world_msf is US that month."""
+    return (
+        pl.scan_parquet(jkp_interim_dir / "world_msf.parquet")
+        .filter((col("primary_sec") == 1) & col("gvkey").is_not_null())
+        .group_by(col("gvkey").cast(pl.Utf8), "eom")
+        .agg(us=(col("excntry") == US_EXCNTRY).any())
+    )
+
+
+def _mp_announcement_windows(
+    reports: pl.LazyFrame, values: list[str], jkp_interim_dir: Path, raw_dir: Path
+) -> pl.DataFrame:
+    """
+    Description:
+        Stambaugh and Yuan's announcement timing for reports [gvkey, datadate, eom (month of
+        datadate), us, quarterly, *values], one row per (gvkey, datadate): the months each
+        report sorts, with a flag for months past its staleness cap. eom is the month whose
+        return the report sorts.
+    Steps:
+        1) Announcement date: US, Compustat rdq (acc_std_qtr); elsewhere the earliest IBES
+           anndats with a period end in the month of datadate (_ibes_gvkey_announcements).
+           Missing, or not after datadate: the end of the MP_DISTRESS_RDQ_FALLBACK_M-th month
+           after datadate (SY).
+        2) Window: from the month after the announcement month until the month before the
+           firm's next report becomes usable; the firm's last report until the end of the
+           calendar quarter after its first month (SY). Of reports first usable in the same
+           month, the latest datadate is kept.
+        3) stale: the month is more than the firm's reporting interval plus
+           MP_DISTRESS_CAP_EXTRA_M months after datadate, the interval being the months since
+           the firm's previous report, at most 12 (first report: 3 if quarterly, 12 if annual).
+    Output:
+        DataFrame [gvkey, eom, *values, stale].
+    """
+    rdq = (
+        pl.scan_parquet(jkp_interim_dir / "acc_std_qtr.parquet")
+        .filter(col("source").is_not_null() & col("rdq").is_not_null())
+        .group_by(col("gvkey").cast(pl.Utf8), "datadate")
+        .agg(col("rdq").min())
+    )
+    ibes = (
+        _ibes_gvkey_announcements(raw_dir, 1900, 2100)
+        .with_columns(eom=col("datadate").dt.month_end())
+        .sort("gvkey", "eom", "rdq", "gate")
+        .unique(["gvkey", "eom"], keep="first", maintain_order=True)
+        .select("gvkey", "eom", ibes_rdq="rdq")
+        if (raw_dir / "ibes_actu_epsint.parquet").exists()
+        else pl.LazyFrame(schema={"gvkey": pl.Utf8, "eom": pl.Date, "ibes_rdq": pl.Date})
+    )
+    ann = pl.when(col("us")).then(col("rdq")).otherwise(col("ibes_rdq"))
+    interval = _mp_month_diff(col("datadate"), col("datadate").shift(1).over("gvkey"))
+    return (
+        reports.join(rdq, on=["gvkey", "datadate"], how="left", maintain_order="left")
+        .join(ibes, on=["gvkey", "eom"], how="left", maintain_order="left")
+        .with_columns(
+            start=_mp_offset_months(
+                pl.when(ann > col("datadate"))
+                .then(ann)
+                .otherwise(_mp_offset_months("datadate", MP_DISTRESS_RDQ_FALLBACK_M)),
+                1,
+            ),
+            cap=_mp_offset_months(
+                "datadate",
+                pl.coalesce(
+                    interval.clip(upper_bound=12), pl.when(col("quarterly")).then(3).otherwise(12)
+                )
+                + MP_DISTRESS_CAP_EXTRA_M,
+            ),
+        )
+        .sort("gvkey", "start", "datadate")
+        .unique(["gvkey", "start"], keep="last", maintain_order=True)
+        .with_columns(
+            last=_mp_offset_months(
+                pl.coalesce(col("start").shift(-1).over("gvkey"), _mp_offset_qtrs_end("start", 1)),
+                -1,
+            )
+        )
+        .filter(col("last") >= col("start"))
+        .select(
+            "gvkey",
+            "cap",
+            *values,
+            eom=pl.date_ranges(col("start").dt.month_start(), col("last").dt.month_start(), "1mo"),
+        )
+        .explode("eom")
+        .with_columns(col("eom").dt.month_end())
+        .with_columns(stale=col("eom") > col("cap"))
+        .drop("cap")
+        .collect()
+    )
+
+
 def _mp_distress_acc_panel(jkp_interim_dir: Path, raw_dir: Path) -> pl.DataFrame:
     """
     Description:
@@ -8777,30 +8872,7 @@ def _mp_distress_acc_panel(jkp_interim_dir: Path, raw_dir: Path) -> pl.DataFrame
             )
         )
 
-    us = (
-        pl.scan_parquet(jkp_interim_dir / "world_msf.parquet")
-        .filter((col("primary_sec") == 1) & col("gvkey").is_not_null())
-        .group_by(col("gvkey").cast(pl.Utf8), "eom")
-        .agg(us=(col("excntry") == US_EXCNTRY).any())
-    )
-    rdq = (
-        pl.scan_parquet(jkp_interim_dir / "acc_std_qtr.parquet")
-        .filter(col("source").is_not_null() & col("rdq").is_not_null())
-        .group_by(col("gvkey").cast(pl.Utf8), "datadate")
-        .agg(col("rdq").min())
-    )
-    ibes = (
-        _ibes_gvkey_announcements(raw_dir, 1900, 2100)
-        .with_columns(eom=col("datadate").dt.month_end())
-        .sort("gvkey", "eom", "rdq", "gate")
-        .unique(["gvkey", "eom"], keep="first", maintain_order=True)
-        .select("gvkey", "eom", ibes_rdq="rdq")
-        if (raw_dir / "ibes_actu_epsint.parquet").exists()
-        else pl.LazyFrame(schema={"gvkey": pl.Utf8, "eom": pl.Date, "ibes_rdq": pl.Date})
-    )
-    ann = pl.when(col("us")).then(col("rdq")).otherwise(col("ibes_rdq"))
-    interval = _mp_month_diff(col("datadate"), col("datadate").shift(1).over("gvkey"))
-    return (
+    reports = (
         pl.concat(
             [
                 per_report("qchars_world.parquet", "_qitem", True),
@@ -8808,48 +8880,12 @@ def _mp_distress_acc_panel(jkp_interim_dir: Path, raw_dir: Path) -> pl.DataFrame
             ]
         )
         .with_columns(eom=col("datadate").dt.month_end())
-        .join(us, on=["gvkey", "eom"], how="left")
+        .join(_mp_us_firm_months(jkp_interim_dir), on=["gvkey", "eom"], how="left")
         .filter(col("quarterly") | ~col("us").fill_null(False))
         .sort("gvkey", "datadate", "has_data", "quarterly", descending=[False, False, True, True])
         .unique(["gvkey", "datadate"], keep="first", maintain_order=True)
-        .join(rdq, on=["gvkey", "datadate"], how="left", maintain_order="left")
-        .join(ibes, on=["gvkey", "eom"], how="left", maintain_order="left")
-        .with_columns(
-            start=_mp_offset_months(
-                pl.when(ann > col("datadate"))
-                .then(ann)
-                .otherwise(_mp_offset_months("datadate", MP_DISTRESS_RDQ_FALLBACK_M)),
-                1,
-            ),
-            cap=_mp_offset_months(
-                "datadate",
-                pl.coalesce(
-                    interval.clip(upper_bound=12), pl.when(col("quarterly")).then(3).otherwise(12)
-                )
-                + MP_DISTRESS_CAP_EXTRA_M,
-            ),
-        )
-        .sort("gvkey", "start", "datadate")
-        .unique(["gvkey", "start"], keep="last", maintain_order=True)
-        .with_columns(
-            last=_mp_offset_months(
-                pl.coalesce(col("start").shift(-1).over("gvkey"), _mp_offset_qtrs_end("start", 1)),
-                -1,
-            )
-        )
-        .filter(col("last") >= col("start"))
-        .select(
-            "gvkey",
-            "cap",
-            *names.values(),
-            eom=pl.date_ranges(col("start").dt.month_start(), col("last").dt.month_start(), "1mo"),
-        )
-        .explode("eom")
-        .with_columns(col("eom").dt.month_end())
-        .with_columns(stale=col("eom") > col("cap"))
-        .drop("cap")
-        .collect()
     )
+    return _mp_announcement_windows(reports, list(names.values()), jkp_interim_dir, raw_dir)
 
 
 def _mp_distress_scores(jkp_interim_dir: Path, raw_dir: Path) -> pl.DataFrame:
@@ -9796,11 +9832,48 @@ def _mp_world_annual_char(
     )
 
 
+def _mp_world_roa(world_data: pl.DataFrame, jkp_interim_dir: Path, raw_dir: Path) -> pl.DataFrame:
+    """(eom, id, excntry, roa) ex US: jkp's quarterly niq_at times MP_ROA_QTR_SCALE, on the
+    announcement timing of the DISTRESS accounting inputs (_mp_announcement_windows; stale
+    months dropped, and a newer quarter without niq_at ends the previous one); where no
+    quarterly value is live, jkp's annual ni_atl1 on SY's annual timing
+    (_mp_world_annual_char). Both divide by total assets at the start of the period."""
+    panel = world_data.lazy().select("id", "excntry", "eom", col("gvkey").cast(pl.Utf8))
+    reports = (
+        pl.scan_parquet(jkp_interim_dir / "qchars_world.parquet")
+        .select(
+            col("gvkey").cast(pl.Utf8),
+            "datadate",
+            "public_date",
+            roa=col("niq_at_qitem") * MP_ROA_QTR_SCALE,
+        )
+        .join(panel.select("gvkey").unique(), on="gvkey", how="semi")
+        .sort("gvkey", "datadate", "public_date")
+        .unique(["gvkey", "datadate"], keep="first", maintain_order=True)
+        .drop("public_date")
+        .with_columns(eom=col("datadate").dt.month_end(), quarterly=pl.lit(True))
+        .join(_mp_us_firm_months(jkp_interim_dir), on=["gvkey", "eom"], how="left")
+    )
+    quarterly = _mp_announcement_windows(reports, ["roa"], jkp_interim_dir, raw_dir).filter(
+        ~col("stale")
+    )
+    annual = _mp_world_annual_char(world_data, jkp_interim_dir, "ni_atl1", "roa_annual")
+    return (
+        panel.join(quarterly.lazy().select("gvkey", "eom", "roa"), on=["gvkey", "eom"], how="left")
+        .join(annual.lazy().select("id", "eom", "roa_annual"), on=["id", "eom"], how="left")
+        .select("eom", "id", "excntry", roa=pl.coalesce("roa", "roa_annual"))
+        .filter(col("roa").is_not_null())
+        .sort("id", "eom")
+        .collect()
+    )
+
+
 def _mp_world_build_anomalies_panel(
-    world_data: pl.DataFrame, jkp_interim_dir: Path
+    world_data: pl.DataFrame, jkp_interim_dir: Path, raw_dir: Path
 ) -> dict[str, pl.DataFrame]:
     """Assemble per-anomaly (id, eom, excntry, value) frames into a unified panel."""
     anomalies = _mp_world_compute_jkp_anomalies(world_data)
+    anomalies["ROA"] = _mp_world_roa(world_data, jkp_interim_dir, raw_dir)
     for sy_name, jkp_col in MP_ANNUAL_JKP_CHAR.items():
         anomalies[sy_name] = _mp_world_annual_char(
             world_data, jkp_interim_dir, jkp_col, sy_name.lower()
@@ -9821,6 +9894,7 @@ def _mp_world_build_anomalies_panel(
 
 def _mp_world_outside_anomalies(
     interim_dir: Path,
+    raw_dir: Path,
     world_data: pl.DataFrame,
     start_dt: date = date(1963, 1, 1),
 ) -> dict[str, pl.DataFrame]:
@@ -9839,7 +9913,7 @@ def _mp_world_outside_anomalies(
     ids = outside_keys.select("id").unique()
     data = _mp_world_load_world_data(interim_dir, start_dt, ids=ids)
     out = {}
-    for anom, a in _mp_world_build_anomalies_panel(data, interim_dir).items():
+    for anom, a in _mp_world_build_anomalies_panel(data, interim_dir, raw_dir).items():
         val_col = [c for c in a.columns if c not in ("id", "excntry", "eom")][0]
         out[anom] = (
             a.select("id", "excntry", "eom", col(val_col).alias("rank_var"))
@@ -10009,8 +10083,8 @@ def gen_mispricing_data(
         _mp_distress_scores(interim_dir, raw_dir).write_parquet(interim_dir / "mp_distress.parquet")
         _mp_compute_anomalies(mp_con, raw_dir, interim_dir, interim_dir)
         us_outside = _mp_us_outside_anomalies(mp_con, raw_dir, interim_dir)
-        world_anomalies = _mp_world_build_anomalies_panel(world_data, interim_dir)
-        world_outside = _mp_world_outside_anomalies(interim_dir, world_data)
+        world_anomalies = _mp_world_build_anomalies_panel(world_data, interim_dir, raw_dir)
+        world_outside = _mp_world_outside_anomalies(interim_dir, raw_dir, world_data)
 
         # 4. Per-stock panels, 2x3 double-sort legs, SMB panels. Screened-out
         # stocks are placed into the ranked samples' breakpoints for the published
@@ -10698,6 +10772,7 @@ def acc_chars_list():
         "gp_atl1",
         "ope_bel1",
         "cop_atl1",
+        "ni_atl1",
         "at_be",
         "ocfq_saleq_std",
         "aliq_at",

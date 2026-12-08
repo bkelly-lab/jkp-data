@@ -68,6 +68,7 @@ from jkp.data.aux_functions import (
     _mp_world_load_world_data,
     _mp_world_monthly_lagged_me_panel,
     _mp_world_percentile_rank_anomalies,
+    _mp_world_roa,
 )
 from jkp.data.config import (
     MP_ANOMALY_LIST,
@@ -1069,6 +1070,44 @@ class TestRoaFormula:
         permno's previous quarterly row is December 2010, 9 months back."""
         vals = self._run(tmp_path)
         assert vals[_eom(2011, 11)] is None and vals[_eom(2012, 1)] is None
+
+
+class TestWorldRoa:
+    """Ex-US ROA: quarterly niq_at x 4 on the DISTRESS announcement timing, the annual
+    ni_atl1 on SY's annual timing where no quarterly value is live."""
+
+    def test_quarterly_wins_and_annual_fills(self, tmp_path):
+        g = "000100"
+        months = [_eom(y, m) for y in (2010, 2011, 2012) for m in range(1, 13)]
+        world = pl.DataFrame(
+            {"id": [1] * len(months), "excntry": ["JPN"] * len(months), "eom": months}
+        ).with_columns(gvkey=pl.lit(g))
+        pl.DataFrame(
+            {
+                "gvkey": [g],
+                "datadate": [date(2011, 3, 31)],
+                "public_date": [_eom(2011, 7)],
+                "niq_at_qitem": [0.01],
+            }
+        ).write_parquet(tmp_path / "qchars_world.parquet")
+        pl.DataFrame(
+            {"gvkey": [g], "datadate": [date(2010, 12, 31)], "ni_atl1": [0.05]}
+        ).write_parquet(tmp_path / "achars_world.parquet")
+        pl.DataFrame(
+            {"gvkey": [g], "datadate": [date(2011, 3, 31)], "source": ["GLOBAL"], "rdq": [None]},
+            schema_overrides={"rdq": pl.Date},
+        ).write_parquet(tmp_path / "acc_std_qtr.parquet")
+        world.select("eom", "gvkey", "excntry", primary_sec=pl.lit(1)).write_parquet(
+            tmp_path / "world_msf.parquet"
+        )
+        out = _mp_world_roa(world, tmp_path, tmp_path)
+        vals = dict(zip(out["eom"], out["roa"], strict=True))
+        # annual report (Dec 2010): months 5-16; quarterly (Mar 2011, no IBES date): from the
+        # month after datadate + 3 months, stale after its interval (3) + 3 months
+        assert [vals.get(_eom(2011, m)) for m in (5, 6)] == [0.05, 0.05]
+        np.testing.assert_allclose([vals[_eom(2011, m)] for m in (7, 8, 9)], [0.04] * 3)
+        assert [vals.get(_eom(2011, m)) for m in (10, 11)] == [0.05, 0.05]
+        assert vals.get(_eom(2012, 4)) == 0.05 and _eom(2012, 5) not in vals
 
 
 # ===========================================================================

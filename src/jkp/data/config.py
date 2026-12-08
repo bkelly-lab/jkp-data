@@ -392,8 +392,11 @@ MP_CHS_DECAY = 2.0 ** (-1.0 / 3.0)
 # (those anomalies bucketed descending so "bigger pct = more overpriced").
 MP_WORLD_JKP_CHAR = {
     "OSCORE": "o_score",  # higher O -> overpriced (asc)
-    "ROA": "niq_at",  # higher ROA -> underpriced; flip -> descending
 }
+
+# Ex-US ROA (_mp_world_roa): jkp's quarterly niq_at times MP_ROA_QTR_SCALE, to the annual scale
+# of the fallback, jkp's annual ni_atl1, used where no quarterly value is live.
+MP_ROA_QTR_SCALE = 4
 
 # SY anomalies taken from jkp's annual characteristics (achars_world) in the US and ex
 # US alike, on SY's annual timing: a report sorts the returns of months MP_LAG_M + 1 to
