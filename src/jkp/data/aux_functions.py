@@ -40,6 +40,7 @@ from .config import (
     ABR_MIN_DAYS,
     ABR_REGULAR_DAY_SHARE,
     ABR_WINDOW,
+    ANNOUNCEMENT_MAX_LAG_MONTHS,
     BE_DEFERRED_TAX_END_YEAR,
     CALENDAR_RUN_MAX_GAP_DAYS,
     CMP_MIN_STD,
@@ -10102,9 +10103,10 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
           breakpoint pool needs both (build_ff_firm_panel), HXZ's only bp_pool.
           last_day_prc, false on a monthly row priced before the month's last
           trading day, keeps the row out of portfolio formation
-          (build_ff_firm_panel). active_rw, CIZ's trading status active (A) and
-          regular-way trading (RW) at the start or end of the period, is HXZ's
-          listing condition (build_hxz_panel); FF doesn't use it. ret_lag_dif is the world
+          (build_ff_firm_panel). active_rw, monthly only (true on daily rows), is
+          CIZ's trading status active (A) and regular-way trading (RW) at the
+          row's own month end, HXZ's listing condition at formation
+          (build_hxz_panel); FF doesn't use it. ret_lag_dif is the world
           file's, as in every country: JKP sets it to 1 on every CRSP row, so the
           gap rule never nulls a US return.
         - Elsewhere: JKP's main sample (common stock, main observation, primary
@@ -10161,7 +10163,9 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
             last_day_prc=(
                 pl.col("mthprcdt").cast(pl.Date) == pl.col("mthcaldt").cast(pl.Date)
             ).fill_null(False),
-            active_rw=(pl.col("tradingstatusflg") == "A") & (pl.col("conditionaltype") == "RW"),
+            active_rw=(
+                (pl.col("tradingstatusflg") == "A") & (pl.col("conditionaltype") == "RW")
+            ).fill_null(False),
         )
     else:
         world = pl.scan_parquet(paths.interim_dir / "world_dsf.parquet")
@@ -10186,7 +10190,7 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
             caldt=pl.col("dlycaldt").cast(pl.Date),
             date=pl.col("dlycaldt").cast(pl.Date),
             last_day_prc=pl.lit(True),
-            active_rw=(pl.col("tradingstatusflg") == "A") & (pl.col("conditionaltype") == "RW"),
+            active_rw=pl.lit(True),
         )
     us = (
         us.filter(pl.col("source_crsp") == 1)
@@ -10195,11 +10199,9 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
         .pipe(_add_ff_contiguous, freq, ["permno"])
         .with_columns(w_cls=pl.when("contiguous").then(pl.col("me").shift(1).over("permno")))
         .join(
-            raw.with_columns(
-                active_rw=in_sample_at_period_start_or_end(pl.col("active_rw"), freq, "permno")
-            )
-            .filter(in_sample_at_period_start_or_end(pl.col("usincflg") == "Y", freq, "permno"))
-            .pipe(_add_ff_us_bp_screen, paths),
+            raw.filter(
+                in_sample_at_period_start_or_end(pl.col("usincflg") == "Y", freq, "permno")
+            ).pipe(_add_ff_us_bp_screen, paths),
             on=["permno", "date"],
             how="inner",
         )
@@ -10375,7 +10377,7 @@ def build_ff_daily_holdings(
         - "prior_day_me" (Hou, Xue and Zhang): the holding's ME at the end of the
           previous trading day (world_dsf me); on the month's first trading day,
           or before the holding has a daily ME that month, the monthly weight. A
-          day without an ME keeps the last one.
+          day without a positive ME keeps the last one.
         The returns are the security's world_dsf rows, whatever its daily
         flags: the monthly holdings already decide what is held, and a US class kept
         on its previous month's flags (in_sample_at_period_start_or_end) earns its
@@ -10447,7 +10449,12 @@ def build_ff_daily_holdings(
     w = (
         pl.col("w_month") * (1.0 + pl.col("ret")).cum_prod().shift(1).over(**over).fill_null(1.0)
         if weight == "grown"
-        else pl.col("me").forward_fill().shift(1).over(**over).fill_null(pl.col("w_month"))
+        else pl.when(pl.col("me") > 0)
+        .then(pl.col("me"))
+        .forward_fill()
+        .shift(1)
+        .over(**over)
+        .fill_null(pl.col("w_month"))
     )
     return (
         held.join(days, on=["excntry", "eom"])
@@ -10472,7 +10479,9 @@ def load_jkp_annual_accounting(paths: DataPaths) -> pl.DataFrame:
         data library now adds minority interest; we follow the data library.
     Steps:
         1) acc_std_ann report rows: be_x and op = ope_x / (be_x + MI), null when
-           be_x is (BE <= 0), with MI = coalesce(mibt, mib + mibn) and missing parts 0.
+           be_x is (BE <= 0) or be_x + MI <= 0, with MI = coalesce(mibt, mib + mibn)
+           and missing parts 0. A negative denominator would flip OP's sign, so a
+           loss-making firm would sort as robust.
            Since 2009 Compustat splits minority interest into redeemable (mib) and
            non-redeemable (mibn) parts, with mibt = mib + mibn; before 2009 mib is
            the total.
@@ -10497,7 +10506,7 @@ def load_jkp_annual_accounting(paths: DataPaths) -> pl.DataFrame:
             "gvkey",
             "datadate",
             "be_x",
-            op=safe_div(pl.col("ope_x"), pl.col("be_x") + mi, "op"),
+            op=safe_div(pl.col("ope_x"), pl.col("be_x") + mi, "op", mode=3),
         )
         .join(at_gr1, on=["gvkey", "datadate"], how="left")
         .collect()
@@ -10546,6 +10555,7 @@ def link_accounting_to_securities(
     comp: pl.DataFrame,
     *,
     dff_path: Path | None = None,
+    announced: pl.LazyFrame | None = None,
 ) -> pl.DataFrame:
     """
     Description:
@@ -10565,6 +10575,10 @@ def link_accounting_to_securities(
            month: a link that ended or moved between the fiscal year-end and June.
         5) With dff_path, union DFF BE (add_dff_book_equity) into the US CRSP records,
            to extend coverage to 1926; other records pass through.
+        6) With announced (_report_announcements), outside the US (every security
+           not from CRSP) a fiscal year y-1 record announced after June y is not
+           known at the June y sort and drops, as if the report were missing; a
+           record without an announcement date counts as known.
     Output:
         Eager [gvkey, id, year, datadate, be, op, inv]; id is the security, the
         permno for CRSP.
@@ -10630,7 +10644,24 @@ def link_accounting_to_securities(
     us = linked.filter("crsp").drop("crsp")
     if dff_path is not None:
         us = add_dff_book_equity(us, dff_path)
-    return pl.concat([us, linked.filter(~pl.col("crsp")).drop("crsp")], how="vertical_relaxed")
+    ex_us = linked.filter(~pl.col("crsp")).drop("crsp")
+    if announced is not None:
+        ex_us = (
+            ex_us.lazy()
+            .join(
+                announced,
+                left_on=["gvkey", pl.col("datadate").dt.month_end()],
+                right_on=["gvkey", "fye"],
+                how="left",
+            )
+            .filter(
+                pl.col("announced").is_null()
+                | (pl.col("announced") <= pl.date(pl.col("year") + 1, 6, 30))
+            )
+            .select(ex_us.columns)
+            .collect()
+        )
+    return pl.concat([us, ex_us], how="vertical_relaxed")
 
 
 def load_dff_be(path: Path) -> pl.DataFrame:
@@ -10739,7 +10770,8 @@ def compute_ff_annual_characteristics(paths: DataPaths, panel: pl.DataFrame) -> 
         table. A US CRSP security's records belong to its company, the permco in
         world_msf, so every share class of a company carries the company's values.
     Steps:
-        1) Fiscal year y-1 records (link_accounting_to_securities on select_ff_fiscal_records),
+        1) Fiscal year y-1 records (link_accounting_to_securities on select_ff_fiscal_records;
+           outside the US without the reports announced after June y),
            mapped to the unit (the permco for a CRSP security, else the security; a
            security not in world_msf has no unit and drops). A unit-year with several
            records keeps the Compustat record (one with BE, then the latest fiscal
@@ -10768,7 +10800,9 @@ def compute_ff_annual_characteristics(paths: DataPaths, panel: pl.DataFrame) -> 
         .unique()
     )
     records = (
-        link_accounting_to_securities(paths, comp, dff_path=get_dff_be_path())
+        link_accounting_to_securities(
+            paths, comp, dff_path=get_dff_be_path(), announced=_report_announcements(paths)
+        )
         .lazy()
         .rename({"id": "security"})
         .join(unit, on="security", how="inner")
@@ -10816,7 +10850,8 @@ def ff_sort_definitions() -> dict[str, tuple[str, list[str], pl.Expr]]:
         - B/M: positive beme and June ME; beme needs December t-1 ME, which only a
           unit in the FF universe that December has.
         - OP and INV: positive June and December t-1 ME (French requires both for all
-          four FF5 sorts); OP also needs positive BE.
+          four FF5 sorts); OP also needs positive BE and positive BE plus minority
+          interest.
         - Momentum: the 2-12 signal and positive ME (ME at t-1 in the momentum frame,
           compute_ff_momentum_signal).
     Steps:
@@ -11654,6 +11689,36 @@ def announcement_return(paths: DataPaths) -> None:
     )
 
 
+def _report_announcements(paths: DataPaths) -> pl.LazyFrame:
+    """
+    Description:
+        When each annual or interim report was first announced, from
+        announcement_dates: the earliest date, from any source or periodicity, for
+        the gvkey's period ending in the fiscal year-end month, after that month-end
+        and at most ANNOUNCEMENT_MAX_LAG_MONTHS after it. Later dates are mostly
+        recorded late, so a report with only such dates counts as having no date.
+    Steps:
+        1) announcement_dates rows with rdq after the period's month-end and in or
+           before the month ANNOUNCEMENT_MAX_LAG_MONTHS after it.
+        2) Per (gvkey, fiscal year-end month) the earliest rdq, as its month-end.
+    Output:
+        Lazy [gvkey, fye, announced]; fye and announced are month-ends.
+    """
+    fye = pl.col("datadate").dt.month_end()
+    return (
+        pl.scan_parquet(paths.interim_dir / "announcement_dates.parquet")
+        .filter(
+            (pl.col("rdq") > fye)
+            & (
+                pl.col("rdq").dt.month_end()
+                <= fye.dt.offset_by(f"{ANNOUNCEMENT_MAX_LAG_MONTHS}mo").dt.month_end()
+            )
+        )
+        .group_by("gvkey", fye=fye)
+        .agg(announced=pl.col("rdq").dt.month_end().min())
+    )
+
+
 def compute_hxz_us_quarterly_roe(paths: DataPaths) -> pl.DataFrame:
     """
     Description:
@@ -11742,9 +11807,11 @@ def compute_hxz_annual_characteristics(paths: DataPaths) -> pl.DataFrame:
         FF builder's: JKP's fiscal records (select_ff_fiscal_records; I/A is
         at_gr1, BE is be_x, null when BE <= 0),
         linked through the gvkey on the security's June-y world_msf row
-        (link_accounting_to_securities), without the DFF splice.
+        (link_accounting_to_securities), without the DFF splice and, as in FF,
+        without the reports outside the US announced after the June sort.
     Steps:
-        1) Fiscal records linked to securities.
+        1) Fiscal records linked to securities; outside the US, a fiscal year y-1
+           record announced after June y drops (_report_announcements).
         2) A CRSP security's I/A also needs a world_msf row at the previous fiscal
            year-end: a lag from before the security traded, such as a pre-IPO year,
            is no lag. This is a stricter version of the FF link, which needs the
@@ -11768,7 +11835,9 @@ def compute_hxz_annual_characteristics(paths: DataPaths) -> pl.DataFrame:
         "id", "firm", port_year=pl.col("eom").dt.year()
     )
     records = link_accounting_to_securities(
-        paths, select_ff_fiscal_records(load_jkp_annual_accounting(paths))
+        paths,
+        select_ff_fiscal_records(load_jkp_annual_accounting(paths)),
+        announced=_report_announcements(paths),
     )
     return (
         records.with_columns(
@@ -11807,12 +11876,13 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
            values: null without a report exactly 12 months earlier, e.g. after a gap
            year or a fiscal year-end change. acc_std_ann is in USD, each record at
            the FX rate of its own datadate. Usable from the month after its
-           announcement to HXZ_ROW_ROE_MAX_LAG_MONTHS after it; an announcement more
-           than HXZ_ROW_ROE_MAX_LAG_MONTHS after the fiscal year-end gives no Roe.
-           The announcement is the earliest date in announcement_dates (any source
-           or periodicity) for the gvkey's period ending in the fiscal year-end
-           month, after that month-end; without one, Roe counts as announced in the
-           month before HXZ_ROW_ROE_FALLBACK_LAG_MONTHS after the fiscal year-end.
+           announcement to HXZ_ROW_ROE_MAX_LAG_MONTHS after it. The announcement is
+           _report_announcements': the earliest date in announcement_dates (any
+           source or periodicity) for the gvkey's period ending in the fiscal
+           year-end month, after that month-end and at most
+           ANNOUNCEMENT_MAX_LAG_MONTHS after it; without one, Roe counts as
+           announced in the month before HXZ_ROW_ROE_FALLBACK_LAG_MONTHS after the
+           fiscal year-end.
         3) Each report over its window; per (gvkey, US or not, month) the latest
            fiscal period wins, even with a null Roe, as in JKP, where the newest
            report replaces the previous one: the month then has no Roe.
@@ -11825,12 +11895,7 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
         Eager [id, eom, roe], sorted by (id, eom).
     """
     fye = pl.col("datadate").dt.month_end()
-    announced = (
-        pl.scan_parquet(paths.interim_dir / "announcement_dates.parquet")
-        .filter(pl.col("rdq") > fye)
-        .group_by("gvkey", fye=fye)
-        .agg(announced=pl.col("rdq").dt.month_end().min())
-    )
+    announced = _report_announcements(paths)
     row = (
         pl.scan_parquet(paths.interim_dir / "acc_std_ann.parquet")
         .sort(["gvkey", "curcd", "datadate"])
@@ -11853,10 +11918,7 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
             "roe",
             us=pl.lit(False),
             first=pl.col("announced").dt.offset_by("1mo"),
-            last=pl.when(
-                pl.col("announced")
-                <= fye.dt.offset_by(f"{HXZ_ROW_ROE_MAX_LAG_MONTHS}mo").dt.month_end()
-            ).then(pl.col("announced").dt.offset_by(f"{HXZ_ROW_ROE_MAX_LAG_MONTHS}mo")),
+            last=pl.col("announced").dt.offset_by(f"{HXZ_ROW_ROE_MAX_LAG_MONTHS}mo"),
         )
     )
     us = (
@@ -11923,13 +11985,15 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
         breakpoint pool (bp_pool) is the FF universe's: NYSE in the US, size_grp
         small, large or mega elsewhere.
     Steps:
-        1) load_ff_universe, US rows with an active, regular-way listing
-           (active_rw), as Hou, Xue and Zhang define exchange listings; id = the
-           security (sec).
+        1) load_ff_universe; id = the security (sec).
         2) A return spanning a gap (ret_lag_dif over one month) is null. US: ME is
            null unless CRSP's price is from the month's last trading day (the
            universe's last_day_prc), as Hou, Xue and Zhang set such a price to
-           missing.
+           missing; and ME is null and the row leaves the breakpoint pool unless
+           the listing is active and regular-way at the month end (active_rw), as
+           Hou, Xue and Zhang define exchange listings. Either way the stock is not
+           formed on that month, so it is not held the next, while the row's own
+           return still counts when it was held.
         3) me_lag1, the weight, and pool_lag1, the Roe sort's breakpoint pool: the
            security's ME and bp_pool in the previous calendar month, when the Roe
            sort is formed; null when it has no row there. A row without ME stays, in
@@ -11947,8 +12011,10 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
     lag_ok = pl.col("date").shift(1).over("sec") == previous_month
     panel = (
         load_ff_universe(paths, "monthly")
-        .filter("active_rw")
-        .with_columns(me=pl.when("last_day_prc").then(pl.col("me")))
+        .with_columns(
+            me=pl.when(pl.col("last_day_prc") & pl.col("active_rw")).then(pl.col("me")),
+            bp_pool=pl.col("bp_pool") & pl.col("active_rw"),
+        )
         .sort("sec", "date")
         .select(
             "excntry",

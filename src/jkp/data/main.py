@@ -143,12 +143,12 @@ def run_pipeline(
         interim / "acc_chars_world.parquet",
         interim / "world_data_prelim.parquet",
     )
+    announcement_dates(paths)
     gen_ff_data(
         paths,
         interim / "ff_factors_monthly.parquet",
         interim / "ff_factors_daily.parquet",
     )
-    announcement_dates(paths)
     announcement_return(paths)
     gen_hxz_data(
         paths,

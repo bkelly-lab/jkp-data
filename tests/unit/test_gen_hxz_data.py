@@ -151,8 +151,12 @@ def _write_msf(test_paths, rows: list[tuple[str, int, str | None, int, int | Non
 
 
 def _write_accounting(test_paths, rows: list[tuple[str, date, float, float]], at_gr1) -> None:
-    """acc_std_ann reports (gvkey, datadate, be_x, ni_x) on its monthly grid, and
-    achars_world at_gr1 per (gvkey, datadate)."""
+    """acc_std_ann reports (gvkey, datadate, be_x, ni_x) on its monthly grid,
+    achars_world at_gr1 per (gvkey, datadate), and an empty announcement_dates
+    (a test with announcement dates writes its own after this)."""
+    pl.DataFrame(
+        schema={"source": pl.Utf8, "gvkey": pl.Utf8, "datadate": pl.Date, "rdq": pl.Date}
+    ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
     _write_acc(test_paths.interim_dir / "acc_std_ann.parquet", rows)
     pl.DataFrame(
         {
@@ -554,8 +558,8 @@ class TestComputeHxzRoeByMonth:
         """Without a newer report, an announced ex-US Roe lasts 18 months after the
         announcement (g11: March 2019 -> April 2019 to September 2020); an undated one
         counts as announced 5 months after the fiscal year-end (g13: June 2019 to
-        November 2020); an announcement more than 18 months after the fiscal year-end
-        gives no Roe (g12: August 2020)."""
+        November 2020); so does one dated more than ANNOUNCEMENT_MAX_LAG_MONTHS after
+        the fiscal year-end (g12: August 2020, 20 months)."""
         lo, hi = date(2017, 12, 1), date(2021, 6, 1)
         _write_msf(test_paths, [("GBR", i, f"g{i}", 0, None, lo, hi) for i in (11, 12, 13)])
         d17, d18 = date(2017, 12, 31), date(2018, 12, 31)
@@ -584,7 +588,7 @@ class TestComputeHxzRoeByMonth:
 
         assert span(11) == (date(2019, 4, 30), date(2020, 9, 30))
         assert span(13) == (date(2019, 6, 30), date(2020, 11, 30))
-        assert roe.filter(pl.col("id") == 12).is_empty()
+        assert span(12) == span(13)
 
     @staticmethod
     def _row_roe_at_fallback_start(
@@ -708,26 +712,30 @@ class TestBuildHxzPanel:
         assert out["me"].to_list() == [10.0, None, 30.0, None, 5.0]
         assert out["me_lag1"].to_list() == [None, 10.0, None, None, None]
 
-    def test_us_needs_an_active_regular_way_listing(self, test_paths):
-        """Security 1 is halted at the end of February and March: February stays (active
-        at its start), March goes. Security 2 trades when-issued in January and February:
-        both go. Security 3 is suspended at the end of January only: January stays."""
+    def test_us_listing_is_checked_at_formation(self, test_paths):
+        """Security 1 is halted at the end of February: February has no ME and leaves
+        the breakpoint pool, so March (active again) has no lag and isn't formed on,
+        while February's own return stays. Security 2 trades when-issued at the end of
+        January only: January has no ME, February has no lag. All rows stay."""
         _write_panel_inputs(
             test_paths,
             [
-                {"id": 1, "eom": _JAN, "me": 10.0, **self._NYSE},
-                {"id": 1, "eom": _FEB, "me": 10.0, "tradingstatusflg": "H", **self._NYSE},
-                {"id": 1, "eom": date(2020, 3, 31), "me": 10.0, "tradingstatusflg": "H",
+                {"id": 1, "eom": _JAN, "me": 10.0, "ret": 0.01, **self._NYSE},
+                {"id": 1, "eom": _FEB, "me": 20.0, "ret": 0.02, "tradingstatusflg": "H",
                  **self._NYSE},
+                {"id": 1, "eom": date(2020, 3, 31), "me": 30.0, "ret": 0.03, **self._NYSE},
                 {"id": 2, "eom": _JAN, "me": 5.0, "conditionaltype": "WI", **self._NYSE},
-                {"id": 2, "eom": _FEB, "me": 5.0, "conditionaltype": "WI", **self._NYSE},
-                {"id": 3, "eom": _JAN, "me": 7.0, "tradingstatusflg": "S", **self._NYSE},
+                {"id": 2, "eom": _FEB, "me": 6.0, **self._NYSE},
             ],
         )  # fmt: skip
 
         out = build_hxz_panel(test_paths).sort("id", "date")
 
-        assert list(zip(out["id"], out["date"], strict=True)) == [(1, _JAN), (1, _FEB)]
+        assert out["me"].to_list() == [10.0, None, 30.0, None, 6.0]
+        assert out["bp_pool"].to_list() == [True, False, True, False, True]
+        assert out["me_lag1"].to_list() == [None, 10.0, None, None, None]
+        assert out["pool_lag1"].to_list() == [None, True, False, None, False]
+        assert out["ret"].to_list()[:3] == [0.01, 0.02, 0.03]
 
     def test_monthly_ret_is_null_when_it_spans_a_gap(self, test_paths):
         _write_panel_inputs(
