@@ -8673,38 +8673,21 @@ def _mp_compute_composite_issue(interim_dir: Path, jkp_interim_dir: Path) -> pl.
 def _mp_compute_roa(
     mp_con: duckdb.DuckDBPyConnection, interim_dir: Path, jkp_interim_dir: Path
 ) -> pl.DataFrame:
-    """ROA = jkp's ni_qtr over the previous quarter's total assets, from jkp's quarterly
-    standardized accounting (acc_std_qtr), on SY's quarterly rows and timing. The previous
-    row of the permno must report total assets (at, not jkp's at_x, which fills a missing at
-    from liabilities and equity), be nonzero and be less than 6 months back. Live from the
-    month after the quarter's announcement (rdq) until the next one. USD rows win a
-    currency tie."""
-    jkp = (
-        pl.scan_parquet(jkp_interim_dir / "acc_std_qtr.parquet")
-        .select("gvkey", "curcd", "datadate", "ni_qtr", "at")
-        .sort("gvkey", "datadate", col("curcd") != "USD")
+    """ROA = jkp's quarterly niq_at (qchars_world: ni_qtr over at_x 3 months earlier on jkp's
+    monthly grid) of each of SY's quarterly rows, live from the month after the quarter's
+    announcement (rdq) until the next one."""
+    niq = (
+        pl.scan_parquet(jkp_interim_dir / "qchars_world.parquet")
+        .filter(col("niq_at_qitem").is_not_null())
+        .sort("gvkey", "datadate", "public_date")
         .unique(["gvkey", "datadate"], keep="first", maintain_order=True)
-        .drop("curcd")
+        .select(col("gvkey").cast(pl.Utf8), "datadate", roa="niq_at_qitem")
         .collect()
     )
     cq = (
         pl.read_parquet(interim_dir / "compustat_quarterly.parquet")
         .select("permno", "gvkey", "datadate", "rdq", "rdq_crsp", "lead_rdq_crsp")
-        .join(jkp, on=["gvkey", "datadate"], how="left")
-        .sort("permno", "datadate")
-        .with_columns(
-            lag_dt=col("datadate").shift(1).over("permno"),
-            lag_at=col("at").shift(1).over("permno"),
-        )
-        .with_columns(lag_dt=col("lag_dt").fill_null(col("datadate")))
-        .with_columns(
-            gap_mo=_mp_month_diff(col("datadate"), col("lag_dt")),
-            roa=pl.when(col("lag_at").is_null() | (col("lag_at") == 0))
-            .then(None)
-            .otherwise(safe_div("ni_qtr", "lag_at", "roa")),
-        )
-        .with_columns(roa=pl.when(col("gap_mo") >= 6).then(None).otherwise(col("roa")))
-        .filter(col("roa").is_not_null())
+        .join(niq, on=["gvkey", "datadate"])
         .select("permno", "datadate", "rdq", "rdq_crsp", "lead_rdq_crsp", "roa")
     )
 

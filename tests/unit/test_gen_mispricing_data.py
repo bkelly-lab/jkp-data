@@ -1002,64 +1002,49 @@ class TestWorldJkpAnomalies:
 
 
 class TestRoaFormula:
-    """US ROA: jkp's ni_qtr over the previous quarter's raw at, on SY's quarterly rows."""
+    """US ROA: jkp's quarterly niq_at, live from the month after the quarter's announcement
+    until the next one."""
 
     def _run(self, tmp_path) -> pl.DataFrame:
-        d = [date(2010, 3, 31), date(2010, 6, 30), date(2010, 9, 30), date(2011, 6, 30)]
+        d = [date(2010, 3, 31), date(2010, 6, 30), date(2010, 9, 30)]
         pl.DataFrame(
             {
-                "gvkey": ["001000"] * 5 + ["002000"] * 3,
-                "curcd": ["USD", "USD", "CAD", "USD", "USD", "USD", "USD", "USD"],
-                "datadate": [d[0], d[1], d[1], d[2], d[3], d[0], d[1], d[2]],
-                "ni_qtr": [1.0, 5.0, 50.0, 2.0, 9.0, 1.0, 4.0, 3.0],
-                "at": [100.0, 110.0, 1100.0, 120.0, 130.0, None, 0.0, 90.0],
-                "at_x": [100.0, 110.0, 1100.0, 120.0, 130.0, 200.0, 0.0, 90.0],
+                "gvkey": ["001000"] * 4,
+                "datadate": [d[1], d[1], d[2], d[2]],
+                "public_date": [_eom(2010, 10), _eom(2010, 11), _eom(2011, 1), _eom(2011, 2)],
+                "niq_at_qitem": [0.05, 0.05, 0.02, 0.02],
             }
-        ).write_parquet(tmp_path / "acc_std_qtr.parquet")
+        ).write_parquet(tmp_path / "qchars_world.parquet")
         live = [(_eom(2010, 5), _eom(2010, 8)), (_eom(2010, 8), _eom(2010, 11))]
-        live += [(_eom(2010, 11), _eom(2011, 2)), (_eom(2011, 8), _eom(2011, 11))]
+        live += [(_eom(2010, 11), _eom(2011, 2))]
         pl.DataFrame(
             {
-                "permno": [10001] * 4 + [10002] * 3,
-                "gvkey": ["001000"] * 4 + ["002000"] * 3,
-                "datadate": d + d[:3],
-                "rdq": [r for r, _ in live] + [r for r, _ in live[:3]],
-                "rdq_crsp": [r for r, _ in live] + [r for r, _ in live[:3]],
-                "lead_rdq_crsp": [n for _, n in live] + [n for _, n in live[:3]],
+                "permno": [10001] * 3,
+                "gvkey": ["001000"] * 3,
+                "datadate": d,
+                "rdq": [r for r, _ in live],
+                "rdq_crsp": [r for r, _ in live],
+                "lead_rdq_crsp": [n for _, n in live],
             }
         ).write_parquet(tmp_path / "compustat_quarterly.parquet")
-        months = [_eom(2010, m) for m in range(5, 13)] + [_eom(2011, m) for m in range(1, 11)]
-        pl.DataFrame(
-            {"permno": [10001] * len(months) + [10002] * len(months), "eom": months * 2}
-        ).write_parquet(tmp_path / "crsp_monthly.parquet")
+        months = [_eom(2010, m) for m in range(5, 13)] + [_eom(2011, m) for m in range(1, 4)]
+        pl.DataFrame({"permno": [10001] * len(months), "eom": months}).write_parquet(
+            tmp_path / "crsp_monthly.parquet"
+        )
         return _mp_compute_roa(duckdb.connect(), tmp_path, tmp_path)
 
-    def _vals(self, out: pl.DataFrame, permno: int) -> dict:
-        out = out.filter(pl.col("permno") == permno)
-        return dict(zip(out["eom"], out["roa"], strict=True))
-
-    def test_previous_quarter_assets_and_window(self, tmp_path, tolerance):
-        """ni_qtr / previous quarter's at, live from rdq_crsp until the next quarter's;
-        the USD row wins over CAD; the first quarter has no previous assets."""
-        vals = self._vals(self._run(tmp_path), 10001)
+    def test_niq_at_on_announcement_window(self, tmp_path, tolerance):
+        """No niq_at for the first quarter; then each quarter's niq_at from the month after
+        its announcement until the next quarter's."""
+        out = self._run(tmp_path)
+        vals = dict(zip(out["eom"], out["roa"], strict=True))
         assert vals[_eom(2010, 5)] is None
         np.testing.assert_allclose(
-            [vals[_eom(2010, m)] for m in (8, 9, 10)], [5 / 100] * 3, **tolerance.TIGHT
+            [vals[_eom(2010, m)] for m in (8, 9, 10)], [0.05] * 3, **tolerance.TIGHT
         )
         np.testing.assert_allclose(
-            [vals[_eom(2010, 11)], vals[_eom(2011, 1)]], [2 / 110] * 2, **tolerance.TIGHT
+            [vals[_eom(2010, 11)], vals[_eom(2011, 1)]], [0.02] * 2, **tolerance.TIGHT
         )
-
-    def test_previous_quarter_six_months_back_is_missing(self, tmp_path):
-        vals = self._vals(self._run(tmp_path), 10001)
-        assert vals[_eom(2011, 8)] is None and vals[_eom(2011, 10)] is None
-
-    def test_previous_quarter_without_reported_or_zero_assets_is_missing(self, tmp_path):
-        """No at in the previous quarter: no ROA, although jkp's at_x fills it (200).
-        Zero at in the previous quarter: no ROA."""
-        vals = self._vals(self._run(tmp_path), 10002)
-        assert vals[_eom(2010, 8)] is None
-        assert vals[_eom(2010, 11)] is None
 
 
 # ===========================================================================
