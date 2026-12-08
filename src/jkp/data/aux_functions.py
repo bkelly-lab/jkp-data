@@ -8494,6 +8494,45 @@ def _mp_compute_accrual(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFram
     return out
 
 
+def _mp_compute_asset_growth(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFrame:
+    """ASSET_GROWTH = jkp's annual at_gr1 (achars_world: at_x over at_x 12 months earlier
+    on jkp's monthly grid, minus 1), on SY's annual timing (months 5-16 after datadate).
+    US only, a report is kept when its permno also has a linked report 12 months earlier,
+    so a firm's pre-listing year is no lag, as in SY's extract."""
+    char = MP_ANNUAL_JKP_CHAR["ASSET_GROWTH"]
+    link = _mp_world_msf_link(jkp_interim_dir)
+    linked_eoms = (
+        pl.scan_parquet(jkp_interim_dir / "acc_std_ann.parquet")
+        .filter(col("source").is_not_null())
+        .select(col("gvkey").cast(pl.Utf8), eom=col("datadate").dt.month_end())
+        .join(link, on=["gvkey", "eom"])
+        .select("permno", "eom")
+        .unique()
+    )
+    reports = (
+        _mp_annual_char_reports(jkp_interim_dir, char)
+        .with_columns(eom=col("datadate").dt.month_end())
+        .join(link, on=["gvkey", "eom"])
+        .join(
+            linked_eoms.select("permno", eom_lag="eom"),
+            left_on=["permno", _mp_offset_months("eom", -12)],
+            right_on=["permno", "eom_lag"],
+            how="semi",
+        )
+        .select("gvkey", "datadate", char)
+        .unique()
+    )
+    out = _mp_us_annual_char(
+        reports,
+        char,
+        "asset_growth",
+        interim_dir,
+        jkp_interim_dir,
+    )
+    out.write_parquet(interim_dir / "asset_growth.parquet")
+    return out
+
+
 def _mp_compute_gross_profit(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFrame:
     """GP_ADJ = jkp's annual gp_at (achars_world), on SY's annual timing (months 5-16 after
     datadate). Each report is linked to a permno through world_msf at its datadate."""
@@ -8576,8 +8615,8 @@ def _mp_compute_nsi(interim_dir: Path, jkp_interim_dir: Path) -> None:
 
 
 def _mp_compute_ag_inv_noa(interim_dir: Path, jkp_interim_dir: Path) -> None:
-    """ASSET_GROWTH (at_x over last year's at_x, minus 1), INVASSET (change in ppeinv_x =
-    ppegt + invt since last year, over last year's at_x) and NOA (noa_x plus ivao, so
+    """INVASSET (change in ppeinv_x = ppegt + invt since last year, over last year's at_x)
+    and NOA (noa_x plus ivao, so
     long-term investments stay in operating assets as in SY, over last year's at_x) from
     jkp's acc_std_ann reports linked to permnos through world_msf, USD rows winning a
     currency tie. noa_x is null whenever ca_x or cl_x is, although both cancel out of it;
@@ -8621,7 +8660,6 @@ def _mp_compute_ag_inv_noa(interim_dir: Path, jkp_interim_dir: Path) -> None:
         .select(
             "permno",
             "datadate",
-            asset_growth=safe_div("at_x", "at_lag", "asset_growth", 3) - 1,
             invasset=safe_div(pl.col("ppeinv_x") - pl.col("ppeinv_lag"), "at_lag", "invasset", 3),
             noa=safe_div(
                 pl.when(pl.col("ceq").is_not_null() & pl.col("dlc").is_not_null()).then(
@@ -8646,7 +8684,7 @@ def _mp_compute_ag_inv_noa(interim_dir: Path, jkp_interim_dir: Path) -> None:
         )
         .collect()
     )
-    for name in ["asset_growth", "invasset", "noa"]:
+    for name in ["invasset", "noa"]:
         _mp_expand_to_crsp_window(
             reports.select("permno", "datadate", name), name, interim_dir
         ).write_parquet(interim_dir / f"{name}.parquet")
@@ -9184,6 +9222,7 @@ def _mp_compute_anomalies(
     _mp_compute_oscore(interim_dir, jkp_interim_dir)
     _mp_compute_nsi(interim_dir, jkp_interim_dir)
     _mp_compute_ag_inv_noa(interim_dir, jkp_interim_dir)
+    _mp_compute_asset_growth(interim_dir, jkp_interim_dir)
     _mp_compute_momentum(interim_dir, jkp_interim_dir)
     _mp_compute_composite_issue(interim_dir, jkp_interim_dir)
     _mp_compute_roa(mp_con, interim_dir, jkp_interim_dir)
