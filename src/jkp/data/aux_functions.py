@@ -4650,7 +4650,7 @@ def add_helper_vars(paths: DataPaths, data):
     Steps:
         1) Create a temp DuckDB; load data; build monthly grid from min/max datadate; left-join raw rows; deduplicate per date.
         2) Bring grid to Polars; sanitize key vars; construct building blocks (sale_x, debt_x, pstk_x, opex_x, etc.).
-        3) Derive financial aggregates (seq_x, nwc_x, be_x/bev_x, ebitda_x/ebit_x/op_x/ope_x, oa_x/ol_x/noa_x, etc.).
+        3) Derive financial aggregates (seq_x, nwc_x, be_x/bev_x, ebitda_x/ebit_x/op_x/ope_x, oa_x/ol_x/noa_x/noai_x, etc.).
         4) Compute flows/changes (cowc_x, nncoa_x, oacc_x, acc_x, tacc_x, netis_x, dbnetis_x) with 12-month diffs where available; guard with early-count rules.
         5) Finalize financing/cashflow measures (ocf_x, cop_x, fcf_x, fincf_x); drop helpers.
 
@@ -4857,6 +4857,19 @@ def add_helper_vars(paths: DataPaths, data):
         )
         .sort(sort_vars)
         .with_columns(
+            # noa_x with long-term investments in operating assets (Hirshleifer et al. 2004);
+            # Stambaugh-Yuan's ceq + pstk + mib + dlc + dltt - che when noa_x is missing
+            noai_x=pl.when(col("ceq").is_not_null() & col("dlc").is_not_null()).then(
+                pl.coalesce(
+                    col("noa_x") + pl.coalesce(["ivao", 0.0]),
+                    col("ceq")
+                    + pl.coalesce(["pstk", 0.0])
+                    + pl.coalesce(["mib", 0.0])
+                    + col("dlc")
+                    + col("dltt")
+                    - col("che"),
+                )
+            ),
             nix_x=pl.coalesce(
                 [
                     "ni",
@@ -6236,7 +6249,10 @@ def add_accounting_misc_cols_1(df):
         safe_div("oacc_x", "nix_x", "oaccruals_ni", 2),
         safe_div("tacc_x", "nix_x", "taccruals_ni", 2),
     ]
-    c_noa_at = [safe_div("noa_x", "at_x", "noa_at", 4)]
+    c_noa_at = [
+        safe_div("noa_x", "at_x", "noa_at", 4),
+        safe_div("noai_x", "at_x", "noai_at", 4),
+    ]
     acc_columns = (
         grt1
         + grt3
@@ -8569,76 +8585,18 @@ def _mp_compute_nsi(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFrame:
     return out
 
 
-def _mp_compute_noa(interim_dir: Path, jkp_interim_dir: Path) -> None:
-    """NOA (noa_x plus ivao, so long-term investments stay in operating assets as in SY,
-    over last year's at_x) from
-    jkp's acc_std_ann reports linked to permnos through world_msf, USD rows winning a
-    currency tie. noa_x is null whenever ca_x or cl_x is, although both cancel out of it;
-    NOA then falls back to SY's formula on the same report, (at_x - che) - (at_x - dlc -
-    dltt - mib - pstk - ceq), missing mib and pstk as zero. NOA needs ceq and dlc, as SY's
-    formula does, although noa_x uses neither. Last year is the permno's linked report in
-    the previous calendar year of datadate, the later one when that year has two, as for
-    OSCORE's prior-year ni; a pre-listing year or a gap of more than one calendar year is
-    no lag, so each change spans one year (SY take the previous report at any gap). On
-    SY's annual timing (months 5-16 after datadate)."""
-    linked = (
-        pl.scan_parquet(jkp_interim_dir / "acc_std_ann.parquet")
-        .filter(pl.col("source").is_not_null())
-        .select(
-            "gvkey",
-            "curcd",
-            "datadate",
-            "at_x",
-            "noa_x",
-            "ivao",
-            "che",
-            "dlc",
-            "dltt",
-            "mib",
-            "pstk",
-            "ceq",
-            eom=pl.col("datadate").dt.month_end(),
-            cyear=pl.col("datadate").dt.year(),
-        )
-        .join(_mp_world_msf_link(jkp_interim_dir), on=["gvkey", "eom"])
-        .sort("permno", "datadate", pl.col("curcd") != "USD")
-        .unique(["permno", "datadate"], keep="first", maintain_order=True)
+def _mp_compute_noa(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFrame:
+    """NOA = jkp's annual noai_at (achars_world: net operating assets with long-term
+    investments, over at_x 12 months earlier on jkp's monthly grid), on SY's annual timing
+    (months 5-16 after datadate). US only, a report is kept when its permno also has a
+    linked report 12 months earlier (_mp_linked_last_year)."""
+    char = MP_ANNUAL_JKP_CHAR["NOA"]
+    reports = _mp_linked_last_year(
+        _mp_annual_char_reports(jkp_interim_dir, char), char, jkp_interim_dir
     )
-    # linked is in (permno, datadate) order: keep the year's latest report
-    prior = linked.unique(["permno", "cyear"], keep="last", maintain_order=True).select(
-        "permno", pl.col("cyear") + 1, at_lag="at_x"
-    )
-    reports = (
-        linked.join(prior, on=["permno", "cyear"], how="left")
-        .select(
-            "permno",
-            "datadate",
-            noa=safe_div(
-                pl.when(pl.col("ceq").is_not_null() & pl.col("dlc").is_not_null()).then(
-                    pl.coalesce(
-                        pl.col("noa_x") + pl.col("ivao").fill_null(0.0),
-                        pl.col("at_x")
-                        - pl.col("che")
-                        - (
-                            pl.col("at_x")
-                            - pl.col("dlc")
-                            - pl.col("dltt")
-                            - pl.col("mib").fill_null(0.0)
-                            - pl.col("pstk").fill_null(0.0)
-                            - pl.col("ceq")
-                        ),
-                    )
-                ),
-                "at_lag",
-                "noa",
-                3,
-            ),
-        )
-        .collect()
-    )
-    _mp_expand_to_crsp_window(reports, "noa", interim_dir).write_parquet(
-        interim_dir / "noa.parquet"
-    )
+    out = _mp_us_annual_char(reports, char, "noa", interim_dir, jkp_interim_dir)
+    out.write_parquet(interim_dir / "noa.parquet")
+    return out
 
 
 def _mp_compute_momentum(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFrame:
@@ -9011,7 +8969,7 @@ def _mp_compute_anomalies(
     """US SY anomalies (incl. CHS DISTRESS) from the crsp_monthly and
     compustat_annual/quarterly parquets in interim_dir, one parquet each there;
     MOMENTUM and COMPOSITE_ISSUE from jkp's market_chars_m and world_msf, ACCRUAL_ADJ,
-    GP_ADJ, ASSET_GROWTH, INVASSET and STOCK_ISSUE from jkp's achars_world, OSCORE and NOA
+    GP_ADJ, ASSET_GROWTH, INVASSET, NOA and STOCK_ISSUE from jkp's achars_world, OSCORE
     from jkp's acc_std_ann, ROA from jkp's acc_std_qtr and DISTRESS from
     mp_distress.parquet (_mp_distress_scores) in jkp_interim_dir."""
     _mp_compute_accrual(interim_dir, jkp_interim_dir)
@@ -10604,6 +10562,7 @@ def acc_chars_list():
         "taccruals_at",
         "taccruals_ni",
         "noa_at",
+        "noai_at",
         # Capitalization/Leverage Ratios
         "be_bev",
         "debt_bev",

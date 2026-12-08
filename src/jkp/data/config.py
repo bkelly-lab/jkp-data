@@ -391,7 +391,6 @@ MP_CHS_DECAY = 2.0 ** (-1.0 / 3.0)
 # Direction follows MisprProject's MP_POSITIVE_ANOMALIES convention
 # (those anomalies bucketed descending so "bigger pct = more overpriced").
 MP_WORLD_JKP_CHAR = {
-    "NOA": "noa_at",  # higher NOA -> overpriced (asc)
     "OSCORE": "o_score",  # higher O -> overpriced (asc)
     "ROA": "niq_at",  # higher ROA -> underpriced; flip -> descending
 }
@@ -406,6 +405,7 @@ MP_ANNUAL_JKP_CHAR = {
     "ASSET_GROWTH": "at_gr1",  # higher growth -> overpriced (asc)
     "GP_ADJ": "gp_at",  # higher GP -> underpriced; flip -> descending sort
     "INVASSET": "ppeinv_gr1a",  # higher invest -> overpriced (asc)
+    "NOA": "noai_at",  # higher NOA -> overpriced (asc)
     "STOCK_ISSUE": "csho_c_gr1",  # higher issuance -> overpriced (asc)
 }
 

@@ -455,12 +455,14 @@ class TestAccrualJkp:
 _LAGGED_ANNUAL = [
     (_mp_compute_asset_growth, "at_gr1", "asset_growth"),
     (_mp_compute_invasset, "ppeinv_gr1a", "invasset"),
+    (_mp_compute_noa, "noai_at", "noa"),
 ]
 
 
 @pytest.mark.parametrize(("func", "char", "out"), _LAGGED_ANNUAL)
 class TestLaggedAnnualJkp:
-    """US ASSET_GROWTH (at_gr1) and INVASSET (ppeinv_gr1a) from jkp's annual characteristics,
+    """US ASSET_GROWTH (at_gr1), INVASSET (ppeinv_gr1a) and NOA (noai_at) from jkp's annual
+    characteristics,
     months 5-16, kept only when the permno also has a linked report 12 months earlier.
     gvkey 002000's 2009-12 report is not linked to its permno (pre-listing): no value."""
 
@@ -738,119 +740,6 @@ class TestNsiJkp:
         assert vals.get((10002, _eom(2011, 6))) is None
 
 
-class TestNoaJkp:
-    """US NOA from acc_std_ann, last year = the permno's linked
-    report in the previous calendar year, months 5-16. noa_x = 0.4 at_x and ivao = 2 on
-    every row, so NOA = (0.4 at_x + 2) / last year's at_x, except for gvkey 003000, whose
-    noa_x is null: NOA falls back to SY's -che + dlc + dltt + mib + pstk + ceq = 45 (mib
-    and pstk missing) over last year's at_x, and gvkey 006000, whose ceq is null: no NOA."""
-
-    # gvkey -> permno; (datadate, curcd, source, at_x, ppeinv_x) per grid row
-    ROWS = {
-        # known values; a grid month without a report; the CAD row loses to USD
-        ("001000", 10001): [
-            ((2009, 12), "USD", "NA", 100.0, 50.0),
-            ((2010, 6), "USD", None, None, None),
-            ((2010, 12), "USD", "NA", 110.0, 65.0),
-            ((2010, 12), "CAD", "NA", 300.0, 200.0),
-        ],
-        # at_x 12 months earlier is zero: no value
-        ("002000", 10002): [
-            ((2009, 12), "USD", "NA", 0.0, 50.0),
-            ((2010, 12), "USD", "NA", 110.0, 65.0),
-        ],
-        # previous report 18 months earlier but in the previous calendar year: last year
-        ("003000", 10003): [
-            ((2009, 6), "USD", "NA", 100.0, 50.0),
-            ((2010, 12), "USD", "NA", 110.0, 65.0),
-        ],
-        # previous report is before the stock is in world_msf: no value
-        ("004000", 10004): [
-            ((2009, 12), "USD", "NA", 100.0, 50.0),
-            ((2010, 12), "USD", "NA", 110.0, 65.0),
-        ],
-        # previous report two calendar years earlier: no value
-        ("005000", 10005): [
-            ((2008, 12), "USD", "NA", 100.0, 50.0),
-            ((2010, 12), "USD", "NA", 110.0, 65.0),
-        ],
-        # ceq missing: no NOA
-        ("006000", 10006): [
-            ((2009, 12), "USD", "NA", 100.0, 50.0),
-            ((2010, 12), "USD", "NA", 110.0, 65.0),
-        ],
-    }
-    # (gvkey, datadate) grid rows with no world_msf month (stock not yet listed)
-    UNLISTED = {("004000", date(2009, 12, 31))}
-
-    def _run(self, tmp_path) -> dict[tuple[str, int, date], float | None]:
-        rows = [
-            (gvkey, permno, _eom(*ym), *rest)
-            for (gvkey, permno), grid in self.ROWS.items()
-            for ym, *rest in grid
-        ]
-        acc = pl.DataFrame(
-            rows,
-            schema=["gvkey", "permno", "datadate", "curcd", "source", "at_x", "ppeinv_x"],
-            orient="row",
-        )
-        acc.drop("permno").with_columns(
-            noa_x=pl.when(pl.col("gvkey") != "003000").then(0.4 * pl.col("at_x")),
-            ivao=pl.lit(2.0),
-            che=pl.lit(10.0),
-            dlc=pl.lit(5.0),
-            dltt=pl.lit(20.0),
-            mib=pl.lit(None, dtype=pl.Float64),
-            pstk=pl.lit(None, dtype=pl.Float64),
-            ceq=pl.when(pl.col("gvkey") != "006000").then(30.0),
-        ).write_parquet(tmp_path / "acc_std_ann.parquet")
-        unlisted = pl.DataFrame(list(self.UNLISTED), schema=["gvkey", "eom"], orient="row")
-        acc.select(source_crsp=pl.lit(1), gvkey="gvkey", eom="datadate", id="permno").unique().join(
-            unlisted, on=["gvkey", "eom"], how="anti"
-        ).write_parquet(tmp_path / "world_msf.parquet")
-        months = [_eom(2011, m) for m in range(4, 13)] + [_eom(2012, m) for m in range(1, 6)]
-        permnos = [permno for _, permno in self.ROWS]
-        pl.DataFrame(
-            {"permno": [p for p in permnos for _ in months], "eom": months * len(permnos)}
-        ).write_parquet(tmp_path / "crsp_monthly.parquet")
-        _mp_compute_noa(tmp_path, tmp_path)
-        return {
-            (name, p, e): v
-            for name in ["noa"]
-            for p, e, v in pl.read_parquet(tmp_path / f"{name}.parquet")
-            .select("permno", "eom", name)
-            .iter_rows()
-        }
-
-    def test_known_values_window_and_usd_tie(self, tmp_path, tolerance):
-        vals = self._run(tmp_path)
-        for name, expected in [("noa", 0.46)]:
-            assert vals[(name, 10001, _eom(2011, 4))] is None
-            assert vals[(name, 10001, _eom(2012, 5))] is None
-            live = [vals[(name, 10001, _eom(2011, m))] for m in range(5, 13)] + [
-                vals[(name, 10001, _eom(2012, m))] for m in range(1, 5)
-            ]
-            np.testing.assert_allclose(live, [expected] * 12, **tolerance.TIGHT)
-
-    def test_noa_falls_back_to_sy_formula_without_noa_x(self, tmp_path, tolerance):
-        vals = self._run(tmp_path)
-        np.testing.assert_allclose(vals[("noa", 10003, _eom(2011, 6))], 0.45, **tolerance.TIGHT)
-
-    def test_noa_needs_ceq(self, tmp_path, tolerance):
-        vals = self._run(tmp_path)
-        assert vals[("noa", 10006, _eom(2011, 6))] is None
-
-    @pytest.mark.parametrize("permno", [10002, 10004, 10005])
-    def test_zero_unlisted_or_gapped_lag_has_no_value(self, tmp_path, permno):
-        vals = self._run(tmp_path)
-        assert vals[("noa", permno, _eom(2011, 6))] is None
-
-
-# ===========================================================================
-# TestMomentumFormula
-# ===========================================================================
-
-
 class TestRollingCalendarSum:
     """Direct tests for `_mp_rolling_calendar_sum` — the calendar-aware
     rolling sum behind momentum / composite_issue."""
@@ -1101,10 +990,10 @@ class TestWorldJkpAnomalies:
                 **{c: [0.1, 0.2, 0.3, 0.5] for c in MP_WORLD_JKP_CHAR.values()},
             }
         )
-        ag = _mp_world_compute_jkp_anomalies(world)["NOA"].sort("eom")
+        ag = _mp_world_compute_jkp_anomalies(world)["OSCORE"].sort("eom")
         # January has no previous month and May's previous month is a panel gap
         assert ag["eom"].to_list() == eoms[1:3]
-        np.testing.assert_allclose(ag["noa"].to_list(), [0.1, 0.2], **tolerance.TIGHT)
+        np.testing.assert_allclose(ag["oscore"].to_list(), [0.1, 0.2], **tolerance.TIGHT)
 
 
 # ===========================================================================

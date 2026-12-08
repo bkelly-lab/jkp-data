@@ -1067,6 +1067,8 @@ The abbreviation is used to refer to the accounting variable. A suffix of '\mbox
     
     Net Operating Assets & noa\mbox{*} & We use OA\mbox{*}-OL\mbox{*} \\
     
+    Net Operating Assets incl. Investments & noai\mbox{*} & We prefer NOA\mbox{*}+\href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/IVAO/}{IVAO}. If NOA\mbox{*} is unavailable, we use \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/CEQ/}{CEQ}+\href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/PSTK/}{PSTK}+\href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/MIB/}{MIB}+\href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/DLC/}{DLC}+\href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/DLTT/}{DLTT}-\href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/CHE/}{CHE}. If IVAO, PSTK or MIB is missing, it is set to zero. Missing if CEQ or DLC is missing \\
+    
     Long-Term NOA & lnoa\mbox{*} & \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/PPENT/}{PPENT} + \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/INTAN/}{INTAN} + \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/AO/}{AO} - \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/LO/}{LO} + \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_incomestatementitems/DP/}{DP} \\
     
     Liquid Current Assets & caliq\mbox{*} & We prefer to use CA\mbox{*} - \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/INVT/}{INVT}. If this is unavailable, we use \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/CHE/}{CHE} + \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/RECT/}{RECT}  \\
@@ -1527,7 +1529,9 @@ The abbreviation is used to refer to the accounting variable. A suffix of '\mbox
     
 	Percent Total Accruals & taccruals\_ni &$\frac{TACC\mbox{*}_t}{|NIX\mbox{*}_t|}$\\	
     
-	Net Operating Asset to Total Assets & noa\_at &$\frac{NOA\mbox{*}_t}{AT\mbox{*}_t}$ \\	
+	Net Operating Asset to Total Assets & noa\_at &$\frac{NOA\mbox{*}_t}{AT\mbox{*}_{t-12}}$ \\	
+	
+	Net Operating Assets incl. Investments to Lagged Total Assets & noai\_at &$\frac{NOAI\mbox{*}_t}{AT\mbox{*}_{t-12}}$ \\
 		
     \hline 
 	\multicolumn{3}{|c|}{\textbf{Capitalization/Leverage Ratios}} \\
