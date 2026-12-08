@@ -1315,7 +1315,7 @@ class TestMpDistressAccPanel:
 
 
 class TestMpDistressUsable:
-    """A score enters the factors once its security has 13 consecutive months in the panel."""
+    """A score enters the factors once its security has 12 consecutive months in world_msf."""
 
     def test_filters_short_security_history(self, tmp_path):
         pl.DataFrame(
@@ -1323,7 +1323,7 @@ class TestMpDistressUsable:
                 "gvkey": ["000001", "000001", "000002"],
                 "eom": [_eom(2000, 1), _eom(2000, 2), _eom(2000, 1)],
                 "distress": [-7.0, -7.1, -6.0],
-                "sec_months": [12, 13, 40],
+                "sec_months": [11, 12, 40],
             }
         ).write_parquet(tmp_path / "mp_distress.parquet")
         out = _mp_distress_usable(tmp_path).collect().sort("gvkey", "eom")

@@ -8898,8 +8898,8 @@ def _mp_distress_scores(jkp_interim_dir: Path, raw_dir: Path) -> pl.DataFrame:
     inputs, daily SIGMA, fills and winsorization per country-month over jkp's main sample) with
     the accounting inputs on announcement dates (_mp_distress_acc_panel), dropped in months past
     the report's staleness cap. eom is the month whose return the score sorts, in every
-    country. sec_months: consecutive months, up to eom, that the market panel has used the
-    security it uses at eom (filtered when the factors are built, _mp_distress_usable)."""
+    country. sec_months: consecutive months, up to eom, that the security the market panel uses
+    at eom has a row in world_msf (filtered when the factors are built, _mp_distress_usable)."""
     market = _distress_market_panel(
         pl.scan_parquet(jkp_interim_dir / "world_msf.parquet"),
         pl.scan_parquet(raw_dir / "crsp_a_indexes_msp500.parquet"),
@@ -8911,15 +8911,21 @@ def _mp_distress_scores(jkp_interim_dir: Path, raw_dir: Path) -> pl.DataFrame:
     )
     acc = _mp_distress_acc_panel(jkp_interim_dir, raw_dir)
     panel = market.join(acc.drop("stale"), on=["gvkey", "eom"], how="left")
-    new_spell = (col("id") != col("id").shift(1).over("gvkey")) | (
-        _month_diff(col("eom"), col("eom").shift(1).over("gvkey")) != 1
-    )
+    new_spell = _month_diff(col("eom"), col("eom").shift(1).over("id")) != 1
     sec_months = (
         market.select("gvkey", "eom", "id")
-        .sort("gvkey", "eom")
-        .with_columns(spell=new_spell.fill_null(True).cum_sum().over("gvkey"))
-        .with_columns(sec_months=pl.int_range(1, pl.len() + 1).over("gvkey", "spell"))
-        .select("gvkey", "eom", "sec_months")
+        .join(
+            pl.scan_parquet(jkp_interim_dir / "world_msf.parquet")
+            .select("id", "eom")
+            .sort("id", "eom")
+            .with_columns(spell=new_spell.fill_null(True).cum_sum().over("id"))
+            .with_columns(sec_months=pl.int_range(1, pl.len() + 1).over("id", "spell"))
+            .select("id", "eom", "sec_months")
+            .collect(),
+            on=["id", "eom"],
+            how="left",
+        )
+        .drop("id")
     )
     return (
         _distress_score(_distress_inputs(panel, sigma))
@@ -8930,8 +8936,8 @@ def _mp_distress_scores(jkp_interim_dir: Path, raw_dir: Path) -> pl.DataFrame:
 
 def _mp_distress_usable(jkp_interim_dir: Path) -> pl.LazyFrame:
     """[gvkey, eom, distress]: the scores of mp_distress.parquet (_mp_distress_scores) whose
-    security has been in the market panel at least MP_DISTRESS_MIN_SEC_MONTHS consecutive
-    months, so that its 12 averaged excess returns are its own (SY's code works per security)."""
+    security has been in world_msf at least MP_DISTRESS_MIN_SEC_MONTHS consecutive months, the
+    months of its 12 averaged (lagged) excess returns, as SY's code works per security."""
     return (
         pl.scan_parquet(jkp_interim_dir / "mp_distress.parquet")
         .filter(col("sec_months") >= MP_DISTRESS_MIN_SEC_MONTHS)
