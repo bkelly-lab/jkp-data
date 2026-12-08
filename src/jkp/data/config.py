@@ -359,20 +359,6 @@ MP_DISTRESS_CAP_EXTRA_M = 3
 # SY's code needs 12 months of the security's own CRSP history (_mp_distress_sec_months).
 MP_DISTRESS_MIN_SEC_MONTHS = 12
 
-# Ohlson (1980) O-score coefficient set (Table 4, Model 1)
-MP_OSCORE_BETAS = {
-    "intercept": -1.32,
-    "SIZE": -0.407,
-    "TLTA": 6.03,
-    "WCTA": -1.43,
-    "CLCA": 0.076,
-    "OENEG": -1.72,
-    "NITA": -2.37,
-    "FUTL": -1.83,
-    "INTWO": 0.285,
-    "CHIN": -0.521,
-}
-
 MP_LAG_M = 4
 MP_START_FACTOR_EOM = date(1963, 1, 31)
 
@@ -386,13 +372,6 @@ MP_PERF_PCT_COLS = [f"pct_{MP_ANOMALY_LIST[i - 1]}" for i in MP_PERF_IDX]
 
 # CHS distress geometric weight (annual half-life ~3 quarters).
 MP_CHS_DECAY = 2.0 ** (-1.0 / 3.0)
-
-# Map MisprProject anomaly names to jkp pre-computed chars in world_data_prelim.parquet.
-# Direction follows MisprProject's MP_POSITIVE_ANOMALIES convention
-# (those anomalies bucketed descending so "bigger pct = more overpriced").
-MP_WORLD_JKP_CHAR = {
-    "OSCORE": "o_score",  # higher O -> overpriced (asc)
-}
 
 # Ex-US ROA (_mp_world_roa): jkp's quarterly niq_at times MP_ROA_QTR_SCALE, to the annual scale
 # of the fallback, jkp's annual ni_atl1, used where no quarterly value is live.
@@ -409,6 +388,7 @@ MP_ANNUAL_JKP_CHAR = {
     "GP_ADJ": "gp_at",  # higher GP -> underpriced; flip -> descending sort
     "INVASSET": "ppeinv_gr1a",  # higher invest -> overpriced (asc)
     "NOA": "noai_at",  # higher NOA -> overpriced (asc)
+    "OSCORE": "o_score",  # higher O -> overpriced (asc)
     "STOCK_ISSUE": "csho_c_gr1",  # higher issuance -> overpriced (asc)
 }
 

@@ -78,12 +78,10 @@ from .config import (
     MP_MGMT_PCT_COLS,
     MP_MIN_OBS_PF_WORLD,
     MP_MIN_STKS_BP_WORLD,
-    MP_OSCORE_BETAS,
     MP_PERF_PCT_COLS,
     MP_POSITIVE_ANOMALIES,
     MP_ROA_QTR_SCALE,
     MP_START_FACTOR_EOM,
-    MP_WORLD_JKP_CHAR,
     US_EXCNTRY,
 )
 from .output_writer import write_dataframe
@@ -8531,45 +8529,26 @@ def _mp_compute_gross_profit(interim_dir: Path, jkp_interim_dir: Path) -> pl.Dat
 
 
 def _mp_compute_oscore(interim_dir: Path, jkp_interim_dir: Path) -> pl.DataFrame:
-    """OSCORE = Ohlson (1980) Model 1 score (MP_OSCORE_BETAS) on SY's definitions,
-    from at, lt, act, lct, ni and pi in jkp's acc_std_ann; size = log(at), not
-    price-deflated. Prior-year ni is the same permno's report in the previous
-    calendar year of datadate (SY's cyear), the later one when that year has two.
-    On SY's annual timing (months 5-16
-    after datadate). Linked to permnos through world_msf; USD rows win a currency tie."""
-    reports = (
+    """OSCORE = jkp's annual o_score (achars_world: Ohlson (1980) Model 1 on the _x items,
+    prior-year net income 12 months earlier on jkp's monthly grid), on SY's annual timing
+    (months 5-16 after datadate). US only, a report is kept when its permno also has a
+    linked report 12 months earlier (_mp_linked_last_year) and act and lct are reported in
+    jkp's acc_std_ann, as in SY's raw items, so ca_x's and cl_x's fallbacks add no values."""
+    char = MP_ANNUAL_JKP_CHAR["OSCORE"]
+    reported = (
         pl.scan_parquet(jkp_interim_dir / "acc_std_ann.parquet")
-        .filter((col("at") > 0) & (col("lt") != 0) & (col("act") != 0))
-        .with_columns(eom=col("datadate").dt.month_end(), cyear=col("datadate").dt.year())
-        .join(_mp_world_msf_link(jkp_interim_dir), on=["gvkey", "eom"])
-        .sort("permno", "datadate", col("curcd") != "USD")
-        .unique(["permno", "datadate"], keep="first", maintain_order=True)
+        .filter(col("act").is_not_null() & col("lct").is_not_null())
+        .select(col("gvkey").cast(pl.Utf8), "datadate")
+        .unique()
     )
-    # reports are in (permno, datadate) order: keep the year's latest report
-    prior_ni = reports.unique(["permno", "cyear"], keep="last", maintain_order=True).select(
-        "permno", col("cyear") + 1, lagni=col("ni")
+    reports = _mp_linked_last_year(
+        _mp_annual_char_reports(jkp_interim_dir, char).join(
+            reported, on=["gvkey", "datadate"], how="semi"
+        ),
+        char,
+        jkp_interim_dir,
     )
-    b = MP_OSCORE_BETAS
-    oscore = (
-        reports.join(prior_ni, on=["permno", "cyear"])
-        .with_columns(
-            oscore=b["intercept"]
-            + b["SIZE"] * col("at").log()
-            + b["TLTA"] * safe_div("lt", "at", "tlta")
-            + b["WCTA"] * safe_div(col("act") - col("lct"), "at", "wcta")
-            + b["CLCA"] * safe_div("lct", "act", "clca")
-            + b["OENEG"] * (col("lt") > col("at")).cast(pl.Float64)
-            + b["NITA"] * safe_div("ni", "at", "nita")
-            + b["FUTL"] * safe_div("pi", "lt", "futl")
-            + b["INTWO"] * ((col("ni") < 0) & (col("lagni") < 0)).cast(pl.Float64)
-            # ni == lagni == 0 must give null, not NaN (NaN would rank above every value)
-            + b["CHIN"]
-            * safe_div(col("ni") - col("lagni"), col("ni").abs() + col("lagni").abs(), "chin")
-        )
-        .filter(col("oscore").is_not_null())
-        .collect()
-    )
-    out = _mp_expand_to_crsp_window(oscore, "oscore", interim_dir)
+    out = _mp_us_annual_char(reports, char, "oscore", interim_dir, jkp_interim_dir)
     out.write_parquet(interim_dir / "oscore.parquet")
     return out
 
@@ -9738,7 +9717,7 @@ def _mp_world_load_world_data(
         # (see _mp_world_compute_* for the verified mappings)
         "ret_12_1",
         "eqnpo_12m",
-    ] + list(MP_WORLD_JKP_CHAR.values())
+    ]
     scan = pl.scan_parquet(p).filter((col("excntry") != "USA") & (col("eom") >= start_dt))
     if ids is None:
         scan = scan.filter(
@@ -9751,27 +9730,10 @@ def _mp_world_load_world_data(
         scan = scan.join(ids.lazy(), on="id", how="semi")
     gap_ret = pl.when(col("ret_lag_dif") == 1).then(col("ret")).otherwise(None)
     df = scan.with_columns(ret=gap_ret).select(cols_keep).collect()
-    floats = ["me", "prc", "ret", "adjfct", "shares", "ret_12_1", "eqnpo_12m"] + list(
-        MP_WORLD_JKP_CHAR.values()
-    )
+    floats = ["me", "prc", "ret", "adjfct", "shares", "ret_12_1", "eqnpo_12m"]
     return df.with_columns(
         [col(c).cast(pl.Float64, strict=False) for c in floats if c in df.columns]
     )
-
-
-def _mp_world_compute_jkp_anomalies(world_data: pl.DataFrame) -> dict[str, pl.DataFrame]:
-    """For the SY anomalies covered by jkp characteristics (MP_WORLD_JKP_CHAR), return
-    per-anomaly (eom, id, excntry, value) frames, the characteristic taken one month
-    earlier: jkp's value at the end of month t is public then and sorts month t+1, so
-    a report enters in the fifth month after its fiscal year-end, as in the US.
-    World only — US still computes its own."""
-    out = {}
-    for sy_name, jkp_col in MP_WORLD_JKP_CHAR.items():
-        name = sy_name.lower()
-        out[sy_name] = _mp_world_lag_char(world_data, col(jkp_col), 1, name).filter(
-            col(name).is_not_null()
-        )
-    return out
 
 
 def _mp_world_lag_char(
@@ -9875,8 +9837,7 @@ def _mp_world_build_anomalies_panel(
     world_data: pl.DataFrame, jkp_interim_dir: Path, raw_dir: Path
 ) -> dict[str, pl.DataFrame]:
     """Assemble per-anomaly (id, eom, excntry, value) frames into a unified panel."""
-    anomalies = _mp_world_compute_jkp_anomalies(world_data)
-    anomalies["ROA"] = _mp_world_roa(world_data, jkp_interim_dir, raw_dir)
+    anomalies = {"ROA": _mp_world_roa(world_data, jkp_interim_dir, raw_dir)}
     for sy_name, jkp_col in MP_ANNUAL_JKP_CHAR.items():
         anomalies[sy_name] = _mp_world_annual_char(
             world_data, jkp_interim_dir, jkp_col, sy_name.lower()

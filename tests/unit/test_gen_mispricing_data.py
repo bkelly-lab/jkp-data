@@ -64,7 +64,6 @@ from jkp.data.aux_functions import (
     _mp_truncate_thin,
     _mp_vw_monthly,
     _mp_world_annual_char,
-    _mp_world_compute_jkp_anomalies,
     _mp_world_load_world_data,
     _mp_world_monthly_lagged_me_panel,
     _mp_world_percentile_rank_anomalies,
@@ -75,10 +74,8 @@ from jkp.data.config import (
     MP_MGMT_IDX,
     MP_MIN_OBS_PF_WORLD,
     MP_MIN_STKS_BP_WORLD,
-    MP_OSCORE_BETAS,
     MP_PERF_IDX,
     MP_POSITIVE_ANOMALIES,
-    MP_WORLD_JKP_CHAR,
 )
 
 # ---------------------------------------------------------------------------
@@ -566,117 +563,64 @@ class TestWorldAnnualChar:
 # ===========================================================================
 
 
-class TestOscoreFormula:
-    """US OSCORE: Ohlson's Model 1 on SY's definitions from the raw items in
-    acc_std_ann, prior-year ni from the previous calendar year, months 5-16."""
+class TestOscoreJkp:
+    """US OSCORE = jkp's o_score from achars_world, months 5-16, kept when the permno has a
+    linked report 12 months earlier and act and lct are reported. Permno 10001 has reports
+    at 2009-12 (no report a year earlier: no value) and 2010-12 (score 1.5); permno 10002's
+    2010-12 report has no reported act: no value."""
 
-    # gvkey -> permno; (datadate, curcd, at, lt, act, lct, ni, pi) per report
-    REPORTS = {
-        # known value; the CAD row of the same report loses to USD
-        ("001000", 10001): [
-            ((2009, 12), "USD", 900.0, 350.0, 280.0, 140.0, 50.0, 70.0),
-            ((2010, 12), "USD", 1000.0, 400.0, 300.0, 150.0, 80.0, 120.0),
-            ((2010, 12), "CAD", 2000.0, 400.0, 300.0, 150.0, 80.0, 120.0),
-        ],
-        # lt > at and two losses: OENEG = INTWO = 1
-        ("002000", 10002): [
-            ((2009, 12), "USD", 100.0, 120.0, 60.0, 80.0, -20.0, -15.0),
-            ((2010, 12), "USD", 100.0, 150.0, 60.0, 90.0, -30.0, -25.0),
-        ],
-        # raw-item filters: at <= 0, lt == 0, act == 0
-        ("003000", 10003): [
-            ((2009, 12), "USD", 100.0, 50.0, 40.0, 20.0, 5.0, 6.0),
-            ((2010, 12), "USD", 0.0, 50.0, 40.0, 20.0, 5.0, 6.0),
-        ],
-        ("004000", 10004): [
-            ((2009, 12), "USD", 100.0, 50.0, 40.0, 20.0, 5.0, 6.0),
-            ((2010, 12), "USD", 100.0, 0.0, 40.0, 20.0, 5.0, 6.0),
-        ],
-        ("005000", 10005): [
-            ((2009, 12), "USD", 100.0, 50.0, 40.0, 20.0, 5.0, 6.0),
-            ((2010, 12), "USD", 100.0, 50.0, 0.0, 20.0, 5.0, 6.0),
-        ],
-        # two reports in 2009 (fiscal year-end change): the later one is the prior year
-        ("006000", 10006): [
-            ((2009, 6), "USD", 100.0, 50.0, 40.0, 20.0, -10.0, 6.0),
-            ((2009, 12), "USD", 100.0, 50.0, 40.0, 20.0, 40.0, 6.0),
-            ((2010, 12), "USD", 100.0, 50.0, 40.0, 20.0, 80.0, 6.0),
-        ],
-        # ni == lagni == 0: CHIN undefined -> no score
-        ("007000", 10007): [
-            ((2009, 12), "USD", 100.0, 50.0, 40.0, 20.0, 0.0, 6.0),
-            ((2010, 12), "USD", 100.0, 50.0, 40.0, 20.0, 0.0, 6.0),
-        ],
-    }
-
-    @staticmethod
-    def _expected(at, lt, act, lct, ni, pi, lagni) -> float:
-        b = MP_OSCORE_BETAS
-        return (
-            b["intercept"]
-            + b["SIZE"] * math.log(at)
-            + b["TLTA"] * lt / at
-            + b["WCTA"] * (act - lct) / at
-            + b["CLCA"] * lct / act
-            + b["OENEG"] * (lt > at)
-            + b["NITA"] * ni / at
-            + b["FUTL"] * pi / lt
-            + b["INTWO"] * (ni < 0 and lagni < 0)
-            + b["CHIN"] * (ni - lagni) / (abs(ni) + abs(lagni))
-        )
+    PERMNOS = {"001000": 10001, "002000": 10002}
 
     def _run(self, tmp_path) -> dict[tuple[int, date], float | None]:
-        rows = [
-            (gvkey, permno, _eom(*ym), *rest)
-            for (gvkey, permno), reports in self.REPORTS.items()
-            for ym, *rest in reports
-        ]
+        d0, d1 = _eom(2009, 12), _eom(2010, 12)
         acc = pl.DataFrame(
-            rows,
-            schema=["gvkey", "permno", "datadate", "curcd", "at", "lt", "act", "lct", "ni", "pi"],
-            orient="row",
+            {
+                "gvkey": ["001000", "001000", "002000", "002000"],
+                "curcd": ["USD"] * 4,
+                "datadate": [d0, d1, d0, d1],
+                "source": ["NA"] * 4,
+                "act": [10.0, 10.0, 10.0, None],
+                "lct": [5.0, 5.0, 5.0, 5.0],
+            }
         )
-        acc.drop("permno").write_parquet(tmp_path / "acc_std_ann.parquet")
+        acc.write_parquet(tmp_path / "acc_std_ann.parquet")
         acc.select(
-            source_crsp=pl.lit(1), gvkey="gvkey", eom="datadate", id="permno"
-        ).unique().write_parquet(tmp_path / "world_msf.parquet")
-        months = [_eom(2011, m) for m in range(4, 13)] + [_eom(2012, m) for m in range(1, 6)]
-        permnos = [permno for _, permno in self.REPORTS]
+            source_crsp=pl.lit(1),
+            gvkey="gvkey",
+            eom="datadate",
+            id=pl.col("gvkey").replace_strict(self.PERMNOS),
+        ).write_parquet(tmp_path / "world_msf.parquet")
+        _write_achars(
+            tmp_path,
+            ["001000", "001000", "002000", "002000"],
+            [d0, d1, d0, d1],
+            [0.5, 1.5, 0.2, 0.7],
+            "o_score",
+        )
+        months = [_eom(y, m) for y in (2010, 2011, 2012) for m in range(1, 13)]
         pl.DataFrame(
-            {"permno": [p for p in permnos for _ in months], "eom": months * len(permnos)}
+            {
+                "permno": [p for p in self.PERMNOS.values() for _ in months],
+                "eom": months * len(self.PERMNOS),
+            }
         ).write_parquet(tmp_path / "crsp_monthly.parquet")
         out = _mp_compute_oscore(tmp_path, tmp_path)
         return {(p, e): v for p, e, v in out.select("permno", "eom", "oscore").iter_rows()}
 
-    def test_known_value_window_and_usd_tie(self, tmp_path, tolerance):
-        """Score from the USD report and the prior year's ni, live in months 5-16."""
+    def test_known_value_and_window(self, tmp_path, tolerance):
         vals = self._run(tmp_path)
-        expected = self._expected(1000.0, 400.0, 300.0, 150.0, 80.0, 120.0, lagni=50.0)
-        assert vals[(10001, _eom(2011, 4))] is None
-        assert vals[(10001, _eom(2012, 5))] is None
+        assert vals.get((10001, _eom(2011, 4))) is None
+        assert vals.get((10001, _eom(2012, 5))) is None
         live = [vals[(10001, _eom(2011, m))] for m in range(5, 13)] + [
             vals[(10001, _eom(2012, m))] for m in range(1, 5)
         ]
-        np.testing.assert_allclose(live, [expected] * 12, **tolerance.TIGHT)
+        np.testing.assert_allclose(live, [1.5] * 12, **tolerance.TIGHT)
 
-    def test_negative_equity_and_two_losses(self, tmp_path, tolerance):
-        vals = self._run(tmp_path)
-        expected = self._expected(100.0, 150.0, 60.0, 90.0, -30.0, -25.0, lagni=-20.0)
-        np.testing.assert_allclose(vals[(10002, _eom(2011, 6))], expected, **tolerance.TIGHT)
+    def test_no_linked_report_a_year_earlier_has_no_value(self, tmp_path):
+        assert self._run(tmp_path).get((10001, _eom(2010, 6))) is None
 
-    @pytest.mark.parametrize("permno", [10003, 10004, 10005])
-    def test_zero_assets_liabilities_or_current_assets_dropped(self, tmp_path, permno):
-        """at <= 0, lt == 0 or act == 0 -> the report gets no score."""
-        assert self._run(tmp_path)[(permno, _eom(2011, 6))] is None
-
-    def test_later_report_is_the_prior_year(self, tmp_path, tolerance):
-        """Two reports in the prior calendar year: the later one's ni is lagni."""
-        vals = self._run(tmp_path)
-        expected = self._expected(100.0, 50.0, 40.0, 20.0, 80.0, 6.0, lagni=40.0)
-        np.testing.assert_allclose(vals[(10006, _eom(2011, 6))], expected, **tolerance.TIGHT)
-
-    def test_zero_income_both_years_has_no_score(self, tmp_path):
-        assert self._run(tmp_path)[(10007, _eom(2011, 6))] is None
+    def test_unreported_current_assets_has_no_value(self, tmp_path):
+        assert self._run(tmp_path).get((10002, _eom(2011, 6))) is None
 
 
 # ===========================================================================
@@ -976,25 +920,6 @@ class TestCompositeIssueFormula:
         np.testing.assert_allclose(us[5:], [-0.01, -0.02, -0.03], **tolerance.TIGHT)
         # a non-US jkp row never feeds the US anomaly
         assert out.filter(pl.col("permno") == 20001)["composite_issue"][0] is None
-
-
-class TestWorldJkpAnomalies:
-    """World anomalies from jkp characteristics: the value at t-1 sorts month t."""
-
-    def test_value_from_previous_month(self, tolerance):
-        eoms = [_eom(2020, m) for m in (1, 2, 3, 5)]
-        world = pl.DataFrame(
-            {
-                "id": [1] * 4,
-                "excntry": ["GBR"] * 4,
-                "eom": eoms,
-                **{c: [0.1, 0.2, 0.3, 0.5] for c in MP_WORLD_JKP_CHAR.values()},
-            }
-        )
-        ag = _mp_world_compute_jkp_anomalies(world)["OSCORE"].sort("eom")
-        # January has no previous month and May's previous month is a panel gap
-        assert ag["eom"].to_list() == eoms[1:3]
-        np.testing.assert_allclose(ag["oscore"].to_list(), [0.1, 0.2], **tolerance.TIGHT)
 
 
 # ===========================================================================
@@ -2116,7 +2041,7 @@ class TestMpWorldGapReturns:
 
     def test_monthly_gap_return_is_nulled_row_kept(self, tmp_path):
         n = 3
-        chars = ["ret_12_1", "eqnpo_12m", "chcsho_12m", *MP_WORLD_JKP_CHAR.values()]
+        chars = ["ret_12_1", "eqnpo_12m", "chcsho_12m"]
         pl.DataFrame(
             {
                 "id": [1, 2, 3],
