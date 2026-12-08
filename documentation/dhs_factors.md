@@ -119,9 +119,10 @@ weekday calendar to markets with other trading weeks.
   signal then.
 - **Financial screen at formation, every country.** The authors drop a stock in
   each holding month in which it is financial. FIN drops the stocks that were
-  financial in the June of formation, by the stock's most recent industry code
-  in `world_msf` up to that June (or the holding month's code when it has
-  none); PEAD drops those that were financial at the end of the previous month.
+  financial in the June of formation, by the industry code of the stock's latest
+  `world_msf` month up to that June (a stock whose code is missing that month
+  counts as non-financial; the holding month's code is used when the stock has
+  no such month); PEAD drops those that were financial at the end of the previous month.
 - **US IR without the next report.** The authors also require the stock's
   Compustat report for the fiscal year ending in calendar year t, which is
   usually filed the following spring, so firms that delist before then drop out
@@ -206,7 +207,8 @@ announcement's value until that value's age limit.
   the FIN rule above, as in the Fama-French and HXZ factors. Such dates come
   almost all from IBES and often fall after the firm had already announced a
   later period. A date in the month of the period end or before it also counts
-  as no date (the authors drop dates up to the period end itself).
+  as no date. A comment in the authors' code requires the date to be after the
+  period end, but the code applies no such filter.
 - **Gaps in daily returns, every country:** a daily return more than
   `ABR_MAX_RET_LAG_DAYS` (5) days after the stock's previous return covers days
   outside the `abr` window and is not used.
