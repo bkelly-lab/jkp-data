@@ -305,6 +305,14 @@ FF_CCM_BACKDATE_FROM = 1963
 FF_CCM_BACKDATE_THROUGH = 1966
 FF_CCM_BACKDATE_MAX_YEARS = 5
 
+# An earnings announcement dated more than this many months after the fiscal
+# year-end counts as no date (_report_announcements), so the report counts as
+# known. Our choice: of the Compustat Global annual reports with a date, 92% are
+# announced within 6 months; dates later than 12 months come almost all from IBES,
+# their frequency stops falling, and 15% of them are dated after the firm had
+# already announced a later period, against 2-3% in months 7-12.
+ANNOUNCEMENT_MAX_LAG_MONTHS = 12
+
 # Floor on the standard deviation of raw USD `ret` over a rolling window. At or
 # below it the window counts as constant and the return-based statistics
 # (betas, residual vols and skews, correlations, residual momentum) are null.

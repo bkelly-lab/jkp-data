@@ -182,13 +182,16 @@ def test_ff_link_accounting_drops_ex_us_reports_announced_after_june(test_paths)
     # Fiscal 2019 records for the June 2020 sort. Outside the US a report announced
     # after June 2020 drops; one announced in June, one without a date, and a US
     # report announced in September stay. The announcement is the earliest date
-    # after the fiscal year-end, whatever its source.
+    # after the fiscal year-end, whatever its source, up to
+    # ANNOUNCEMENT_MAX_LAG_MONTHS (12) after it; a later date counts as no date.
     secs = [
         (20001, "001", 0),  # announced 2020-06-15: known in June
         (20002, "002", 0),  # announced 2020-07-02: dropped
         (20003, "003", 0),  # no date after the fiscal year-end: known
         (20004, "004", 0),  # IBES 2020-08-10, Compustat 2020-05-20: May, known
         (10001, "005", 1),  # US, announced 2020-09-01: US unchanged
+        (20006, "006", 0),  # announced 2020-12-15, month 12: dropped
+        (20007, "007", 0),  # only 2021-01-05, month 13: no date, known
     ]
     pl.DataFrame(
         [(i, date(2020, 6, 30), g, c) for i, g, c in secs],
@@ -206,6 +209,8 @@ def test_ff_link_accounting_drops_ex_us_reports_announced_after_june(test_paths)
             ("ibes", "004", fy, date(2020, 8, 10)),
             ("comp_na", "004", fy, date(2020, 5, 20)),
             ("comp_na", "005", fy, date(2020, 9, 1)),
+            ("ibes", "006", fy, date(2020, 12, 15)),
+            ("ibes", "007", fy, date(2021, 1, 5)),
         ],
         schema={"source": pl.String, "gvkey": pl.String, "datadate": pl.Date, "rdq": pl.Date},
         orient="row",
@@ -214,7 +219,7 @@ def test_ff_link_accounting_drops_ex_us_reports_announced_after_june(test_paths)
     out = link_accounting_to_securities(
         test_paths, comp, announced=_report_announcements(test_paths)
     )
-    assert sorted(out["id"].to_list()) == [10001, 20001, 20003, 20004]
+    assert sorted(out["id"].to_list()) == [10001, 20001, 20003, 20004, 20007]
 
 
 class TestEarlyLinks:

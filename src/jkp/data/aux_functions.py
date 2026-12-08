@@ -35,6 +35,7 @@ from .compustat_correction import (
     screen_stock_months,
 )
 from .config import (
+    ANNOUNCEMENT_MAX_LAG_MONTHS,
     BE_DEFERRED_TAX_END_YEAR,
     CALENDAR_RUN_MAX_GAP_DAYS,
     CMP_MIN_STD,
@@ -11467,9 +11468,12 @@ def _report_announcements(paths: DataPaths) -> pl.LazyFrame:
     Description:
         When each annual or interim report was first announced, from
         announcement_dates: the earliest date, from any source or periodicity, for
-        the gvkey's period ending in the fiscal year-end month, after that month-end.
+        the gvkey's period ending in the fiscal year-end month, after that month-end
+        and at most ANNOUNCEMENT_MAX_LAG_MONTHS after it. Later dates are mostly
+        recorded late, so a report with only such dates counts as having no date.
     Steps:
-        1) announcement_dates rows with rdq after the period's month-end.
+        1) announcement_dates rows with rdq after the period's month-end and in or
+           before the month ANNOUNCEMENT_MAX_LAG_MONTHS after it.
         2) Per (gvkey, fiscal year-end month) the earliest rdq, as its month-end.
     Output:
         Lazy [gvkey, fye, announced]; fye and announced are month-ends.
@@ -11477,7 +11481,13 @@ def _report_announcements(paths: DataPaths) -> pl.LazyFrame:
     fye = pl.col("datadate").dt.month_end()
     return (
         pl.scan_parquet(paths.interim_dir / "announcement_dates.parquet")
-        .filter(pl.col("rdq") > fye)
+        .filter(
+            (pl.col("rdq") > fye)
+            & (
+                pl.col("rdq").dt.month_end()
+                <= fye.dt.offset_by(f"{ANNOUNCEMENT_MAX_LAG_MONTHS}mo").dt.month_end()
+            )
+        )
         .group_by("gvkey", fye=fye)
         .agg(announced=pl.col("rdq").dt.month_end().min())
     )
