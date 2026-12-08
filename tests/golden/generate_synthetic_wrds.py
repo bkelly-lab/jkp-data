@@ -1045,6 +1045,96 @@ def gen_crsp_stksecurityinfohist(reg: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+def _gen_fundq(reg: pl.DataFrame, rng: np.random.Generator, is_global: bool) -> pl.DataFrame:
+    """Quarterly Compustat. One row per (gvkey, fiscal quarter)."""
+    sub = reg.filter(pl.col("excntry").is_in(NA_COUNTRIES) != is_global)
+    rows: list[dict] = []
+    quarter_ends = [(m, _eom_of(date(2000, m, 1))) for m in (3, 6, 9, 12)]
+    for r in sub.iter_rows(named=True):
+        inc_y, delist_y = (
+            r["inception_eom"].year,
+            (r["delisting_eom"].year if r["delisting_eom"] is not None else DATE_END.year),
+        )
+        for y in range(DATE_START.year, DATE_END.year + 1):
+            if y < inc_y or y > delist_y:
+                continue
+            for q, (month, _) in enumerate(quarter_ends, start=1):
+                datadate = _eom_of(date(y, month, 1))
+                rdq = datadate + timedelta(days=int(rng.integers(45, 90)))
+                atq = float(rng.lognormal(18.0, 1.5))
+                seqq = atq * float(rng.uniform(0.1, 0.7))
+                ceqq = max(seqq * float(rng.uniform(0.7, 1.0)), 0.0)
+                pstkq = atq * float(rng.uniform(0.0, 0.05))
+                pstkrq = pstkq * float(rng.uniform(0.9, 1.1))
+                ibq = atq * float(rng.uniform(-0.01, 0.05))
+                saleq = atq * float(rng.uniform(0.1, 0.4))
+                revtq = saleq
+                niq = ibq * float(rng.uniform(0.85, 1.05))
+                cheq = atq * float(rng.uniform(0.05, 0.2))
+                ltq = atq * float(rng.uniform(0.3, 0.8))
+                dlttq = ltq * float(rng.uniform(0.3, 0.6))
+                actq = atq * float(rng.uniform(0.3, 0.6))
+                lctq = ltq * float(rng.uniform(0.3, 0.5))
+                piq = ibq * float(rng.uniform(0.9, 1.1))
+                rec = {
+                    "gvkey": r["gvkey"],
+                    "datadate": datadate,
+                    "fyearq": y,
+                    "fqtr": q,
+                    "fyr": 12,
+                    "indfmt": "INDL",
+                    "datafmt": "HIST_STD" if is_global else "STD",
+                    "popsrc": "I" if is_global else "D",
+                    "consol": "C",
+                    "rdq": rdq,
+                    "atq": atq,
+                    "seqq": seqq,
+                    "ceqq": ceqq,
+                    "pstkq": pstkq,
+                    "pstkrq": pstkrq,
+                    "ibq": ibq,
+                    "saleq": saleq,
+                    "revtq": revtq,
+                    "niq": niq,
+                    "cheq": cheq,
+                    "ltq": ltq,
+                    "dlttq": dlttq,
+                    "actq": actq,
+                    "lctq": lctq,
+                    "piq": piq,
+                    "cshoq": float(rng.uniform(5, 500)),
+                    "ajexq": 1.0,
+                    "dvpsxq": float(rng.uniform(0.0, 2.0)),
+                    "txditcq": atq * float(rng.uniform(0.0, 0.05)),
+                }
+                if is_global:
+                    for k in (
+                        "actq",
+                        "ajexq",
+                        "cshoq",
+                        "dlttq",
+                        "dvpsxq",
+                        "lctq",
+                        "piq",
+                        "pstkrq",
+                        "revtq",
+                        "txditcq",
+                    ):
+                        rec.pop(k, None)
+                rows.append(rec)
+    df = pl.DataFrame(rows).with_columns(
+        pl.col("datadate").cast(pl.Date),
+        pl.col("rdq").cast(pl.Date),
+        pl.col("fyearq").cast(pl.Int32),
+        pl.col("fqtr").cast(pl.Int16),
+    )
+    return _round_comp(df)
+
+
+def gen_comp_fundq(reg: pl.DataFrame, rng: np.random.Generator) -> pl.DataFrame:
+    return _gen_fundq(reg, rng, is_global=False)
+
+
 def write_synthetic_wrds(out_dir: Path, seed: int = SEED) -> None:
     """Generate the synthetic WRDS-shaped parquets into ``out_dir``.
 
@@ -1081,6 +1171,32 @@ def write_synthetic_wrds(out_dir: Path, seed: int = SEED) -> None:
     _write(acc_std_ann, out_dir, "acc_std_ann")
     _write(gen_achars_world(acc_std_ann), out_dir, "achars_world")
     _write(gen_crsp_stksecurityinfohist(reg), out_dir, "crsp_stksecurityinfohist")
+
+    # Announcement-date inputs, from their own stream so the inputs above do not
+    # depend on them.
+    hrng = np.random.default_rng(seed + 2)
+    _write(gen_comp_fundq(reg, hrng).with_columns(rp=pl.lit("Q")), out_dir, "comp_fundq")
+    # No IBES rows: the synthetic firms are North American, dated by Compustat's rdq.
+    write_empty_ibes_inputs(out_dir)
+
+
+def write_empty_ibes_inputs(out_dir: Path) -> None:
+    """Zero-row ibes_actu_epsint, comp_security and comp_g_security with the columns
+    announcement_dates reads."""
+    pl.DataFrame(
+        schema={
+            "ticker": pl.Utf8,
+            "cusip": pl.Utf8,
+            "usfirm": pl.Int64,
+            "pdicity": pl.Utf8,
+            "anndats": pl.Date,
+            "pends": pl.Date,
+        }
+    ).write_parquet(out_dir / "ibes_actu_epsint.parquet")
+    for table in ("comp_security", "comp_g_security"):
+        pl.DataFrame(
+            schema={"gvkey": pl.Utf8, "ibtic": pl.Utf8, "sedol": pl.Utf8, "cusip": pl.Utf8}
+        ).write_parquet(out_dir / f"{table}.parquet")
 
 
 def main() -> None:

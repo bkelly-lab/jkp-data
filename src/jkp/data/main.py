@@ -3,6 +3,7 @@ from pathlib import Path
 from .aux_functions import (
     acc_chars_list,
     add_ret_exc_wins,
+    announcement_dates,
     ap_factors,
     bidask_hl,
     classify_stocks_size_groups,
@@ -140,6 +141,7 @@ def run_pipeline(
         interim / "acc_chars_world.parquet",
         interim / "world_data_prelim.parquet",
     )
+    announcement_dates(paths)
     gen_ff_data(
         paths,
         interim / "ff_factors_monthly.parquet",

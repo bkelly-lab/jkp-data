@@ -9,6 +9,8 @@ Synthetic input layout (generated into a temp dir by ``generate_synthetic_wrds``
   world_msf.parquet, world_dsf.parquet,
   acc_std_ann.parquet, achars_world.parquet,
   market_returns_daily.parquet                     -> interim_dir
+  comp_fundq.parquet, ibes_actu_epsint.parquet,
+  comp_security.parquet, comp_g_security.parquet   -> raw_tables_dir
 """
 
 from __future__ import annotations
@@ -30,6 +32,10 @@ RAW_FILES: tuple[str, ...] = (
     "crsp_msf_v2.parquet",
     "crsp_dsf_v2.parquet",
     "crsp_stksecurityinfohist.parquet",
+    "comp_fundq.parquet",
+    "ibes_actu_epsint.parquet",
+    "comp_security.parquet",
+    "comp_g_security.parquet",
 )
 INTERIM_FILES: tuple[str, ...] = (
     "world_msf.parquet",

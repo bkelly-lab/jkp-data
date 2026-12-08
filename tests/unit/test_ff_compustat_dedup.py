@@ -19,6 +19,7 @@ from datetime import date
 import polars as pl
 
 from jkp.data.aux_functions import (
+    _report_announcements,
     link_accounting_to_securities,
     load_jkp_annual_accounting,
     select_ff_fiscal_records,
@@ -175,6 +176,45 @@ def test_ff_link_accounting_record_without_jkp_values_dropped(test_paths):
     _write_us_msf(test_paths, [(10001, date(2020, 6, 30), "001")])
     comp = select_ff_fiscal_records(load_jkp_annual_accounting(test_paths))
     assert link_accounting_to_securities(test_paths, comp).height == 0
+
+
+def test_ff_link_accounting_drops_ex_us_reports_announced_after_june(test_paths):
+    # Fiscal 2019 records for the June 2020 sort. Outside the US a report announced
+    # after June 2020 drops; one announced in June, one without a date, and a US
+    # report announced in September stay. The announcement is the earliest date
+    # after the fiscal year-end, whatever its source.
+    secs = [
+        (20001, "001", 0),  # announced 2020-06-15: known in June
+        (20002, "002", 0),  # announced 2020-07-02: dropped
+        (20003, "003", 0),  # no date after the fiscal year-end: known
+        (20004, "004", 0),  # IBES 2020-08-10, Compustat 2020-05-20: May, known
+        (10001, "005", 1),  # US, announced 2020-09-01: US unchanged
+    ]
+    pl.DataFrame(
+        [(i, date(2020, 6, 30), g, c) for i, g, c in secs],
+        schema={"id": pl.Int64, "eom": pl.Date, "gvkey": pl.String, "source_crsp": pl.Int64},
+        orient="row",
+    ).with_columns(excntry=pl.lit("GBR")).write_parquet(
+        test_paths.interim_dir / "world_msf.parquet"
+    )
+    fy = date(2019, 12, 31)
+    pl.DataFrame(
+        [
+            ("comp_na", "001", fy, date(2020, 6, 15)),
+            ("comp_na", "002", fy, date(2020, 7, 2)),
+            ("comp_na", "003", fy, date(2019, 12, 31)),
+            ("ibes", "004", fy, date(2020, 8, 10)),
+            ("comp_na", "004", fy, date(2020, 5, 20)),
+            ("comp_na", "005", fy, date(2020, 9, 1)),
+        ],
+        schema={"source": pl.String, "gvkey": pl.String, "datadate": pl.Date, "rdq": pl.Date},
+        orient="row",
+    ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
+    comp = _comp([(g, 2019, 50.0, 0.1, 0.2) for _, g, _ in secs])
+    out = link_accounting_to_securities(
+        test_paths, comp, announced=_report_announcements(test_paths)
+    )
+    assert sorted(out["id"].to_list()) == [10001, 20001, 20003, 20004]
 
 
 class TestEarlyLinks:

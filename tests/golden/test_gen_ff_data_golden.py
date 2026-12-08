@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from jkp.data.aux_functions import gen_ff_data
+from jkp.data.aux_functions import announcement_dates, gen_ff_data
 from jkp.data.paths import DataPaths
 from tests.golden._golden_helpers import (
     regen_or_compare,
@@ -39,6 +39,7 @@ def test_gen_ff_data_golden(
     test_paths: DataPaths, synthetic_wrds_dir: Path, request: pytest.FixtureRequest
 ) -> None:
     stage_synthetic_slices(test_paths, synthetic_wrds_dir)
+    announcement_dates(test_paths)
     gen_ff_data(
         test_paths,
         monthly_factors_path=test_paths.interim_dir / "ff_factors_monthly.parquet",

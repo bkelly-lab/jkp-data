@@ -1156,6 +1156,7 @@ def download_raw_data_tables(
         "comp.g_fundq",
         "comp.secd",
         "comp.g_secd",
+        "ibes.actu_epsint",
     ]
 
     # Tables with a known date column are filtered to end_date during download.
@@ -1170,6 +1171,7 @@ def download_raw_data_tables(
         "comp.fundq": "datadate",
         "comp.g_funda": "datadate",
         "comp.g_fundq": "datadate",
+        "ibes.actu_epsint": "anndats",
     }
 
     conninfo = gen_wrds_connection_info(username)
@@ -10504,6 +10506,7 @@ def link_accounting_to_securities(
     comp: pl.DataFrame,
     *,
     dff_path: Path | None = None,
+    announced: pl.LazyFrame | None = None,
 ) -> pl.DataFrame:
     """
     Description:
@@ -10523,6 +10526,10 @@ def link_accounting_to_securities(
            month: a link that ended or moved between the fiscal year-end and June.
         5) With dff_path, union DFF BE (add_dff_book_equity) into the US CRSP records,
            to extend coverage to 1926; other records pass through.
+        6) With announced (_report_announcements), outside the US (every security
+           not from CRSP) a fiscal year y-1 record announced after June y is not
+           known at the June y sort and drops, as if the report were missing; a
+           record without an announcement date counts as known.
     Output:
         Eager [gvkey, id, year, datadate, be, op, inv]; id is the security, the
         permno for CRSP.
@@ -10588,7 +10595,24 @@ def link_accounting_to_securities(
     us = linked.filter("crsp").drop("crsp")
     if dff_path is not None:
         us = add_dff_book_equity(us, dff_path)
-    return pl.concat([us, linked.filter(~pl.col("crsp")).drop("crsp")], how="vertical_relaxed")
+    ex_us = linked.filter(~pl.col("crsp")).drop("crsp")
+    if announced is not None:
+        ex_us = (
+            ex_us.lazy()
+            .join(
+                announced,
+                left_on=["gvkey", pl.col("datadate").dt.month_end()],
+                right_on=["gvkey", "fye"],
+                how="left",
+            )
+            .filter(
+                pl.col("announced").is_null()
+                | (pl.col("announced") <= pl.date(pl.col("year") + 1, 6, 30))
+            )
+            .select(ex_us.columns)
+            .collect()
+        )
+    return pl.concat([us, ex_us], how="vertical_relaxed")
 
 
 def load_dff_be(path: Path) -> pl.DataFrame:
@@ -10697,7 +10721,8 @@ def compute_ff_annual_characteristics(paths: DataPaths, panel: pl.DataFrame) -> 
         table. A US CRSP security's records belong to its company, the permco in
         world_msf, so every share class of a company carries the company's values.
     Steps:
-        1) Fiscal year y-1 records (link_accounting_to_securities on select_ff_fiscal_records),
+        1) Fiscal year y-1 records (link_accounting_to_securities on select_ff_fiscal_records;
+           outside the US without the reports announced after June y),
            mapped to the unit (the permco for a CRSP security, else the security; a
            security not in world_msf has no unit and drops). A unit-year with several
            records keeps the Compustat record (one with BE, then the latest fiscal
@@ -10726,7 +10751,9 @@ def compute_ff_annual_characteristics(paths: DataPaths, panel: pl.DataFrame) -> 
         .unique()
     )
     records = (
-        link_accounting_to_securities(paths, comp, dff_path=get_dff_be_path())
+        link_accounting_to_securities(
+            paths, comp, dff_path=get_dff_be_path(), announced=_report_announcements(paths)
+        )
         .lazy()
         .rename({"id": "security"})
         .join(unit, on="security", how="inner")
@@ -11311,6 +11338,149 @@ def gen_ff_data(
         daily_momentum_assignments,
         FACTOR_MIN_STOCKS_PF,
     ).write_parquet(daily_factors_path)
+
+
+def _compustat_na_filter() -> pl.Expr:
+    """Standard Compustat NA screen (INDL/STD/D/C), shared by the FF, HXZ and
+    mispricing funda/fundq loaders."""
+    return (
+        (pl.col("indfmt") == "INDL")
+        & (pl.col("datafmt") == "STD")
+        & (pl.col("popsrc") == "D")
+        & (pl.col("consol") == "C")
+    )
+
+
+def _ibes_gvkey_link(
+    ibes: pl.LazyFrame, sec: pl.LazyFrame, ibes_key: pl.Expr, comp_key: pl.Expr
+) -> pl.LazyFrame:
+    """IBES ticker -> gvkey through one identifier: IBES rows keyed by `ibes_key`
+    joined to security-master rows keyed by `comp_key`; per ticker the gvkey with
+    the most matching IBES rows wins, then the lowest gvkey. Returns [ticker, gvkey]."""
+    keys = sec.filter(comp_key.is_not_null()).select(comp_key.alias("k"), "gvkey").unique()
+    return (
+        ibes.filter(pl.col("cusip").is_not_null())
+        .select("ticker", ibes_key.alias("k"))
+        .join(keys, on="k", how="inner")
+        .group_by("ticker", "gvkey")
+        .agg(n=pl.len())
+        .sort(["ticker", "n", "gvkey"], descending=[False, True, False])
+        .unique(subset=["ticker"], keep="first", maintain_order=True)
+        .select("ticker", "gvkey")
+    )
+
+
+@measure_time
+def announcement_dates(paths: DataPaths) -> None:
+    """
+    Description:
+        Earnings announcement dates as the sources report them, in one table for every
+        consumer; main.py builds it once, before the factor builders read it. Raw
+        facts only: no date is chosen across sources and no frequency is derived;
+        consumers apply their own rules.
+    Steps:
+        1) Compustat North America quarterly reports (comp_fundq, standard NA filter):
+           every report with its rdq as reported (null when Compustat has none) and its
+           reporting periodicity rp.
+        2) IBES international actuals (ibes_actu_epsint): usfirm == 0
+           rows with QTR, SAN or ANN periodicity. Rows repeated across measures (EPS,
+           FFO, ...) collapse to one.
+        3) IBES ticker -> gvkey, one gvkey per ticker, searching both Compustat
+           security masters (global and North America): SEDOL, then CUSIP
+           (_ibes_gvkey_link), then Compustat's ibtic (lowest gvkey per ticker) for
+           tickers neither identifier links. The IBES cusip field holds either a
+           2-letter country code plus the first 6 SEDOL characters (matched to
+           sedol[:6]) or an 8-character CUSIP (matched to cusip[:8]).
+    Output:
+        interim/announcement_dates.parquet: [source ("comp_na" | "ibes"), gvkey,
+        datadate (Compustat datadate | IBES pends), fyearq, fqtr, fyr (Compustat only),
+        rdq (Compustat rdq | IBES anndats), periodicity (Compustat rp | IBES pdicity)].
+    """
+    parts = [
+        pl.scan_parquet(paths.raw_tables_dir / "comp_fundq.parquet")
+        .filter(_compustat_na_filter())
+        .select(
+            source=pl.lit("comp_na"),
+            gvkey=pl.col("gvkey").cast(pl.Utf8),
+            datadate=pl.col("datadate").cast(pl.Date),
+            fyearq=pl.col("fyearq").cast(pl.Int64),
+            fqtr=pl.col("fqtr").cast(pl.Int64),
+            fyr=pl.col("fyr").cast(pl.Int64),
+            rdq=pl.col("rdq").cast(pl.Date),
+            periodicity=pl.col("rp").cast(pl.Utf8),
+        )
+    ]
+    # the link votes over these rows, so it sees the same rows the table keeps
+    ibes = pl.scan_parquet(paths.raw_tables_dir / "ibes_actu_epsint.parquet").filter(
+        (pl.col("usfirm") == 0)
+        & pl.col("pdicity").is_in(["QTR", "SAN", "ANN"])
+        & pl.col("ticker").is_not_null()
+        & pl.col("anndats").is_not_null()
+        & pl.col("pends").is_not_null()
+    )
+    sec = pl.concat(
+        [
+            pl.scan_parquet(paths.raw_tables_dir / f).select("gvkey", "ibtic", "sedol", "cusip")
+            for f in ("comp_g_security.parquet", "comp_security.parquet")
+        ]
+    ).with_columns(pl.col("gvkey").cast(pl.Utf8))
+    sedol_form = pl.col("cusip").str.contains(r"^[A-Z]{2}[0-9A-Z]{6}$")
+    by_sedol = _ibes_gvkey_link(
+        ibes.filter(sedol_form),
+        sec,
+        pl.col("cusip").str.slice(2, 6),
+        pl.col("sedol").str.slice(0, 6),
+    )
+    by_cusip = _ibes_gvkey_link(
+        ibes.filter(~sedol_form), sec, pl.col("cusip"), pl.col("cusip").str.slice(0, 8)
+    )
+    by_ibtic = (
+        sec.filter(pl.col("ibtic").is_not_null() & pl.col("gvkey").is_not_null())
+        .select(pl.col("ibtic").alias("ticker"), "gvkey")
+        .unique()
+        .sort(["ticker", "gvkey"])
+        .unique(subset=["ticker"], keep="first", maintain_order=True)
+    )
+    link = by_sedol
+    for nxt in (by_cusip, by_ibtic):
+        link = pl.concat([link, nxt.join(link, on="ticker", how="anti")])
+    parts.append(
+        ibes.join(link, on="ticker", how="inner")
+        .select(
+            source=pl.lit("ibes"),
+            gvkey="gvkey",
+            datadate=pl.col("pends").cast(pl.Date),
+            fyearq=pl.lit(None, pl.Int64),
+            fqtr=pl.lit(None, pl.Int64),
+            fyr=pl.lit(None, pl.Int64),
+            rdq=pl.col("anndats").cast(pl.Date),
+            periodicity=pl.col("pdicity").cast(pl.Utf8),
+        )
+        .unique()
+        .sort(["gvkey", "datadate", "rdq", "periodicity"])
+    )
+    pl.concat(parts).sink_parquet(paths.interim_dir / "announcement_dates.parquet")
+
+
+def _report_announcements(paths: DataPaths) -> pl.LazyFrame:
+    """
+    Description:
+        When each annual or interim report was first announced, from
+        announcement_dates: the earliest date, from any source or periodicity, for
+        the gvkey's period ending in the fiscal year-end month, after that month-end.
+    Steps:
+        1) announcement_dates rows with rdq after the period's month-end.
+        2) Per (gvkey, fiscal year-end month) the earliest rdq, as its month-end.
+    Output:
+        Lazy [gvkey, fye, announced]; fye and announced are month-ends.
+    """
+    fye = pl.col("datadate").dt.month_end()
+    return (
+        pl.scan_parquet(paths.interim_dir / "announcement_dates.parquet")
+        .filter(pl.col("rdq") > fye)
+        .group_by("gvkey", fye=fye)
+        .agg(announced=pl.col("rdq").dt.month_end().min())
+    )
 
 
 def _build_industry_daily_returns(
