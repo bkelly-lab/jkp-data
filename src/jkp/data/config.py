@@ -354,6 +354,10 @@ MP_PERF_IDX = [4, 9, 10, 7, 5]  # DISTRESS, OSCORE, ROA, MOMENTUM, GP_ADJ
 # reporting.
 MP_DISTRESS_RDQ_FALLBACK_M = 3
 MP_DISTRESS_CAP_EXTRA_M = 3
+# DISTRESS is used in the factors only once the security has been in the score's market panel
+# for the score month and the 12 before it (the 12 months EXRETAVG averages), as SY's code
+# needs 12 months of the security's own returns (_mp_distress_usable).
+MP_DISTRESS_MIN_SEC_MONTHS = 13
 
 # Ohlson (1980) O-score coefficient set (Table 4, Model 1)
 MP_OSCORE_BETAS = {

@@ -72,6 +72,7 @@ from .config import (
     MP_ANNUAL_JKP_CHAR,
     MP_ANOMALY_LIST,
     MP_DISTRESS_CAP_EXTRA_M,
+    MP_DISTRESS_MIN_SEC_MONTHS,
     MP_DISTRESS_RDQ_FALLBACK_M,
     MP_LAG_M,
     MP_MGMT_PCT_COLS,
@@ -8893,11 +8894,12 @@ def _mp_distress_acc_panel(jkp_interim_dir: Path, raw_dir: Path) -> pl.DataFrame
 
 
 def _mp_distress_scores(jkp_interim_dir: Path, raw_dir: Path) -> pl.DataFrame:
-    """[gvkey, eom, distress]: the CHS score of jkp's chs_distress (S&P 500 market inputs,
-    daily SIGMA, fills and winsorization per country-month over jkp's main sample) with the
-    accounting inputs on announcement dates (_mp_distress_acc_panel), dropped in months past
+    """[gvkey, eom, distress, sec_months]: the CHS score of jkp's chs_distress (S&P 500 market
+    inputs, daily SIGMA, fills and winsorization per country-month over jkp's main sample) with
+    the accounting inputs on announcement dates (_mp_distress_acc_panel), dropped in months past
     the report's staleness cap. eom is the month whose return the score sorts, in every
-    country."""
+    country. sec_months: consecutive months, up to eom, that the market panel has used the
+    security it uses at eom (filtered when the factors are built, _mp_distress_usable)."""
     market = _distress_market_panel(
         pl.scan_parquet(jkp_interim_dir / "world_msf.parquet"),
         pl.scan_parquet(raw_dir / "crsp_a_indexes_msp500.parquet"),
@@ -8909,8 +8911,31 @@ def _mp_distress_scores(jkp_interim_dir: Path, raw_dir: Path) -> pl.DataFrame:
     )
     acc = _mp_distress_acc_panel(jkp_interim_dir, raw_dir)
     panel = market.join(acc.drop("stale"), on=["gvkey", "eom"], how="left")
-    return _distress_score(_distress_inputs(panel, sigma)).join(
-        acc.filter(col("stale")).select("gvkey", "eom"), on=["gvkey", "eom"], how="anti"
+    new_spell = (col("id") != col("id").shift(1).over("gvkey")) | (
+        _month_diff(col("eom"), col("eom").shift(1).over("gvkey")) != 1
+    )
+    sec_months = (
+        market.select("gvkey", "eom", "id")
+        .sort("gvkey", "eom")
+        .with_columns(spell=new_spell.fill_null(True).cum_sum().over("gvkey"))
+        .with_columns(sec_months=pl.int_range(1, pl.len() + 1).over("gvkey", "spell"))
+        .select("gvkey", "eom", "sec_months")
+    )
+    return (
+        _distress_score(_distress_inputs(panel, sigma))
+        .join(acc.filter(col("stale")).select("gvkey", "eom"), on=["gvkey", "eom"], how="anti")
+        .join(sec_months, on=["gvkey", "eom"], how="left")
+    )
+
+
+def _mp_distress_usable(jkp_interim_dir: Path) -> pl.LazyFrame:
+    """[gvkey, eom, distress]: the scores of mp_distress.parquet (_mp_distress_scores) whose
+    security has been in the market panel at least MP_DISTRESS_MIN_SEC_MONTHS consecutive
+    months, so that its 12 averaged excess returns are its own (SY's code works per security)."""
+    return (
+        pl.scan_parquet(jkp_interim_dir / "mp_distress.parquet")
+        .filter(col("sec_months") >= MP_DISTRESS_MIN_SEC_MONTHS)
+        .select("gvkey", "eom", "distress")
     )
 
 
@@ -8925,11 +8950,7 @@ def _mp_compute_distress(interim_dir: Path, jkp_interim_dir: Path) -> None:
         pl.scan_parquet(interim_dir / "crsp_monthly.parquet")
         .select(col("permno").cast(pl.Int64), "eom")
         .join(link, on=["permno", "eom"], how="left")
-        .join(
-            pl.scan_parquet(jkp_interim_dir / "mp_distress.parquet"),
-            on=["gvkey", "eom"],
-            how="left",
-        )
+        .join(_mp_distress_usable(jkp_interim_dir), on=["gvkey", "eom"], how="left")
         .select("eom", "permno", "distress")
         .collect()
         .write_parquet(interim_dir / "distress.parquet")
@@ -9783,7 +9804,7 @@ def _mp_world_build_anomalies_panel(
     anomalies["DISTRESS"] = (
         world_data.lazy()
         .select("eom", "id", "excntry", col("gvkey").cast(pl.Utf8))
-        .join(pl.scan_parquet(jkp_interim_dir / "mp_distress.parquet"), on=["gvkey", "eom"])
+        .join(_mp_distress_usable(jkp_interim_dir), on=["gvkey", "eom"])
         .select("eom", "id", "excntry", "distress")
         .sort("id", "eom")
         .collect()

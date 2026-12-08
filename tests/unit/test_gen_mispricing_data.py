@@ -50,6 +50,7 @@ from jkp.data.aux_functions import (
     _mp_daily_vw_returns,
     _mp_diff_legs,
     _mp_distress_acc_panel,
+    _mp_distress_usable,
     _mp_double_sort_buckets,
     _mp_filter_full_buckets,
     _mp_load_funda,
@@ -1311,6 +1312,22 @@ class TestMpDistressAccPanel:
         expected |= {_eom(2010, m): None for m in (8, 9, 10)}
         expected |= {_eom(2010, m): 12.0 for m in (11, 12)} | {_eom(2011, m): 12.0 for m in (1, 2)}
         assert got == expected
+
+
+class TestMpDistressUsable:
+    """A score enters the factors once its security has 13 consecutive months in the panel."""
+
+    def test_filters_short_security_history(self, tmp_path):
+        pl.DataFrame(
+            {
+                "gvkey": ["000001", "000001", "000002"],
+                "eom": [_eom(2000, 1), _eom(2000, 2), _eom(2000, 1)],
+                "distress": [-7.0, -7.1, -6.0],
+                "sec_months": [12, 13, 40],
+            }
+        ).write_parquet(tmp_path / "mp_distress.parquet")
+        out = _mp_distress_usable(tmp_path).collect().sort("gvkey", "eom")
+        assert out.rows() == [("000001", _eom(2000, 2), -7.1), ("000002", _eom(2000, 1), -6.0)]
 
 
 # ===========================================================================
