@@ -632,8 +632,9 @@ def _annual_signals(
     monkeypatch.setattr(af, "load_jkp_annual_accounting", lambda paths: None)
     monkeypatch.setattr(af, "select_ff_fiscal_records", lambda acc: None)
     monkeypatch.setattr(af, "_report_announcements", lambda paths: None)
+    monkeypatch.setattr(af, "drop_late_reports", lambda acc, announced: None)
     monkeypatch.setattr(
-        af, "link_accounting_to_securities", lambda paths, comp, *, dff_path, announced: records
+        af, "link_accounting_to_securities", lambda paths, comp, *, dff_path, ex_us_comp: records
     )
     out = compute_ff_annual_characteristics(test_paths, panel)
     assert out.select("id", "port_year").is_duplicated().sum() == 0

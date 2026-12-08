@@ -445,6 +445,29 @@ class TestComputeHxzAnnualCharacteristics:
             (200001, 2019, 0.05, 1.0),
         ]
 
+    def test_row_report_announced_after_june_is_not_used(self, test_paths):
+        """GBR g10's fiscal 2018 report is announced in August 2019, after the June 2019
+        sort: port_year 2019 has no record; the US rows are unchanged."""
+        _write_characteristic_inputs(test_paths)
+        pl.DataFrame(
+            {
+                "source": ["ibes"],
+                "gvkey": ["g10"],
+                "datadate": [date(2018, 12, 31)],
+                "rdq": [date(2019, 8, 5)],
+            }
+        ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
+        out = compute_hxz_annual_characteristics(test_paths)
+        assert out.select("id", "port_year").rows() == [
+            (10, 2018),
+            (10, 2020),
+            (30, 2018),
+            (30, 2019),
+            (31, 2018),
+            (31, 2019),
+            (200001, 2019),
+        ]
+
     def test_us_ia_lag_after_link(self, test_paths):
         """US I/A (at_gr1) needs the security at the previous fiscal year-end: permno
         30 trades from June 2000, so the 1999 report is no lag and fiscal 2000 has no
