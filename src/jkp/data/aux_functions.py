@@ -8842,22 +8842,13 @@ def _mp_distress_acc_panel(jkp_interim_dir: Path, raw_dir: Path) -> pl.DataFrame
                 per_report("achars_world.parquet", "", False),
             ]
         )
-        .join(
-            us,
-            left_on=["gvkey", col("datadate").dt.month_end()],
-            right_on=["gvkey", "eom"],
-            how="left",
-        )
+        .with_columns(eom=col("datadate").dt.month_end())
+        .join(us, on=["gvkey", "eom"], how="left")
         .filter(col("quarterly") | ~col("us").fill_null(False))
         .sort("gvkey", "datadate", "quarterly", descending=[False, False, True])
         .unique(["gvkey", "datadate"], keep="first", maintain_order=True)
         .join(rdq, on=["gvkey", "datadate"], how="left")
-        .join(
-            ibes,
-            left_on=["gvkey", col("datadate").dt.month_end()],
-            right_on=["gvkey", "eom"],
-            how="left",
-        )
+        .join(ibes, on=["gvkey", "eom"], how="left")
         .with_columns(
             start=_mp_offset_months(
                 pl.when(ann > col("datadate"))
