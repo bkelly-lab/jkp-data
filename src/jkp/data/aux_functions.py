@@ -10470,7 +10470,9 @@ def load_jkp_annual_accounting(paths: DataPaths) -> pl.DataFrame:
         data library now adds minority interest; we follow the data library.
     Steps:
         1) acc_std_ann report rows: be_x and op = ope_x / (be_x + MI), null when
-           be_x is (BE <= 0), with MI = coalesce(mibt, mib + mibn) and missing parts 0.
+           be_x is (BE <= 0) or be_x + MI <= 0, with MI = coalesce(mibt, mib + mibn)
+           and missing parts 0. A negative denominator would flip OP's sign, so a
+           loss-making firm would sort as robust.
            Since 2009 Compustat splits minority interest into redeemable (mib) and
            non-redeemable (mibn) parts, with mibt = mib + mibn; before 2009 mib is
            the total.
@@ -10495,7 +10497,7 @@ def load_jkp_annual_accounting(paths: DataPaths) -> pl.DataFrame:
             "gvkey",
             "datadate",
             "be_x",
-            op=safe_div(pl.col("ope_x"), pl.col("be_x") + mi, "op"),
+            op=safe_div(pl.col("ope_x"), pl.col("be_x") + mi, "op", mode=3),
         )
         .join(at_gr1, on=["gvkey", "datadate"], how="left")
         .collect()
@@ -10544,6 +10546,7 @@ def link_accounting_to_securities(
     comp: pl.DataFrame,
     *,
     dff_path: Path | None = None,
+    announced: pl.LazyFrame | None = None,
 ) -> pl.DataFrame:
     """
     Description:
@@ -10563,6 +10566,10 @@ def link_accounting_to_securities(
            month: a link that ended or moved between the fiscal year-end and June.
         5) With dff_path, union DFF BE (add_dff_book_equity) into the US CRSP records,
            to extend coverage to 1926; other records pass through.
+        6) With announced (_report_announcements), outside the US (every security
+           not from CRSP) a fiscal year y-1 record announced after June y is not
+           known at the June y sort and drops, as if the report were missing; a
+           record without an announcement date counts as known.
     Output:
         Eager [gvkey, id, year, datadate, be, op, inv]; id is the security, the
         permno for CRSP.
@@ -10628,7 +10635,24 @@ def link_accounting_to_securities(
     us = linked.filter("crsp").drop("crsp")
     if dff_path is not None:
         us = add_dff_book_equity(us, dff_path)
-    return pl.concat([us, linked.filter(~pl.col("crsp")).drop("crsp")], how="vertical_relaxed")
+    ex_us = linked.filter(~pl.col("crsp")).drop("crsp")
+    if announced is not None:
+        ex_us = (
+            ex_us.lazy()
+            .join(
+                announced,
+                left_on=["gvkey", pl.col("datadate").dt.month_end()],
+                right_on=["gvkey", "fye"],
+                how="left",
+            )
+            .filter(
+                pl.col("announced").is_null()
+                | (pl.col("announced") <= pl.date(pl.col("year") + 1, 6, 30))
+            )
+            .select(ex_us.columns)
+            .collect()
+        )
+    return pl.concat([us, ex_us], how="vertical_relaxed")
 
 
 def load_dff_be(path: Path) -> pl.DataFrame:
@@ -10737,7 +10761,8 @@ def compute_ff_annual_characteristics(paths: DataPaths, panel: pl.DataFrame) -> 
         table. A US CRSP security's records belong to its company, the permco in
         world_msf, so every share class of a company carries the company's values.
     Steps:
-        1) Fiscal year y-1 records (link_accounting_to_securities on select_ff_fiscal_records),
+        1) Fiscal year y-1 records (link_accounting_to_securities on select_ff_fiscal_records;
+           outside the US without the reports announced after June y),
            mapped to the unit (the permco for a CRSP security, else the security; a
            security not in world_msf has no unit and drops). A unit-year with several
            records keeps the Compustat record (one with BE, then the latest fiscal
@@ -10766,7 +10791,9 @@ def compute_ff_annual_characteristics(paths: DataPaths, panel: pl.DataFrame) -> 
         .unique()
     )
     records = (
-        link_accounting_to_securities(paths, comp, dff_path=get_dff_be_path())
+        link_accounting_to_securities(
+            paths, comp, dff_path=get_dff_be_path(), announced=_report_announcements(paths)
+        )
         .lazy()
         .rename({"id": "security"})
         .join(unit, on="security", how="inner")
@@ -10814,7 +10841,8 @@ def ff_sort_definitions() -> dict[str, tuple[str, list[str], pl.Expr]]:
         - B/M: positive beme and June ME; beme needs December t-1 ME, which only a
           unit in the FF universe that December has.
         - OP and INV: positive June and December t-1 ME (French requires both for all
-          four FF5 sorts); OP also needs positive BE.
+          four FF5 sorts); OP also needs positive BE and positive BE plus minority
+          interest.
         - Momentum: the 2-12 signal and positive ME (ME at t-1 in the momentum frame,
           compute_ff_momentum_signal).
     Steps:
@@ -11488,6 +11516,27 @@ def announcement_dates(paths: DataPaths) -> None:
     pl.concat(parts).sink_parquet(paths.interim_dir / "announcement_dates.parquet")
 
 
+def _report_announcements(paths: DataPaths) -> pl.LazyFrame:
+    """
+    Description:
+        When each annual or interim report was first announced, from
+        announcement_dates: the earliest date, from any source or periodicity, for
+        the gvkey's period ending in the fiscal year-end month, after that month-end.
+    Steps:
+        1) announcement_dates rows with rdq after the period's month-end.
+        2) Per (gvkey, fiscal year-end month) the earliest rdq, as its month-end.
+    Output:
+        Lazy [gvkey, fye, announced]; fye and announced are month-ends.
+    """
+    fye = pl.col("datadate").dt.month_end()
+    return (
+        pl.scan_parquet(paths.interim_dir / "announcement_dates.parquet")
+        .filter(pl.col("rdq") > fye)
+        .group_by("gvkey", fye=fye)
+        .agg(announced=pl.col("rdq").dt.month_end().min())
+    )
+
+
 def compute_hxz_us_quarterly_roe(paths: DataPaths) -> pl.DataFrame:
     """
     Description:
@@ -11659,12 +11708,7 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
         Eager [id, eom, roe], sorted by (id, eom).
     """
     fye = pl.col("datadate").dt.month_end()
-    announced = (
-        pl.scan_parquet(paths.interim_dir / "announcement_dates.parquet")
-        .filter(pl.col("rdq") > fye)
-        .group_by("gvkey", fye=fye)
-        .agg(announced=pl.col("rdq").dt.month_end().min())
-    )
+    announced = _report_announcements(paths)
     row = (
         pl.scan_parquet(paths.interim_dir / "acc_std_ann.parquet")
         .sort(["gvkey", "curcd", "datadate"])
