@@ -5409,12 +5409,13 @@ def pitroski_f(df, name="f_score"):
 def ohlson_o(df, name="o_score"):
     """
     Description:
-        Ohlson O-score using financial ratios and earnings dynamics.
+        Ohlson (1980) Model 1 O-score, with total liabilities in leverage and pretax income
+        as funds from operations, as in Ohlson (1980) and Dichev (1998); size is not deflated.
 
     Steps:
-        1) Build features: lev=debt/at_x, roe=nix_x/at_x, cacl=cl_x/ca_x, lat=log(at_x),
-        wc=(ca_x−cl_x)/at_x, ffo=(pi_x+dp)/lt, neg_eq=1[lt>at_x], neg_earn=1[both nix_x<0], nich=(Δnix)/( |nix|+|nix₋₁| ).
-        2) Apply linear index: −1.32 −0.407*lat +6.03*lev +1.43*wc +0.076*cacl −1.72*neg_eq −2.37*roe −1.83*ffo +0.285*neg_earn −0.52*nich.
+        1) Build features: lev=lt/at_x, roe=nix_x/at_x, cacl=cl_x/ca_x, lat=log(at_x),
+        wc=(ca_x−cl_x)/at_x, ffo=pi_x/lt, neg_eq=1[lt>at_x], neg_earn=1[both nix_x<0], nich=(Δnix)/( |nix|+|nix₋₁| ).
+        2) Apply linear index: −1.32 −0.407*lat +6.03*lev −1.43*wc +0.076*cacl −1.72*neg_eq −2.37*roe −1.83*ffo +0.285*neg_earn −0.521*nich.
 
     Output:
         DataFrame with '{name}' continuous score.
@@ -5428,7 +5429,7 @@ def ohlson_o(df, name="o_score"):
     )
     col1 = (pl.when(c1).then(exp_aux1).otherwise(fl_none())).alias("__o_neg_earn")
     col2 = (pl.when(c2).then(exp_aux2).otherwise(fl_none())).alias("__o_nich")
-    col3 = safe_div("debt_x", "at_x", "__o_lev", 3)
+    col3 = safe_div("lt", "at_x", "__o_lev", 3)
     col4 = safe_div("nix_x", "at_x", "__o_roe", 3)
     col5 = safe_div("cl_x", "ca_x", "__o_cacl", 3)
     col6 = (pl.when(col("at_x") > 0).then(col("at_x").log()).otherwise(fl_none())).alias("__o_lat")
@@ -5437,9 +5438,9 @@ def ohlson_o(df, name="o_score"):
         .then((col("ca_x") - col("cl_x")) / col("at_x"))
         .otherwise(fl_none())
     ).alias("__o_wc")
-    col8 = (
-        pl.when(col("lt") > 0).then((col("pi_x") + col("dp")) / col("lt")).otherwise(fl_none())
-    ).alias("__o_ffo")
+    col8 = (pl.when(col("lt") > 0).then(col("pi_x") / col("lt")).otherwise(fl_none())).alias(
+        "__o_ffo"
+    )
     col9 = (
         pl.when((col("lt").is_not_null()) & (col("at_x").is_not_null()))
         .then((col("lt") > col("at_x")).cast(pl.Int32))
@@ -5459,7 +5460,7 @@ def ohlson_o(df, name="o_score"):
                 - 2.37 * col("__o_roe")
                 - 1.83 * col("__o_ffo")
                 + 0.285 * col("__o_neg_earn")
-                - 0.52 * col("__o_nich")
+                - 0.521 * col("__o_nich")
             ).alias(name)
         )
     )

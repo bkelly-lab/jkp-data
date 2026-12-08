@@ -346,7 +346,7 @@ class TestOhlsonO:
 
     Formula coefficients:
         -1.32 - 0.407*log(TA) + 6.03*TLTA - 1.43*WCTA + 0.076*CLCA
-        - 1.72*OENEG - 2.37*NITA - 1.83*FUTL + 0.285*INTWO - 0.52*CHIN
+        - 1.72*OENEG - 2.37*NITA - 1.83*FUTL + 0.285*INTWO - 0.521*CHIN
 
     Higher O-score indicates higher probability of bankruptcy.
     """

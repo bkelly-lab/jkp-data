@@ -2449,12 +2449,12 @@ $\\
             \begin{itemize}
                 \item Create helper variables:
                 \begin{align*}
-                    \_o\_lat_t &= AT\mbox{*}_{t-1} \\
-                    \_o\_lev_t &= \frac{DEBT\mbox{*}_t}{AT\mbox{*}_t} \\
+                    \_o\_lat_t &= \log(AT\mbox{*}_t) \\
+                    \_o\_lev_t &= \frac{LT_t}{AT\mbox{*}_t} \\
                     \_o\_wc_t &= \frac{CA\mbox{*}_t - CL\mbox{*}_t}{AT\mbox{*}_t}  \\
                     \_o\_roe_t &= \frac{NIX\mbox{*}_t}{AT\mbox{*}_t} \\
                     \_o\_cacl_t &= \frac{CL\mbox{*}_t}{CA\mbox{*}_t} \\
-                    \_o\_ffo_t &= \frac{PI\mbox{*}_t + DP_t}{LT_t} \\
+                    \_o\_ffo_t &= \frac{PI\mbox{*}_t}{LT_t} \\
                     \_o\_neg\_eq_t &= 1 \text{ if } LT_t > AT\mbox{*}_t, \text{ otherwise } 0 \\
                     \_o\_neg\_earn &= 1 \text{ if } NIX\mbox{*}_t < 0 \text{ and } NIX\mbox{*}_{t-12} < 0 \\
                     \_o\_nich_t &= \frac{NIX\mbox{*}_t - NIX\mbox{*}_{t-12}}{|NIX\mbox{*}_t| +  |NIX\mbox{*}_{t-12}|} 
@@ -2466,7 +2466,7 @@ $\\
             
                 \item Characteristic:
                 \begin{align*}
-                    o\_score_t =& -1.37 - 0.407 \times \_o\_lat_t + 6.03 \times \_o\_lev_t + 1.43 \times \_o\_wc_t + \\ &0.076 \times \_o\_cacl_t - 1.72 \times \_o\_neg\_eq_t - 2.37 \times \_o\_roe_t - \\ &1.83 \times \_o\_ffo_t + 0.285 \times \_o\_neg\_earn_t - 0.52 \times \_o\_nich_t
+                    o\_score_t =& -1.32 - 0.407 \times \_o\_lat_t + 6.03 \times \_o\_lev_t - 1.43 \times \_o\_wc_t + \\ &0.076 \times \_o\_cacl_t - 1.72 \times \_o\_neg\_eq_t - 2.37 \times \_o\_roe_t - \\ &1.83 \times \_o\_ffo_t + 0.285 \times \_o\_neg\_earn_t - 0.521 \times \_o\_nich_t
                 \end{align*}
             \end{itemize}
             
