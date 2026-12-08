@@ -109,15 +109,23 @@ class TestBuildDhsPanel:
         assert out["me_lag1"].to_list() == [None, 10.0]
         assert out["bp_pool"].to_list() == [True, False]
 
-    def test_us_stale_price_keeps_its_me(self, test_paths):
-        """A CRSP price from before the month's last trading day keeps JKP's ME, as
-        the authors' code does (FF and HXZ null it)."""
+    def test_us_stale_price_has_no_me(self, test_paths):
+        """February's CRSP price is from before the month's last trading day: the row
+        keeps its return (weighted by January's ME) but has no ME, so March has no
+        weight, as in the FF and HXZ factors."""
         _write_panel_inputs(
             test_paths,
-            [{"id": 1, "eom": _FEB, "me": 20.0, "mthprcdt": date(2020, 2, 27), **_NYSE}],
+            [
+                {"id": 1, "eom": _JAN, "me": 10.0, **_NYSE},
+                {"id": 1, "eom": _FEB, "me": 20.0, "mthprcdt": date(2020, 2, 27), **_NYSE},
+                {"id": 1, "eom": _MAR, "me": 30.0, **_NYSE},
+            ],
         )
 
-        assert build_dhs_panel(test_paths)["me"].to_list() == [20.0]
+        out = build_dhs_panel(test_paths).sort("date")
+
+        assert out["me"].to_list() == [10.0, None, 30.0]
+        assert out["me_lag1"].to_list() == [None, 10.0, None]
 
     def test_stock_keeps_the_month_it_leaves_its_exchange(self, test_paths):
         """Security 1 is on NYSE at the end of January and off the major exchanges
@@ -418,6 +426,25 @@ class TestAssignDhsFinPortfolios:
 
         assert sorted(_ports(out, "fin_port", _JUL)) == [1, 2]
 
+    def test_a_stale_june_price_leaves_the_sort(self):
+        """Stock 4's June row has no ME (a stale price): it neither sets the IR
+        breakpoints, which come from 1-3, nor is sorted that year."""
+        panel = pl.concat(
+            [
+                self._held([1, 2, 3]),
+                self._held([4]).with_columns(
+                    me=pl.when(pl.col("date") == _JUN).then(None).otherwise(pl.col("me"))
+                ),
+            ]
+        )
+        ir = {1: 0.1, 2: 0.2, 3: 0.3, 4: 0.9}
+        out = assign_dhs_fin_portfolios(
+            panel, _issuance([(i, 2020, None, v) for i, v in ir.items()]), self._MEDIAN,
+            min_stocks_bp=3,
+        )  # fmt: skip
+
+        assert _ports(out, "fin_port", _JUL) == {1: "SL", 2: "SM", 3: "SM"}
+
     def test_financial_screen_at_formation(self):
         """Stock 1 was financial in June: not sorted for the year. Stock 2 becomes
         financial in July, after formation: sorted in July and August."""
@@ -505,6 +532,22 @@ class TestAssignDhsPeadPortfolios:
         )
 
         assert sorted(_ports(out, "pead_port", _JUL)) == [1, 2]
+
+    def test_a_stale_price_does_not_set_breakpoints(self):
+        """Stock 4's June row has no ME (a stale price): it doesn't set July's
+        breakpoints (from 1-3) and, without July's weight, isn't sorted."""
+        panel = _panel(
+            [{"id": i, "date": d} for i in (1, 2, 3) for d in (_JUN, _JUL)]
+            + [{"id": 4, "date": _JUN, "me": None}, {"id": 4, "date": _JUL, "me_lag1": None}]
+        )
+        out = assign_dhs_pead_portfolios(
+            panel,
+            pl.DataFrame({"id": [1, 2, 3, 4], "eom": [_JUN] * 4, "abr": [0.1, 0.2, 0.3, 0.9]}),
+            _size_medians([(US_EXCNTRY, _JUN, 10.0)]),
+            min_stocks_bp=3,
+        )
+
+        assert _ports(out, "pead_port", _JUL) == {1: "SL", 2: "SM", 3: "SM"}
 
     def test_no_previous_median_no_sort(self):
         panel = _panel([{"id": i, "date": d} for i in range(1, 4) for d in (_JUN, _JUL)])

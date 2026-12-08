@@ -174,6 +174,11 @@ announcement's value until that value's age limit.
 - **Returns:** JKP's `world_msf` and `world_dsf`, so US returns include CRSP's
   delisting return. Outside the US, a monthly return that covers more than one
   calendar month is not used.
+- **Stale prices, US:** a monthly row whose CRSP price is from before the month's
+  last trading day keeps its return but has no ME, as in the Fama-French and HXZ
+  factors. It does not set breakpoints, a FIN stock whose June price is stale is
+  not sorted that year, and the stock has no weight, so no PEAD sort, the next
+  month. The authors' code uses CRSP's ME without a check on the price date.
 - **Financial firms outside the US:** the first classification present: NAICS
   sectors 52 and 53, else SIC 6000-6999, else GICS sectors 40 and 60. A stock
   with no code counts as non-financial.

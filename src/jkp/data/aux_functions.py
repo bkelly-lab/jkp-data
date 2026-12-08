@@ -12303,12 +12303,14 @@ def build_dhs_panel(paths: DataPaths) -> pl.DataFrame:
         keeps a month in which the stock was in the sample at its start, so a stock
         that leaves its exchange that month earns the month's return; their code
         checks the exchange at month end, which would drop it with information from
-        after the portfolio is formed. ME is JKP's, also when CRSP's last price is
-        from before the month's last trading day. From DHS_FIRST_YEAR.
+        after the portfolio is formed. A US row whose CRSP price is from before the
+        month's last trading day (last_day_prc false) keeps its return but has no ME,
+        as in the FF and HXZ factors: it can't be sized, set breakpoints or give the
+        next month's weight. From DHS_FIRST_YEAR.
     Steps:
         1) load_ff_universe; id = the security (sec); a return spanning a gap
            (ret_lag_dif over one month) is null.
-        2) Keep rows with a return and ME > 0.
+        2) Keep rows with a return and ME > 0; null ME where last_day_prc is false.
         3) is_fin from JKP's world_msf (_is_financial); is_fin_june, FIN's financial
            screen at formation: is_fin of the stock's last world_msf month up to the
            June that starts the July-June year, else the month's.
@@ -12330,6 +12332,7 @@ def build_dhs_panel(paths: DataPaths) -> pl.DataFrame:
             "date",
             "me",
             "bp_pool",
+            "last_day_prc",
             id="sec",
             ret=pl.when(pl.col("ret_lag_dif") <= _ff_max_gap("monthly")).then(pl.col("ret")),
         )
@@ -12338,6 +12341,7 @@ def build_dhs_panel(paths: DataPaths) -> pl.DataFrame:
             & (pl.col("me") > 0)
             & (pl.col("date").dt.year() >= DHS_FIRST_YEAR)
         )
+        .with_columns(me=pl.when("last_day_prc").then(pl.col("me")))
         .join(
             industry.select("id", "sic", "naics", "gics", date="eom"),
             on=["id", "date"],
@@ -12568,8 +12572,8 @@ def assign_dhs_fin_portfolios(
         A stock-month is sorted when the stock has NS or IR
         (compute_dhs_issuance_characteristics) for the year and was not financial
         in the June of formation (is_fin_june; the authors screen each holding
-        month). Breakpoints are per country and year over the June rows of the
-        stocks in the breakpoint pool and not financial in June, when the sort is
+        month). Breakpoints are per country and year over the June rows with ME of
+        the stocks in the breakpoint pool and not financial in June, when the sort is
         formed (the authors take the stocks of the pool in the first holding month,
         so a stock without a July return does not count), with min_stocks_bp
         stocks: NS L at or below
@@ -12578,7 +12582,8 @@ def assign_dhs_fin_portfolios(
         percentile (DHS_QUINTILE_BREAKPOINTS); otherwise M, and no class without
         breakpoints. Issuance: H when one class is H and the other H or missing, L
         likewise, else M; not sorted with neither class. Size by the stock's ME in
-        the June of port_year against that June's size median (_dhs_size).
+        the June of port_year against that June's size median (_dhs_size); a stock
+        whose June row has no ME (a stale price) is not sorted that year.
     Steps:
         1) Sorted stock-months; one row per stock and year, its first.
         2) NS and IR breakpoints per (excntry, port_year) from the June pool rows
@@ -12600,6 +12605,7 @@ def assign_dhs_fin_portfolios(
             (pl.col("date").dt.month() == 6)
             & ~pl.col("is_fin")
             & pl.col("bp_pool").fill_null(False)
+            & pl.col("me").is_not_null()
         )
         .select("excntry", "id", port_year=july_june_year() + 1)
         .join(issuance, on=["id", "port_year"])
@@ -12656,7 +12662,7 @@ def assign_dhs_fin_portfolios(
         )
     )
     june_me = panel.filter(pl.col("date").dt.month() == 6).select(
-        "id", me_june="me", port_year=july_june_year() + 1
+        "id", me_june="me", port_year=july_june_year() + 1, june_row=pl.lit(True)
     )
     june_median = size_medians.filter(pl.col("date").dt.month() == 6).select(
         "excntry", "sizemedn", port_year=pl.col("date").dt.year().cast(pl.Int32)
@@ -12665,6 +12671,7 @@ def assign_dhs_fin_portfolios(
         sorted_months.join(issuance_class, on=["id", "port_year"])
         .join(june_me, on=["id", "port_year"], how="left")
         .join(june_median, on=["excntry", "port_year"], how="left")
+        .filter(~(pl.col("june_row").fill_null(False) & pl.col("me_june").is_null()))
         .select("id", "date", fin_port=_dhs_size("me_june") + pl.col("issuance"))
         .filter(pl.col("fin_port").is_not_null())
     )
@@ -12684,8 +12691,8 @@ def assign_dhs_pead_portfolios(
         (is_fin_lag1; the authors screen the holding month), has an abr at the end
         of the previous month (announcement_return) and ME then (me_lag1).
         Breakpoints per (excntry, date) over the previous month's rows of the
-        stocks in the breakpoint pool, not financial and with an abr then, when the
-        sort is formed (the authors take the stocks of the pool in the holding
+        stocks in the breakpoint pool, not financial and with ME and an abr then,
+        when the sort is formed (the authors take the stocks of the pool in the holding
         month, so a stock without a return in it does not count), with
         min_stocks_bp stocks: L at or below the 20th and H above the 80th
         percentile (DHS_QUINTILE_BREAKPOINTS), else M. Size by me_lag1 against the
@@ -12717,7 +12724,7 @@ def assign_dhs_pead_portfolios(
         formation,
         [("abr", lo, "abr_lo"), ("abr", hi, "abr_hi")],
         group_keys=keys,
-        pool=~pl.col("is_fin") & pl.col("bp_pool").fill_null(False),
+        pool=~pl.col("is_fin") & pl.col("bp_pool").fill_null(False) & pl.col("me").is_not_null(),
         min_stocks=min_stocks_bp,
     )
     previous_median = size_medians.select(
