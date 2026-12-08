@@ -127,6 +127,16 @@ class TestBuildDhsPanel:
         assert out["me"].to_list() == [10.0, None, 30.0]
         assert out["me_lag1"].to_list() == [None, 10.0, None]
 
+    def test_first_year(self, test_paths):
+        """first_year drops the months before it; None keeps the full history."""
+        _write_panel_inputs(
+            test_paths,
+            [{"id": 1, "eom": date(1965, 12, 31), **_NYSE}, {"id": 1, "eom": _JAN, **_NYSE}],
+        )
+
+        assert build_dhs_panel(test_paths, 1966)["date"].to_list() == [_JAN]
+        assert build_dhs_panel(test_paths, None).height == 2
+
     def test_stock_keeps_the_month_it_leaves_its_exchange(self, test_paths):
         """Security 1 is on NYSE at the end of January and off the major exchanges
         at the end of February: it keeps February (in the sample at its start), out

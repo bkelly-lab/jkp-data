@@ -363,9 +363,10 @@ ABR_REGULAR_DAY_SHARE = 0.5
 ABR_MAX_AGE_MONTHS = {"QTR": 6, "SAN": 9, "ANN": 15}
 
 # Daniel, Hirshleifer and Sun (2020) factors. First year of the panel in every country;
-# in the US also of Compustat fiscal years (a 1966 report has no previous year, so no
-# NS) and of the 60-month IR window (the first US IR is June 1971).
-DHS_FIRST_YEAR = 1966
+# in the US also of Compustat fiscal years (that year's report has no previous year, so
+# no NS) and of the 60-month IR window. None uses JKP's full history; 1966 reproduces
+# the authors' data, whose CRSP download starts then (the first US IR is June 1971).
+DHS_FIRST_YEAR: int | None = None
 # Their NS breakpoints: the negative issuers split at their median (low issuance at
 # or below it), the positive ones at their 70th percentile (high issuance above it).
 DHS_NS_NEG_BREAKPOINT = 0.50

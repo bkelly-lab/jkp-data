@@ -12294,7 +12294,12 @@ def gen_hxz_data(
     )
 
 
-def build_dhs_panel(paths: DataPaths) -> pl.DataFrame:
+def _from_year(date: pl.Expr, first_year: int | None) -> pl.Expr:
+    """True from first_year on; always true when first_year is None."""
+    return pl.lit(True) if first_year is None else date.dt.year() >= first_year
+
+
+def build_dhs_panel(paths: DataPaths, first_year: int | None = DHS_FIRST_YEAR) -> pl.DataFrame:
     """
     Description:
         The monthly stock panel of the DHS factors: the FF universe (load_ff_universe),
@@ -12306,7 +12311,8 @@ def build_dhs_panel(paths: DataPaths) -> pl.DataFrame:
         after the portfolio is formed. A US row whose CRSP price is from before the
         month's last trading day (last_day_prc false) keeps its return but has no ME,
         as in the FF and HXZ factors: it can't be sized, set breakpoints or give the
-        next month's weight. From DHS_FIRST_YEAR.
+        next month's weight. From first_year (DHS_FIRST_YEAR; None for the full
+        history).
     Steps:
         1) load_ff_universe; id = the security (sec); a return spanning a gap
            (ret_lag_dif over one month) is null.
@@ -12339,7 +12345,7 @@ def build_dhs_panel(paths: DataPaths) -> pl.DataFrame:
         .filter(
             pl.col("ret").is_not_null()
             & (pl.col("me") > 0)
-            & (pl.col("date").dt.year() >= DHS_FIRST_YEAR)
+            & _from_year(pl.col("date"), first_year)
         )
         .with_columns(me=pl.when("last_day_prc").then(pl.col("me")))
         .join(
@@ -12388,7 +12394,9 @@ def _previous_year_be(unit: str) -> pl.Expr:
     return pl.when(consecutive).then(pl.col("be_x").shift(1).over(unit))
 
 
-def compute_dhs_issuance_characteristics(paths: DataPaths) -> pl.DataFrame:
+def compute_dhs_issuance_characteristics(
+    paths: DataPaths, first_year: int | None = DHS_FIRST_YEAR
+) -> pl.DataFrame:
     """
     Description:
         The two issuance signals of the FIN factor of Daniel, Hirshleifer and Sun
@@ -12403,10 +12411,11 @@ def compute_dhs_issuance_characteristics(paths: DataPaths) -> pl.DataFrame:
         - US (CRSP securities), as the authors' code: a report links to the
           securities that carry its gvkey in world_msf at its fiscal year end, one
           report per security and year (the latest), from Compustat fiscal year
-          DHS_FIRST_YEAR, whose report has no NS; book equity is lagged along the
+          first_year (DHS_FIRST_YEAR; None for the full history), whose report has
+          no NS; book equity is lagged along the
           security, so it may come from the security's previous gvkey. IR needs a
           return in each of the 60 calendar months up to the June, counting from
-          DHS_FIRST_YEAR. One departure: the authors also require the security's
+          first_year. One departure: the authors also require the security's
           report of fy = June year, usually filed the next spring, which drops
           firms that disappear in between (look-ahead).
         - Elsewhere: every world_data_prelim June row, with its gvkey's reports. A
@@ -12464,7 +12473,7 @@ def compute_dhs_issuance_characteristics(paths: DataPaths) -> pl.DataFrame:
     # Compustat's fiscal year: one ending in January to May belongs to the year before
     fyear = pl.col("datadate").dt.year() - (pl.col("datadate").dt.month() <= 5).cast(pl.Int32)
     us_reports = (
-        reports.filter(fyear >= DHS_FIRST_YEAR)
+        reports.filter(pl.lit(True) if first_year is None else fyear >= first_year)
         .with_columns(eom=pl.col("datadate").dt.month_end())
         .join(
             pl.scan_parquet(interim / "world_msf.parquet")
@@ -12474,12 +12483,15 @@ def compute_dhs_issuance_characteristics(paths: DataPaths) -> pl.DataFrame:
         )
         .sort("id", "fy", "datadate", "gvkey")
         .unique(["id", "fy"], keep="last", maintain_order=True)
-        .with_columns(ns=pl.when(fyear > DHS_FIRST_YEAR).then(ns), be_prev=_previous_year_be("id"))
+        .with_columns(
+            ns=ns if first_year is None else pl.when(fyear > first_year).then(ns),
+            be_prev=_previous_year_be("id"),
+        )
     )
     full_window = (
         pl.col("ret").is_not_null()
         & (pl.col("ret_lag_dif") == 1)
-        & (pl.col("eom").dt.year() >= DHS_FIRST_YEAR)
+        & _from_year(pl.col("eom"), first_year)
     )
     us_ir = (
         prelim.filter((pl.col("excntry") == US_EXCNTRY) & (pl.col("source_crsp") == 1))
@@ -12512,7 +12524,7 @@ def compute_dhs_issuance_characteristics(paths: DataPaths) -> pl.DataFrame:
         prelim.filter(
             (pl.col("excntry") != US_EXCNTRY)
             & (pl.col("eom").dt.month() == 6)
-            & (pl.col("eom").dt.year() >= DHS_FIRST_YEAR)
+            & _from_year(pl.col("eom"), first_year)
         )
         .select("id", "gvkey", "ir", port_year=june_year)
         .join(
@@ -12787,13 +12799,19 @@ def compute_dhs_factor_returns(
 
 
 @measure_time
-def gen_dhs_data(paths: DataPaths, monthly_factors_path: Path, daily_factors_path: Path) -> None:
+def gen_dhs_data(
+    paths: DataPaths,
+    monthly_factors_path: Path,
+    daily_factors_path: Path,
+    first_year: int | None = DHS_FIRST_YEAR,
+) -> None:
     """
     Description:
         Build the FIN and PEAD factors of Daniel, Hirshleifer and Sun (2020) for
         every country, monthly and daily. The rules, which of them follow the
         authors and which are our implementation choices, are in
-        documentation/dhs_factors.md.
+        documentation/dhs_factors.md. first_year (DHS_FIRST_YEAR) starts the data
+        in that year; None uses JKP's full history, 1966 reproduces the authors'.
     Steps:
         1) Monthly panel (build_dhs_panel) and the FF size medians
            (size_breakpoints over build_ff_firm_panel).
@@ -12808,12 +12826,12 @@ def gen_dhs_data(paths: DataPaths, monthly_factors_path: Path, daily_factors_pat
         - <monthly_factors_path> [excntry, eom, fin_dhs, pead_dhs]
         - <daily_factors_path> [excntry, date, fin_dhs, pead_dhs]
     """
-    panel = build_dhs_panel(paths)
+    panel = build_dhs_panel(paths, first_year)
     size_medians = size_breakpoints(
         build_ff_firm_panel(paths, "monthly"), "ff", FACTOR_MIN_STOCKS_BP
     )
     fin = assign_dhs_fin_portfolios(
-        panel, compute_dhs_issuance_characteristics(paths), size_medians
+        panel, compute_dhs_issuance_characteristics(paths, first_year), size_medians
     )
     pead = assign_dhs_pead_portfolios(
         panel, pl.read_parquet(paths.interim_dir / "announcement_return.parquet"), size_medians
