@@ -43,7 +43,7 @@ market factor nor the expected-growth factor of the q5 model.
 One code path serves every country. The functions appear in build order in
 aux_functions.py:
 
-1. `announcement_dates`, a pipeline step run from main.py before `gen_hxz_data`,
+1. `announcement_dates`, a pipeline step run from main.py before `gen_ff_data`,
    writes `interim/announcement_dates.parquet`. It holds the announcement date
    (`rdq`, null when missing) of every Compustat North America fiscal quarter,
    and the announcement date (`anndats`) of every IBES non-US quarterly,
@@ -132,9 +132,14 @@ Fama-French builder (documentation/ff_factors.md).
   also needs a `world_msf` row at the previous fiscal year-end, so a year
   before it traded, such as a pre-IPO year that Compustat backfilled, gives no
   I/A. Outside the US, as in the Fama-French builder, a fiscal year t-1 report
-  announced after June 30 of year t (the earliest date in
-  `announcement_dates`) is not known at the June sort and is not used, as if
-  it were missing; a report without an announcement date is used.
+  announced after June 30 of year t is not known at the June sort and is not
+  used, as if it were missing; a report without an announcement date is used.
+  A report's announcement is the earliest date in `announcement_dates`
+  (Compustat `rdq` or IBES `anndats`) for the period ending in the fiscal
+  year-end month, after that month ends. A date more than 12 months after the
+  fiscal year-end (`ANNOUNCEMENT_MAX_LAG_MONTHS`) counts as no date: beyond 12
+  months the dates, almost all from IBES, stop thinning out and often fall
+  after the firm had already announced a later period.
 - **Two fiscal calendars, US:** when a firm changes its fiscal year-end and two
   calendars report the same quarter end, the established calendar's quarter
   counts, as in JKP's accounting data.
@@ -143,10 +148,8 @@ Fama-French builder (documentation/ff_factors.md).
   Zhang (2020). Roe is null without a report exactly 12 months earlier, for
   example after a change of fiscal year-end, and when that book equity is not
   positive. A report is used from the month after its announcement for 18
-  months (`HXZ_ROW_ROE_MAX_LAG_MONTHS`); the announcement is the earliest date
-  in `announcement_dates` (Compustat `rdq` or IBES `anndats`) for the period
-  ending in the fiscal year-end month, after that month ends. An announcement more than 18 months
-  after the fiscal year-end gives no Roe. A report without an announcement date
+  months (`HXZ_ROW_ROE_MAX_LAG_MONTHS`), with the announcement defined as for
+  I/A above. A report without an announcement date
   is used from 6 months after the fiscal year-end
   (`HXZ_ROW_ROE_FALLBACK_LAG_MONTHS`) to 23 months after it, a lag by which
   about 90% of the reports that have an announcement date had been announced.

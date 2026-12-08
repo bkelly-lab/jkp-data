@@ -35,6 +35,7 @@ from .compustat_correction import (
     screen_stock_months,
 )
 from .config import (
+    ANNOUNCEMENT_MAX_LAG_MONTHS,
     BE_DEFERRED_TAX_END_YEAR,
     CALENDAR_RUN_MAX_GAP_DAYS,
     CMP_MIN_STD,
@@ -11521,9 +11522,12 @@ def _report_announcements(paths: DataPaths) -> pl.LazyFrame:
     Description:
         When each annual or interim report was first announced, from
         announcement_dates: the earliest date, from any source or periodicity, for
-        the gvkey's period ending in the fiscal year-end month, after that month-end.
+        the gvkey's period ending in the fiscal year-end month, after that month-end
+        and at most ANNOUNCEMENT_MAX_LAG_MONTHS after it. Later dates are mostly
+        recorded late, so a report with only such dates counts as having no date.
     Steps:
-        1) announcement_dates rows with rdq after the period's month-end.
+        1) announcement_dates rows with rdq after the period's month-end and in or
+           before the month ANNOUNCEMENT_MAX_LAG_MONTHS after it.
         2) Per (gvkey, fiscal year-end month) the earliest rdq, as its month-end.
     Output:
         Lazy [gvkey, fye, announced]; fye and announced are month-ends.
@@ -11531,7 +11535,13 @@ def _report_announcements(paths: DataPaths) -> pl.LazyFrame:
     fye = pl.col("datadate").dt.month_end()
     return (
         pl.scan_parquet(paths.interim_dir / "announcement_dates.parquet")
-        .filter(pl.col("rdq") > fye)
+        .filter(
+            (pl.col("rdq") > fye)
+            & (
+                pl.col("rdq").dt.month_end()
+                <= fye.dt.offset_by(f"{ANNOUNCEMENT_MAX_LAG_MONTHS}mo").dt.month_end()
+            )
+        )
         .group_by("gvkey", fye=fye)
         .agg(announced=pl.col("rdq").dt.month_end().min())
     )
@@ -11694,12 +11704,13 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
            values: null without a report exactly 12 months earlier, e.g. after a gap
            year or a fiscal year-end change. acc_std_ann is in USD, each record at
            the FX rate of its own datadate. Usable from the month after its
-           announcement to HXZ_ROW_ROE_MAX_LAG_MONTHS after it; an announcement more
-           than HXZ_ROW_ROE_MAX_LAG_MONTHS after the fiscal year-end gives no Roe.
-           The announcement is the earliest date in announcement_dates (any source
-           or periodicity) for the gvkey's period ending in the fiscal year-end
-           month, after that month-end; without one, Roe counts as announced in the
-           month before HXZ_ROW_ROE_FALLBACK_LAG_MONTHS after the fiscal year-end.
+           announcement to HXZ_ROW_ROE_MAX_LAG_MONTHS after it. The announcement is
+           _report_announcements': the earliest date in announcement_dates (any
+           source or periodicity) for the gvkey's period ending in the fiscal
+           year-end month, after that month-end and at most
+           ANNOUNCEMENT_MAX_LAG_MONTHS after it; without one, Roe counts as
+           announced in the month before HXZ_ROW_ROE_FALLBACK_LAG_MONTHS after the
+           fiscal year-end.
         3) Each report over its window; per (gvkey, US or not, month) the latest
            fiscal period wins, even with a null Roe, as in JKP, where the newest
            report replaces the previous one: the month then has no Roe.
@@ -11735,10 +11746,7 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
             "roe",
             us=pl.lit(False),
             first=pl.col("announced").dt.offset_by("1mo"),
-            last=pl.when(
-                pl.col("announced")
-                <= fye.dt.offset_by(f"{HXZ_ROW_ROE_MAX_LAG_MONTHS}mo").dt.month_end()
-            ).then(pl.col("announced").dt.offset_by(f"{HXZ_ROW_ROE_MAX_LAG_MONTHS}mo")),
+            last=pl.col("announced").dt.offset_by(f"{HXZ_ROW_ROE_MAX_LAG_MONTHS}mo"),
         )
     )
     us = (
