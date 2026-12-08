@@ -8847,8 +8847,8 @@ def _mp_distress_acc_panel(jkp_interim_dir: Path, raw_dir: Path) -> pl.DataFrame
         .filter(col("quarterly") | ~col("us").fill_null(False))
         .sort("gvkey", "datadate", "quarterly", descending=[False, False, True])
         .unique(["gvkey", "datadate"], keep="first", maintain_order=True)
-        .join(rdq, on=["gvkey", "datadate"], how="left")
-        .join(ibes, on=["gvkey", "eom"], how="left")
+        .join(rdq, on=["gvkey", "datadate"], how="left", maintain_order="left")
+        .join(ibes, on=["gvkey", "eom"], how="left", maintain_order="left")
         .with_columns(
             start=_mp_offset_months(
                 pl.when(ann > col("datadate"))
