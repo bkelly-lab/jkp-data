@@ -1008,35 +1008,38 @@ class TestRoaFormula:
 
     def _run(self, tmp_path) -> pl.DataFrame:
         d = [date(2010, 3, 31), date(2010, 6, 30), date(2010, 9, 30), date(2010, 12, 31)]
+        d += [date(2011, 9, 30)]
         pl.DataFrame(
             {
-                "gvkey": ["001000"] * 5,
-                "datadate": [d[0], d[1], d[1], d[2], d[3]],
+                "gvkey": ["001000"] * 6,
+                "datadate": [d[0], d[1], d[1], d[2], d[3], d[4]],
                 "public_date": [_eom(2010, 7), _eom(2010, 10), _eom(2010, 11), _eom(2011, 1)]
-                + [_eom(2011, 4)],
-                "niq_at_qitem": [0.01, 0.05, 0.05, 0.02, 0.03],
+                + [_eom(2011, 4), _eom(2012, 1)],
+                "niq_at_qitem": [0.01, 0.05, 0.05, 0.02, 0.03, 0.04],
             }
         ).write_parquet(tmp_path / "qchars_world.parquet")
         pl.DataFrame(
             {
-                "gvkey": ["001000"] * 4,
-                "datadate": d,
-                "at": [100.0, 110.0, None, 130.0],
+                "gvkey": ["001000"] * 5,
+                "datadate": d[:4] + [date(2011, 6, 30)],
+                "at": [100.0, 110.0, None, 130.0, 140.0],
             }
         ).write_parquet(tmp_path / "acc_std_qtr.parquet")
         live = [(_eom(2010, 5), _eom(2010, 8)), (_eom(2010, 8), _eom(2010, 11))]
         live += [(_eom(2010, 11), _eom(2011, 2)), (_eom(2011, 2), _eom(2011, 5))]
+        live += [(_eom(2011, 11), _eom(2012, 2))]
         pl.DataFrame(
             {
-                "permno": [10001] * 4,
-                "gvkey": ["001000"] * 4,
+                "permno": [10001] * 5,
+                "gvkey": ["001000"] * 5,
                 "datadate": d,
                 "rdq": [r for r, _ in live],
                 "rdq_crsp": [r for r, _ in live],
                 "lead_rdq_crsp": [n for _, n in live],
             }
         ).write_parquet(tmp_path / "compustat_quarterly.parquet")
-        months = [_eom(2010, m) for m in range(5, 13)] + [_eom(2011, m) for m in range(1, 6)]
+        months = [_eom(2010, m) for m in range(5, 13)] + [_eom(2011, m) for m in range(1, 13)]
+        months += [_eom(2012, 1)]
         pl.DataFrame({"permno": [10001] * len(months), "eom": months}).write_parquet(
             tmp_path / "crsp_monthly.parquet"
         )
@@ -1060,6 +1063,12 @@ class TestRoaFormula:
         vals = self._run(tmp_path)
         np.testing.assert_allclose(vals[_eom(2010, 11)], 0.02, rtol=1e-12)
         assert vals[_eom(2011, 2)] is None and vals[_eom(2011, 4)] is None
+
+    def test_previous_quarterly_row_six_months_back_is_missing(self, tmp_path):
+        """The September 2011 quarter has niq_at and reported at 3 months earlier, but the
+        permno's previous quarterly row is December 2010, 9 months back."""
+        vals = self._run(tmp_path)
+        assert vals[_eom(2011, 11)] is None and vals[_eom(2012, 1)] is None
 
 
 # ===========================================================================

@@ -8677,7 +8677,8 @@ def _mp_compute_roa(
     monthly grid) of each of SY's quarterly rows, live from the month after the quarter's
     announcement (rdq) until the next one. As in SY, the quarter 3 months earlier must report
     total assets (at, nonzero; jkp's at_x also fills a missing at from liabilities and
-    equity), and the permno's first quarterly row has no ROA."""
+    equity), and the permno's previous quarterly row must be less than 6 months back (so
+    its first quarterly row has no ROA)."""
     niq = (
         pl.scan_parquet(jkp_interim_dir / "qchars_world.parquet")
         .filter(col("niq_at_qitem").is_not_null())
@@ -8697,7 +8698,7 @@ def _mp_compute_roa(
         pl.read_parquet(interim_dir / "compustat_quarterly.parquet")
         .select("permno", "gvkey", "datadate", "rdq", "rdq_crsp", "lead_rdq_crsp")
         .sort("permno", "datadate")
-        .filter(col("datadate").shift(1).over("permno").is_not_null())
+        .filter(_mp_month_diff(col("datadate"), col("datadate").shift(1).over("permno")) < 6)
         .join(niq, on=["gvkey", "datadate"])
         .join(
             reported_at_lag,
