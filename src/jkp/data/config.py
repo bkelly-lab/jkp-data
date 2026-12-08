@@ -346,18 +346,13 @@ MP_MGMT_IDX = [
 ]  # INVASSET, ACCRUAL_ADJ, COMPOSITE_ISSUE, NOA, ASSET_GROWTH, STOCK_ISSUE
 MP_PERF_IDX = [4, 9, 10, 7, 5]  # DISTRESS, OSCORE, ROA, MOMENTUM, GP_ADJ
 
-# CHS distress (Campbell-Hilscher-Szilagyi) coefficient set
-MP_DISTRESS_BETAS = {
-    "intercept": -9.164,
-    "NIMTAAVG": -20.264,
-    "TLMTA": 1.416,
-    "EXRETAVG": -7.129,
-    "SIGMA": 1.411,
-    "RSIZE": -0.045,
-    "CASHMTA": -2.132,
-    "MB": 0.075,
-    "PRICE": -0.058,
-}
+# Stambaugh-Yuan DISTRESS timing (_mp_distress_acc_panel): a report without an announcement
+# date counts as announced at the end of the third month after its period end (SY's code);
+# a report is used at most the firm's reporting interval (months since its previous report,
+# at most 12) plus MP_DISTRESS_CAP_EXTRA_M months after its period end, our choice so that
+# an old report cannot fill a gap in the firm's reporting.
+MP_DISTRESS_RDQ_FALLBACK_M = 3
+MP_DISTRESS_CAP_EXTRA_M = 3
 
 # Ohlson (1980) O-score coefficient set (Table 4, Model 1)
 MP_OSCORE_BETAS = {
@@ -394,7 +389,6 @@ MP_WORLD_JKP_CHAR = {
     "NOA": "noa_at",  # higher NOA -> overpriced (asc)
     "OSCORE": "o_score",  # higher O -> overpriced (asc)
     "ROA": "niq_at",  # higher ROA -> underpriced; flip -> descending
-    "DISTRESS": "distress",  # higher distress -> overpriced (asc)
 }
 
 # SY anomalies taken from jkp's annual characteristics (achars_world) in the US and ex

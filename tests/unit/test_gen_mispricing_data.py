@@ -49,15 +49,7 @@ from jkp.data.aux_functions import (
     _mp_compute_roa,
     _mp_daily_vw_returns,
     _mp_diff_legs,
-    _mp_distress_book_equity_mb,
-    _mp_distress_bounds,
-    _mp_distress_cs_mean,
-    _mp_distress_exretavg,
-    _mp_distress_lagged_inputs,
-    _mp_distress_market_inputs,
-    _mp_distress_nimtaavg,
-    _mp_distress_score,
-    _mp_distress_sigma,
+    _mp_distress_acc_panel,
     _mp_double_sort_buckets,
     _mp_filter_full_buckets,
     _mp_load_funda,
@@ -77,7 +69,6 @@ from jkp.data.aux_functions import (
 )
 from jkp.data.config import (
     MP_ANOMALY_LIST,
-    MP_DISTRESS_BETAS,
     MP_MGMT_IDX,
     MP_MIN_OBS_PF_WORLD,
     MP_MIN_STKS_BP_WORLD,
@@ -1181,434 +1172,121 @@ class TestRoaFormula:
 
 
 # ===========================================================================
-# TestMpDistressMarketInputs
+# TestMpDistressAccPanel
 # ===========================================================================
 
 
-class TestMpDistressMarketInputs:
-    """Tests for _mp_distress_market_inputs: PRICE, EXRET, RSIZE, and lag gating."""
+class TestMpDistressAccPanel:
+    """DISTRESS accounting inputs on announcement dates (_mp_distress_acc_panel). NIMTA
+    identifies the report; eom is the month whose return the report sorts."""
 
-    def _make_m3_full(self, n_months: int = 3) -> pl.DataFrame:
-        """Build minimal crsp_monthly_full-like frame."""
-        eoms = [_eom(2000, m) for m in range(1, n_months + 1)]
-        return pl.DataFrame(
+    # (gvkey, datadate, quarterly, NIMTA)
+    REPORTS = [
+        ("000001", date(2009, 12, 31), False, 9.0),  # US annual: not used
+        ("000001", date(2010, 3, 31), True, 1.0),  # rdq 25 Apr -> May-Jul
+        ("000001", date(2010, 6, 30), True, 2.0),  # rdq 28 Jul -> Aug, last: to Nov
+        ("000002", date(2010, 3, 31), True, 3.0),  # no rdq: 30 Jun -> Jul, cap Sep
+        ("000003", date(2009, 12, 31), False, 4.0),  # IBES 15 Mar -> Apr-Aug
+        ("000003", date(2010, 6, 30), True, 5.0),  # IBES 20 Aug -> Sep, last: to Nov
+        ("000004", date(2010, 3, 31), True, 6.0),  # IBES 20 Apr -> May, cap Sep 2010
+        ("000004", date(2011, 3, 31), True, 7.0),  # IBES 20 Apr 2011 -> May-Aug 2011
+        ("000005", date(2010, 12, 31), False, 8.0),  # loses to the quarterly report
+        ("000005", date(2010, 12, 31), True, 10.0),  # IBES date before period end: Apr
+    ]
+
+    def _run(self, tmp_path) -> dict[tuple[str, date], float]:
+        raw = tmp_path / "raw"
+        raw.mkdir()
+        for quarterly, file, suffix in [
+            (True, "qchars_world.parquet", "_qitem"),
+            (False, "achars_world.parquet", ""),
+        ]:
+            rows = [r for r in self.REPORTS if r[2] == quarterly]
+            pl.DataFrame(
+                {
+                    "gvkey": [r[0] for r in rows],
+                    "datadate": [r[1] for r in rows],
+                    "public_date": [_eom(r[1].year + 1, 1) for r in rows],
+                    f"chs_nimta{suffix}": [r[3] for r in rows],
+                    f"chs_tlmta{suffix}": [0.5] * len(rows),
+                    f"chs_cashmta{suffix}": [0.1] * len(rows),
+                    f"chs_mb{suffix}": [2.0] * len(rows),
+                }
+            ).write_parquet(tmp_path / file)
+        us = [("000001", _eom(y, m)) for y, m in [(2009, 12), (2010, 3), (2010, 6)]]
+        us += [("000002", _eom(2010, 3))]
+        pl.DataFrame(
             {
-                "permno": [1] * n_months,
-                "eom": eoms,
-                "PRC": [10.0, 12.0, 15.0][:n_months],
-                "RET": [0.05, 0.06, 0.07][:n_months],
-                "me": [1000.0, 1100.0, 1200.0][:n_months],
+                "gvkey": [g for g, _ in us] + ["000003"],
+                "eom": [e for _, e in us] + [_eom(2010, 6)],
+                "excntry": ["USA"] * len(us) + ["GBR"],
+                "primary_sec": [1] * (len(us) + 1),
             }
-        )
-
-    def _make_msp(self, n_months: int = 3) -> pl.DataFrame:
-        eoms = [_eom(2000, m) for m in range(1, n_months + 1)]
-        return pl.DataFrame(
+        ).write_parquet(tmp_path / "world_msf.parquet")
+        pl.DataFrame(
             {
-                "eom": eoms,
-                "totval": [50000.0, 51000.0, 52000.0][:n_months],
-                "sprtrn": [0.01, 0.02, 0.01][:n_months],
+                "gvkey": ["000001", "000001", "000002"],
+                "datadate": [date(2010, 3, 31), date(2010, 6, 30), date(2010, 3, 31)],
+                "source": ["NA"] * 3,
+                "rdq": [date(2010, 4, 25), date(2010, 7, 28), None],
             }
-        )
-
-    def test_price_clips_at_15(self):
-        """Absolute PRC > 15 is clipped to 15 before log."""
-        # Build a two-row frame (first row is the lag needed to compute lag_PRICE)
-        m3_full = pl.DataFrame(
+        ).write_parquet(tmp_path / "acc_std_qtr.parquet")
+        ibes = [
+            ("T3", "ANN", date(2010, 3, 15), date(2009, 12, 31)),
+            ("T3", "SAN", date(2010, 8, 20), date(2010, 6, 30)),
+            ("T4", "QTR", date(2010, 4, 20), date(2010, 3, 31)),
+            ("T4", "QTR", date(2011, 4, 20), date(2011, 3, 31)),
+            ("T5", "QTR", date(2010, 12, 20), date(2010, 12, 31)),
+        ]
+        pl.DataFrame(
             {
-                "permno": [1, 1],
-                "eom": [_eom(2000, 1), _eom(2000, 2)],
-                "PRC": [100.0, 100.0],
-                "RET": [0.04, 0.05],
-                "me": [900.0, 1000.0],
-            }
-        )
-        msp_full = pl.DataFrame(
-            {
-                "eom": [_eom(2000, 1), _eom(2000, 2)],
-                "totval": [45000.0, 50000.0],
-                "sprtrn": [0.01, 0.01],
-            }
-        )
-        result = _mp_distress_market_inputs(m3_full, msp_full)
-        # lag_PRICE is from row 1 (eom=2000-01), where prc=min(|100|, 15)=15 → log(15)
-        price_row2 = result.filter(pl.col("eom") == _eom(2000, 2))["PRICE"]
-        assert len(price_row2) > 0
-        np.testing.assert_allclose(price_row2[0], math.log(15.0), rtol=1e-6)
-
-    def test_output_columns(self):
-        """Output must have exactly: eom, permno, ME, PRICE, EXRET, RSIZE."""
-        m3 = self._make_m3_full(3)
-        msp = self._make_msp(3)
-        result = _mp_distress_market_inputs(m3, msp)
-        assert set(result.columns) == {"eom", "permno", "ME", "PRICE", "EXRET", "RSIZE"}
-
-    def test_gap_gt_1_nullifies_lags(self):
-        """When consecutive eom gap > 1 month, lag columns are set to None."""
-        # Build frame with a gap: months 1 and 3 (skip month 2)
-        m3 = pl.DataFrame(
-            {
-                "permno": [1, 1],
-                "eom": [_eom(2000, 1), _eom(2000, 3)],
-                "PRC": [10.0, 12.0],
-                "RET": [0.05, 0.06],
-                "me": [1000.0, 1100.0],
-            }
-        )
-        msp = pl.DataFrame(
-            {
-                "eom": [_eom(2000, 1), _eom(2000, 3)],
-                "totval": [50000.0, 52000.0],
-                "sprtrn": [0.01, 0.01],
-            }
-        )
-        result = _mp_distress_market_inputs(m3, msp)
-        # Row for eom=2000-03: gap=2 > 1 → ME/PRICE/EXRET/RSIZE all None
-        row = result.filter(pl.col("eom") == _eom(2000, 3))
-        assert row["ME"][0] is None
-        assert row["PRICE"][0] is None
-
-
-# ===========================================================================
-# TestMpDistressBookEquityMb
-# ===========================================================================
-
-
-class TestMpDistressBookEquityMb:
-    """Tests for _mp_distress_book_equity_mb: MB from be_x's components, floored like SY."""
-
-    def _run(self, seq_x: float, me: float, txditc_x: float | None = None, pstk_x=None, year=1990):
-        cq = pl.DataFrame(
-            {
-                "permno": [1],
-                "datadate": [date(year, 3, 31)],
-                "seq_x": [seq_x],
-                "txditc_x": [txditc_x],
-                "pstk_x": [pstk_x],
+                "ticker": [r[0] for r in ibes],
+                "cusip": [None] * len(ibes),
+                "usfirm": [0] * len(ibes),
+                "pdicity": [r[1] for r in ibes],
+                "anndats": [r[2] for r in ibes],
+                "pends": [r[3] for r in ibes],
             },
-            schema_overrides={"txditc_x": pl.Float64, "pstk_x": pl.Float64},
-        )
-        m3 = pl.DataFrame({"permno": [1], "eom": [_eom(year, 3)], "me": [me]})
-        return _mp_distress_book_equity_mb(cq, m3)
+            schema_overrides={"cusip": pl.Utf8},
+        ).write_parquet(raw / "ibes_actu_epsint.parquet")
+        sec = pl.DataFrame(
+            {"gvkey": ["000003", "000004", "000005"], "ibtic": ["T3", "T4", "T5"]}
+        ).with_columns(sedol=pl.lit(None, pl.Utf8), cusip=pl.lit(None, pl.Utf8))
+        sec.write_parquet(raw / "comp_g_security.parquet")
+        sec.clear().write_parquet(raw / "comp_security.parquet")
+        out = _mp_distress_acc_panel(tmp_path, raw)
+        assert out.select("gvkey", "eom").is_unique().all()
+        return {(g, e): v for g, e, v in out.select("gvkey", "eom", "NIMTA").iter_rows()}
 
-    def test_mb_uses_be_x_components(self, tolerance):
-        # BE = (100 + 5 - 15) $ millions * 1000; adjusted = BE + 0.1 * (ME - BE)
-        result = self._run(100.0, 8000.0, txditc_x=5.0, pstk_x=15.0)
-        adj_be = 90000.0 + 0.1 * (8000.0 - 90000.0)
-        np.testing.assert_allclose(result["MB"][0], 8000.0 / adj_be, **tolerance.STANDARD)
+    @staticmethod
+    def _months(vals, gvkey) -> dict[date, float]:
+        return {e: v for (g, e), v in vals.items() if g == gvkey}
 
-    def test_no_deferred_taxes_from_1993(self, tolerance):
-        result = self._run(100.0, 8000.0, txditc_x=5.0, pstk_x=15.0, year=1993)
-        adj_be = 85000.0 + 0.1 * (8000.0 - 85000.0)
-        np.testing.assert_allclose(result["MB"][0], 8000.0 / adj_be, **tolerance.STANDARD)
+    def test_us_rdq_windows(self, tmp_path):
+        got = self._months(self._run(tmp_path), "000001")
+        expected = {_eom(2010, m): 1.0 for m in (5, 6, 7)}
+        expected |= {_eom(2010, m): 2.0 for m in (8, 9, 10, 11)}
+        assert got == expected
 
-    def test_negative_adjusted_be_floored_to_one(self, tolerance):
-        result = self._run(-500.0, 8000.0)
-        np.testing.assert_allclose(result["MB"][0], 8000.0, **tolerance.STANDARD)
+    def test_missing_rdq_falls_back_and_is_capped(self, tmp_path):
+        got = self._months(self._run(tmp_path), "000002")
+        assert got == {_eom(2010, m): 3.0 for m in (7, 8, 9)}
 
+    def test_ibes_dates_and_semiannual_interval(self, tmp_path):
+        got = self._months(self._run(tmp_path), "000003")
+        expected = {_eom(2010, m): 4.0 for m in (4, 5, 6, 7, 8)}
+        expected |= {_eom(2010, m): 5.0 for m in (9, 10, 11)}
+        assert got == expected
 
-class TestMpDistressNimtaavg:
-    """Tests for _mp_distress_nimtaavg: geometric-weighted 4-quarter NIMTA average."""
+    def test_staleness_cap_leaves_reporting_gap_empty(self, tmp_path):
+        got = self._months(self._run(tmp_path), "000004")
+        expected = {_eom(2010, m): 6.0 for m in (5, 6, 7, 8, 9)}
+        expected |= {_eom(2011, m): 7.0 for m in (5, 6, 7, 8)}
+        assert got == expected
 
-    _R = 2.0 ** (-1.0 / 3.0)
-
-    def _make_dist3_consecutive(self, n_months: int = 13) -> pl.DataFrame:
-        """Build a dist3-like frame for a single stock with monthly observations
-        and enough NIMTA values to compute NIMTAAVG at the last row."""
-        eoms = [_eom(2000, m) for m in range(1, n_months + 1)]
-        # Use >= 10 non-null NIMTA per eom (we have 1 stock → fill with mean eventually)
-        # For simplicity, create 15 stocks all with same eom for each month
-        rows = []
-        for i, eom in enumerate(eoms):
-            for j in range(15):
-                rows.append(
-                    {
-                        "permno": j,
-                        "eom": eom,
-                        "NIMTA": 0.01 + i * 0.001,
-                        "EXRET": 0.005,
-                        "PRICE": 2.5,
-                        "RSIZE": -3.0,
-                        "TLMTA": 0.3,
-                        "CASHMTA": 0.05,
-                        "ME_lag": 1000.0,
-                    }
-                )
-        return pl.DataFrame(rows)
-
-    def test_nimtaavg_output_columns(self):
-        """_mp_distress_nimtaavg must add NIMTAAVG column."""
-        dist3 = self._make_dist3_consecutive(13)
-        result, _ = _mp_distress_nimtaavg(
-            dist3, _mp_distress_cs_mean(dist3, "NIMTA", ["eom"], min_obs=10)
-        )
-        assert "NIMTAAVG" in result.columns
-
-    def test_nimtaavg_requires_4_lags(self):
-        """Stocks with < 4 consecutive quarterly obs get None NIMTAAVG."""
-        # Only 2 months of data → lags at -3, -6, -9 months will be None
-        dist3 = self._make_dist3_consecutive(2)
-        result, _ = _mp_distress_nimtaavg(
-            dist3, _mp_distress_cs_mean(dist3, "NIMTA", ["eom"], min_obs=10)
-        )
-        # nimta_ok requires lags at 0,3,6,9 months all non-null with correct gaps
-        # With only 2 months, eom_lag3 etc. won't match → nimta_ok=False → NIMTAAVG=None
-        for row in result["NIMTAAVG"].to_list():
-            assert row is None
-
-    def test_nimtaavg_geometric_weights(self, tolerance):
-        """NIMTAAVG = scale_n * (n0 + n3*R + n6*R^2 + n9*R^3); verify against
-        the production _mp_distress_nimtaavg helper with constant NIMTA
-        (all four lags equal, so the weighted sum collapses to a known literal)."""
-        R = self._R
-        scale_n = (1 - R**3) / (1 - R**12)
-        nimta = 0.02
-        dist3 = self._make_dist3_consecutive(13).with_columns(NIMTA=pl.lit(nimta))
-        result, _ = _mp_distress_nimtaavg(
-            dist3, _mp_distress_cs_mean(dist3, "NIMTA", ["eom"], min_obs=10)
-        )
-        row = result.filter((pl.col("permno") == 0) & (pl.col("eom") == _eom(2000, 13)))
-        assert row.height == 1
-        computed = row["NIMTAAVG"][0]
-        expected = scale_n * nimta * (1 + R + R**2 + R**3)  # independently hand-computed
-        np.testing.assert_allclose(computed, expected, **tolerance.TIGHT)
-
-    def test_floor_eom_returned(self):
-        """_mp_distress_nimtaavg returns a (dist3, floor_eom) tuple."""
-        dist3 = self._make_dist3_consecutive(13)
-        result = _mp_distress_nimtaavg(
-            dist3, _mp_distress_cs_mean(dist3, "NIMTA", ["eom"], min_obs=10)
-        )
-        assert isinstance(result, tuple) and len(result) == 2
-
-
-# ===========================================================================
-# TestMpDistressExretavg
-# ===========================================================================
-
-
-class TestMpDistressExretavg:
-    """Tests for _mp_distress_exretavg: 12-month geometrically-weighted EXRET average."""
-
-    _R = 2.0 ** (-1.0 / 3.0)
-
-    def _make_dist3(self, n_months: int = 15) -> pl.DataFrame:
-        """Create dist3 with EXRET and adj_EXRET columns for a single permno."""
-        eoms = [_eom(2000, m) for m in range(1, n_months + 1)]
-        return pl.DataFrame(
-            {
-                "permno": [1] * n_months,
-                "eom": eoms,
-                "EXRET": [0.01] * n_months,
-                "adj_EXRET": [0.01] * n_months,
-                "NIMTAAVG": [0.02] * n_months,
-                "NIMTA": [0.02] * n_months,
-                "TLMTA": [0.3] * n_months,
-                "CASHMTA": [0.05] * n_months,
-                "MB": [1.5] * n_months,
-                "ME_lag": [1000.0] * n_months,
-                "PRICE": [2.5] * n_months,
-                "RSIZE": [-3.0] * n_months,
-            }
-        )
-
-    def test_exretavg_output_column(self):
-        """EXRETAVG column must be present in output."""
-        dist3 = self._make_dist3(15)
-        floor_eom = _eom(1999, 1)
-        result = _mp_distress_exretavg(
-            dist3, floor_eom, _mp_distress_cs_mean(dist3, "EXRET", ["eom"])
-        )
-        assert "EXRETAVG" in result.columns
-
-    def test_exretavg_scale_formula(self, tolerance):
-        """EXRETAVG = scale_e * sum(R^i * exret_{t-i} for i=0..11); verify
-        against the production _mp_distress_exretavg helper with constant
-        EXRET (the fixture's EXRET is already constant at 0.01)."""
-        R = self._R
-        scale_e = (1 - R) / (1 - R**12)
-        e = 0.01
-        dist3 = self._make_dist3(15)
-        floor_eom = _eom(1999, 1)
-        result = _mp_distress_exretavg(
-            dist3, floor_eom, _mp_distress_cs_mean(dist3, "EXRET", ["eom"])
-        )
-        last_eom = _eom(2000, 15)
-        row = result.filter(pl.col("eom") == last_eom)
-        assert row.height == 1
-        computed = row["EXRETAVG"][0]
-        geom_sum = sum(R**i for i in range(12))
-        expected = scale_e * e * geom_sum  # independently hand-computed literal
-        np.testing.assert_allclose(computed, expected, **tolerance.TIGHT)
-
-    def test_exretavg_requires_12_consecutive(self):
-        """Fewer than 12 consecutive months → EXRETAVG=None."""
-        dist3 = self._make_dist3(5)  # only 5 months — lags 0..11 won't all be valid
-        floor_eom = _eom(1999, 1)
-        result = _mp_distress_exretavg(
-            dist3, floor_eom, _mp_distress_cs_mean(dist3, "EXRET", ["eom"])
-        )
-        # At most 4 obs: can't satisfy all 12 lag checks → all None
-        exret_vals = [v for v in result["EXRETAVG"].to_list() if v is not None]
-        assert len(exret_vals) == 0
-
-
-# ===========================================================================
-# TestMpDistressSigma
-# ===========================================================================
-
-
-class TestMpDistressSigma:
-    """Tests for _mp_distress_sigma: annualized volatility from 3-month daily sum-of-squares."""
-
-    def _make_daily(self, n_days_per_month: int = 20, n_months: int = 3) -> pl.DataFrame:
-        """Build synthetic crsp_daily-like frame."""
-        rows = []
-        for m in range(1, n_months + 1):
-            for d in range(1, n_days_per_month + 1):
-                rows.append(
-                    {
-                        "permno": 1,
-                        "date": date(2000, m, min(d, 28)),
-                        "ret": 0.01,
-                        "eom": _eom(2000, m),
-                    }
-                )
-        return pl.DataFrame(rows)
-
-    def test_sigma_output_columns(self):
-        """Output must have permno, eom, SIGMA."""
-        daily = self._make_daily()
-        result = _mp_distress_sigma(daily)
-        assert {"permno", "eom", "SIGMA"} <= set(result.columns)
-
-    def test_sigma_annualized_formula(self, tolerance):
-        """SIGMA = sqrt(252/obs * sum(ret^2)) from prior 3 months."""
-        # Daily return = 0.01; 20 days per month, 3 months back
-        # sum_ret2 per month = 20 * 0.0001 = 0.002; total = 0.006; obs = 60
-        # SIGMA = sqrt(252/60 * 0.006) = sqrt(0.0252)
-        daily = self._make_daily(n_days_per_month=20, n_months=4)
-        result = _mp_distress_sigma(daily)
-        # Check the last eom (2000-04) which looks back at months 1-3
-        row4 = result.filter(pl.col("eom") == _eom(2000, 4))
-        assert row4.height == 1
-        expected_sigma = math.sqrt(252.0 / 60 * (60 * 0.0001))
-        np.testing.assert_allclose(row4["SIGMA"][0], expected_sigma, **tolerance.STANDARD)
-
-    def test_sigma_null_when_no_prior_obs(self):
-        """When there are no prior 3-month daily obs, SIGMA is None (the
-        cross-sectional fill happens later, in _mp_distress_lagged_inputs)."""
-        # Only one month of data → no prior 3-month window
-        daily = self._make_daily(n_months=1)
-        result = _mp_distress_sigma(daily)
-        row = result.filter(pl.col("eom") == _eom(2000, 1))
-        assert row.height == 1
-        assert row["SIGMA"][0] is None
-
-
-# ===========================================================================
-# TestMpDistressFinalScore
-# ===========================================================================
-
-
-def _us_distress_own_refs(chs_inputs: pl.DataFrame, sigma: pl.DataFrame) -> pl.DataFrame:
-    """US CHS score with the frame's own cross-sectional references, as the
-    universe run of _mp_compute_distress computes them."""
-    scored = _mp_distress_lagged_inputs(
-        chs_inputs, sigma, _mp_distress_cs_mean(sigma, "SIGMA", ["eom"])
-    )
-    return _mp_distress_score(scored, _mp_distress_bounds(scored, ["eom"]), ["eom"])
-
-
-class TestMpDistressFinalScore:
-    """Tests for the CHS logit (_mp_distress_lagged_inputs + _mp_distress_score)
-    using MP_DISTRESS_BETAS."""
-
-    def _make_dist4_sigma(self):
-        """Create minimal dist4 and sigma frames. TLMTA/CASHMTA/MB differ between
-        t-1 and t because the score uses those three at their
-        *lagged* (t-1) value while NIMTAAVG/EXRETAVG/RSIZE/PRICE/SIGMA use the
-        current (t) value — divergent rows catch a dropped or reversed lag."""
-        eom = _eom(2001, 6)
-        eom_prev = _eom(2001, 5)
-        dist4 = pl.DataFrame(
-            {
-                "permno": [1, 1],
-                "eom": [eom_prev, eom],
-                "NIMTAAVG": [0.01, 0.02],
-                "TLMTA": [0.3, 0.5],
-                "EXRETAVG": [-0.02, -0.01],
-                "RSIZE": [-4.0, -3.0],
-                "CASHMTA": [0.03, 0.05],
-                "MB": [1.0, 1.5],
-                "PRICE": [2.0, 2.5],
-            }
-        )
-        sigma = pl.DataFrame({"permno": [1, 1], "eom": [eom_prev, eom], "SIGMA": [0.4, 0.3]})
-        return dist4, sigma
-
-    def test_final_score_uses_correct_betas(self, tolerance):
-        """Distress score at eom t = intercept + NIMTAAVG_t*b1 + TLMTA_{t-1}*b2
-        + EXRETAVG_t*b3 + SIGMA_t*b4 + RSIZE_t*b5 + CASHMTA_{t-1}*b6
-        + MB_{t-1}*b7 + PRICE_t*b8. The t-1 row is dropped (its own lags are
-        null), so only the t row survives filtering."""
-        b = MP_DISTRESS_BETAS
-        nimtaavg = 0.02
-        lag_tlmta = 0.3
-        exretavg = -0.01
-        sigma = 0.3
-        rsize = -3.0
-        lag_cashmta = 0.03
-        lag_mb = 1.0
-        price = 2.5
-
-        expected = (
-            b["intercept"]
-            + b["NIMTAAVG"] * nimtaavg
-            + b["TLMTA"] * lag_tlmta
-            + b["EXRETAVG"] * exretavg
-            + b["SIGMA"] * sigma
-            + b["RSIZE"] * rsize
-            + b["CASHMTA"] * lag_cashmta
-            + b["MB"] * lag_mb
-            + b["PRICE"] * price
-        )
-
-        dist4, sigma_df = self._make_dist4_sigma()
-        result = _us_distress_own_refs(dist4, sigma_df)
-        assert result.height == 1
-        assert result["eom"][0] == _eom(2001, 6)
-        np.testing.assert_allclose(result["distress"][0], expected, **tolerance.STANDARD)
-
-    def test_final_score_output_columns(self):
-        """Output must contain eom, permno, distress."""
-        dist4, sigma_df = self._make_dist4_sigma()
-        result = _us_distress_own_refs(dist4, sigma_df)
-        assert {"eom", "permno", "distress"} <= set(result.columns)
-
-    def test_final_score_drops_null_inputs(self):
-        """Rows with any null required input are filtered out."""
-        eom = _eom(2001, 6)
-        eom_prev = _eom(2001, 5)
-        dist4 = pl.DataFrame(
-            {
-                "permno": [1, 1],
-                "eom": [eom_prev, eom],
-                "NIMTAAVG": [None, 0.02],  # first row null → filtered
-                "TLMTA": [0.3, 0.3],
-                "EXRETAVG": [-0.01, -0.01],
-                "RSIZE": [-3.0, -3.0],
-                "CASHMTA": [0.05, 0.05],
-                "MB": [1.5, 1.5],
-                "PRICE": [2.5, 2.5],
-            }
-        )
-        sigma_df = pl.DataFrame({"permno": [1, 1], "eom": [eom_prev, eom], "SIGMA": [0.3, 0.3]})
-        result = _us_distress_own_refs(dist4, sigma_df)
-        # First row has null NIMTAAVG → filtered out after winsorization+filter;
-        # only the second (t) row survives.
-        assert result.height == 1
-        assert result["eom"][0] == eom
+    def test_quarterly_wins_and_early_date_falls_back(self, tmp_path):
+        got = self._months(self._run(tmp_path), "000005")
+        assert got == {_eom(2011, m): 10.0 for m in (4, 5, 6)}
 
 
 # ===========================================================================
@@ -2215,65 +1893,6 @@ class TestMpPlacePercentile:
         assert excluded[f"pct_{anom}"].to_list() == [1.0]
 
 
-class TestMpDistressUniverseRefs:
-    """Outside stocks are filled and winsorized against the universe cross-section."""
-
-    def _universe(self) -> tuple[pl.DataFrame, pl.DataFrame]:
-        n = 30
-        chs = pl.DataFrame(
-            {
-                "permno": list(range(n)) * 2,
-                "eom": [_eom(2001, 5)] * n + [_eom(2001, 6)] * n,
-            }
-        ).with_columns(
-            NIMTAAVG=0.001 * pl.col("permno"),
-            TLMTA=0.02 * pl.col("permno"),
-            EXRETAVG=-0.001 * pl.col("permno"),
-            RSIZE=-10 + 0.1 * pl.col("permno"),
-            CASHMTA=0.01 * pl.col("permno"),
-            MB=0.5 + 0.1 * pl.col("permno"),
-            PRICE=1 + 0.05 * pl.col("permno"),
-        )
-        sigma = chs.select("permno", "eom", SIGMA=0.2 + 0.01 * pl.col("permno"))
-        return chs, sigma
-
-    def test_outside_twin_gets_universe_score(self):
-        chs, sigma = self._universe()
-        sigma_mean = _mp_distress_cs_mean(sigma, "SIGMA", ["eom"])
-        scored = _mp_distress_lagged_inputs(chs, sigma, sigma_mean)
-        bounds = _mp_distress_bounds(scored, ["eom"])
-        universe = _mp_distress_score(scored, bounds, ["eom"])
-        # permno 29 is above the 95th percentile, so the universe clips its inputs
-        twin = _mp_distress_lagged_inputs(
-            chs.filter(pl.col("permno") == 29), sigma.filter(pl.col("permno") == 29), sigma_mean
-        )
-        placed = _mp_distress_score(twin, bounds, ["eom"])
-        own = _mp_distress_score(twin, _mp_distress_bounds(twin, ["eom"]), ["eom"])
-        expected = universe.filter(pl.col("permno") == 29)["distress"].to_list()
-        assert placed["distress"].to_list() == expected
-        assert own["distress"].to_list() != expected
-
-    def test_outside_sigma_fill_uses_universe_mean(self):
-        chs, sigma = self._universe()
-        sigma_mean = _mp_distress_cs_mean(sigma, "SIGMA", ["eom"])
-        out = _mp_distress_lagged_inputs(
-            chs.filter(pl.col("permno") == 0),
-            sigma.filter(pl.col("permno") == 0).with_columns(SIGMA=pl.lit(None, pl.Float64)),
-            sigma_mean,
-        ).sort("eom")
-        assert out["SIGMA"].to_list() == sigma_mean.sort("eom")["mean_SIGMA"].to_list()
-
-    def test_cs_mean_drops_thin_groups(self):
-        df = pl.DataFrame(
-            {
-                "eom": [_eom(2000, 1)] * 3 + [_eom(2000, 2)] * 3,
-                "NIMTA": [1.0, 2.0, 3.0, 4.0, None, 5.0],
-            }
-        )
-        out = _mp_distress_cs_mean(df, "NIMTA", ["eom"], min_obs=3)
-        assert out.to_dicts() == [{"eom": _eom(2000, 1), "mean_NIMTA": 2.0}]
-
-
 class TestMpPermnoLink:
     """US Compustat rows link to the CRSP securities carrying their gvkey in world_msf."""
 
@@ -2327,16 +1946,6 @@ class TestMpBuildCompUsInputs:
                 "me": [2.0, 2.2, 0.0, 2.0, 2.0],
             }
         ).write_parquet(interim_dir / "world_msf.parquet")
-        pl.DataFrame(
-            {
-                "id": [500001, 500001, 10001],
-                "excntry": ["USA", "USA", "USA"],
-                "source_crsp": [0, 0, 1],
-                "date": [date(2000, 1, 3), date(2000, 1, 4), date(2000, 1, 3)],
-                "eom": [e1, e1, e1],
-                "ret": [0.01, None, 0.02],
-            }
-        ).write_parquet(interim_dir / "world_dsf.parquet")
         std = {"indfmt": "INDL", "datafmt": "STD", "popsrc": "D", "consol": "C"}
         annual = ["act", "at", "ceq", "che", "cogs", "csho", "dlc", "dltt", "dp", "ib", "invt"]
         annual += ["lct", "lt", "mib", "oancf", "ppegt", "pstk", "sale", "seq", "txditc", "xint"]
@@ -2368,8 +1977,6 @@ class TestMpBuildCompUsInputs:
         monthly = pl.read_parquet(out_dir / "crsp_monthly.parquet")
         assert monthly["permno"].to_list() == [500001, 500001]  # me = 0 month dropped
         assert monthly["me"].to_list() == [2000.0, 2200.0]  # $ millions -> $ thousands
-        daily = pl.read_parquet(out_dir / "crsp_daily.parquet")
-        assert daily["permno"].to_list() == [500001]
         ca = pl.read_parquet(out_dir / "compustat_annual.parquet")
         assert ca.select("permno", "gvkey").rows() == [(500001, "001234")]
         cq = pl.read_parquet(out_dir / "compustat_quarterly.parquet")
@@ -2436,56 +2043,6 @@ class TestCizDlretGuard:
         ).filter(pl.col("ret").is_not_null())
         assert result.height == 1
         assert result["permno"][0] == 1
-
-
-# ===========================================================================
-# TestDistressBetasConfig
-# ===========================================================================
-
-
-class TestDistressBetasConfig:
-    """Validate the CHS coefficient set matches the published paper."""
-
-    def test_intercept(self, tolerance):
-        np.testing.assert_allclose(MP_DISTRESS_BETAS["intercept"], -9.164, **tolerance.TIGHT)
-
-    def test_nimtaavg_beta(self, tolerance):
-        np.testing.assert_allclose(MP_DISTRESS_BETAS["NIMTAAVG"], -20.264, **tolerance.TIGHT)
-
-    def test_tlmta_beta(self, tolerance):
-        np.testing.assert_allclose(MP_DISTRESS_BETAS["TLMTA"], 1.416, **tolerance.TIGHT)
-
-    def test_exretavg_beta(self, tolerance):
-        np.testing.assert_allclose(MP_DISTRESS_BETAS["EXRETAVG"], -7.129, **tolerance.TIGHT)
-
-    def test_sigma_beta(self, tolerance):
-        np.testing.assert_allclose(MP_DISTRESS_BETAS["SIGMA"], 1.411, **tolerance.TIGHT)
-
-    def test_rsize_beta(self, tolerance):
-        np.testing.assert_allclose(MP_DISTRESS_BETAS["RSIZE"], -0.045, **tolerance.TIGHT)
-
-    def test_cashmta_beta(self, tolerance):
-        np.testing.assert_allclose(MP_DISTRESS_BETAS["CASHMTA"], -2.132, **tolerance.TIGHT)
-
-    def test_mb_beta(self, tolerance):
-        np.testing.assert_allclose(MP_DISTRESS_BETAS["MB"], 0.075, **tolerance.TIGHT)
-
-    def test_price_beta(self, tolerance):
-        np.testing.assert_allclose(MP_DISTRESS_BETAS["PRICE"], -0.058, **tolerance.TIGHT)
-
-    def test_all_keys_present(self):
-        expected_keys = {
-            "intercept",
-            "NIMTAAVG",
-            "TLMTA",
-            "EXRETAVG",
-            "SIGMA",
-            "RSIZE",
-            "CASHMTA",
-            "MB",
-            "PRICE",
-        }
-        assert set(MP_DISTRESS_BETAS.keys()) == expected_keys
 
 
 # ===========================================================================

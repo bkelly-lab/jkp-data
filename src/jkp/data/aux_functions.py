@@ -71,8 +71,8 @@ from .config import (
     MAIN_FILTERS,
     MP_ANNUAL_JKP_CHAR,
     MP_ANOMALY_LIST,
-    MP_CHS_DECAY,
-    MP_DISTRESS_BETAS,
+    MP_DISTRESS_CAP_EXTRA_M,
+    MP_DISTRESS_RDQ_FALLBACK_M,
     MP_LAG_M,
     MP_MGMT_PCT_COLS,
     MP_MIN_OBS_PF_WORLD,
@@ -6933,17 +6933,19 @@ def _month_diff(a: pl.Expr, b: pl.Expr) -> pl.Expr:
     return (a.dt.year() - b.dt.year()) * 12 + (a.dt.month() - b.dt.month())
 
 
-def _distress_market_panel(msf: pl.LazyFrame, market_ret: pl.LazyFrame) -> pl.LazyFrame:
+def _distress_market_panel(msf: pl.LazyFrame, sp500: pl.LazyFrame) -> pl.LazyFrame:
     """
     Description:
-        Market inputs of the distress score per (gvkey, eom), from the firm's primary security.
+        Market inputs of the distress score per (gvkey, eom), from the firm's primary security,
+        against the S&P 500 in every country, as Stambaugh and Yuan do in the US.
     Steps:
         1) Universe: primary, common, main-exchange, main-observation securities with a gvkey and
-           me > 0; the country's total ME per month sums them.
+           me > 0.
         2) Keep months with a one-month return and a positive price (Stambaugh and Yuan's CRSP
            screens); one security per (gvkey, eom), the largest.
-        3) EXRET = log(1 + ret) - log(1 + mkt_vw), RSIZE = log(me / total ME),
-           PRICE = log(min(prc, DISTRESS_PRICE_CAP)), all in USD.
+        3) EXRET = log(1 + ret) - log(1 + sprtrn), RSIZE = log(me / totval), with sprtrn and
+           totval the S&P 500's monthly return and total market value (CRSP msp500; totval in
+           $ thousands, me in $ millions), PRICE = log(min(prc, DISTRESS_PRICE_CAP)), all in USD.
         4) Lag the three one month; null when the previous row is not the previous month.
     Output:
         LazyFrame [gvkey, id, excntry, eom, EXRET, RSIZE, PRICE].
@@ -6957,20 +6959,21 @@ def _distress_market_panel(msf: pl.LazyFrame, market_ret: pl.LazyFrame) -> pl.La
         & (pl.col("me") > 0)
     )
     lagged = ["EXRET", "RSIZE", "PRICE"]
+    sp = sp500.select(
+        eom=pl.col("caldt").dt.month_end(),
+        sprtrn=pl.col("sprtrn").cast(pl.Float64, strict=False),
+        totval=pl.col("totval").cast(pl.Float64, strict=False),
+    )
     return (
         universe.filter(
             pl.col("ret").is_not_null() & (pl.col("ret_lag_dif") == 1) & (pl.col("prc") > 0)
         )
-        .join(
-            universe.group_by("excntry", "eom").agg(__me_total=pl.col("me").sum()),
-            on=["excntry", "eom"],
-        )
-        .join(market_ret.select("excntry", "eom", "mkt_vw"), on=["excntry", "eom"], how="left")
+        .join(sp, on="eom", how="left")
         .sort(["gvkey", "eom", "me", "id"], descending=[False, False, True, False])
         .unique(["gvkey", "eom"], keep="first", maintain_order=True)
         .with_columns(
-            EXRET=(1 + pl.col("ret")).log() - (1 + pl.col("mkt_vw")).log(),
-            RSIZE=(pl.col("me") / pl.col("__me_total")).log(),
+            EXRET=(1 + pl.col("ret")).log() - (1 + pl.col("sprtrn")).log(),
+            RSIZE=(pl.col("me") * 1000 / pl.col("totval")).log(),
             PRICE=pl.col("prc").clip(upper_bound=DISTRESS_PRICE_CAP).log(),
         )
         .with_columns(
@@ -7079,22 +7082,15 @@ def _decayed_average(value: str, lags: list[int], scale: float) -> pl.Expr:
     return pl.when(ok).then(scale * total)
 
 
-def _distress_inputs(market: pl.DataFrame, acc: pl.DataFrame, sigma: pl.DataFrame) -> pl.DataFrame:
+def _distress_pick_acc(market: pl.DataFrame, acc: pl.DataFrame) -> pl.DataFrame:
     """
     Description:
-        The eight distress inputs per (gvkey, eom), before winsorization.
-    Steps:
-        1) Accounting inputs: quarterly only in DISTRESS_QUARTERLY_ONLY_COUNTRIES; elsewhere
-           the quarterly value when the annual is missing or the quarterly report is later, the
-           rule of combine_ann_qtr_chars.
-        2) NIMTA and EXRET filled with their (excntry, eom) means. NIMTAAVG weights NIMTA 0, 3, 6
-           and 9 months back by DECAY^0..3 and EXRETAVG the last 12 EXRET by DECAY^0..11, scaled
-           as in Stambaugh and Yuan's code.
-        3) SIGMA filled with its (excntry, eom) mean where the stock has daily data that month.
-        4) MB, TLMTA and CASHMTA from the previous row, null after a gap of
-           DISTRESS_LAG_MAX_GAP_MONTHS or more.
+        Accounting inputs of the distress score on JKP's public dates (_distress_acc_panel)
+        joined to the market panel: quarterly only in DISTRESS_QUARTERLY_ONLY_COUNTRIES;
+        elsewhere the quarterly value when the annual is missing or the quarterly report is
+        later, the rule of combine_ann_qtr_chars.
     Output:
-        DataFrame [gvkey, excntry, eom, NIMTAAVG, TLMTA, EXRETAVG, SIGMA, RSIZE, CASHMTA, MB, PRICE].
+        market with NIMTA, TLMTA, CASHMTA and MB added.
     """
     names = {
         "chs_nimta": "NIMTA",
@@ -7104,17 +7100,33 @@ def _distress_inputs(market: pl.DataFrame, acc: pl.DataFrame, sigma: pl.DataFram
     }
     q_only = pl.col("excntry").is_in(DISTRESS_QUARTERLY_ONLY_COUNTRIES)
     q_later = pl.col("__dd_q") > pl.col("__dd_a")
-    panel = (
-        market.join(acc, on=["gvkey", "eom"], how="left")
-        .with_columns(
-            pl.when(q_only | pl.col(i).is_null() | (pl.col(f"__q_{i}").is_not_null() & q_later))
-            .then(pl.col(f"__q_{i}"))
-            .otherwise(pl.col(i))
-            .alias(n)
-            for i, n in names.items()
-        )
-        .join(sigma.with_columns(__daily=pl.lit(True)), on=["id", "eom"], how="left")
-        .sort("gvkey", "eom")
+    return market.join(acc, on=["gvkey", "eom"], how="left").with_columns(
+        pl.when(q_only | pl.col(i).is_null() | (pl.col(f"__q_{i}").is_not_null() & q_later))
+        .then(pl.col(f"__q_{i}"))
+        .otherwise(pl.col(i))
+        .alias(n)
+        for i, n in names.items()
+    )
+
+
+def _distress_inputs(panel: pl.DataFrame, sigma: pl.DataFrame) -> pl.DataFrame:
+    """
+    Description:
+        The eight distress inputs per (gvkey, eom), before winsorization, from the market panel
+        with its accounting inputs NIMTA, TLMTA, CASHMTA and MB (_distress_pick_acc, or
+        _mp_distress_acc_panel on announcement dates).
+    Steps:
+        1) NIMTA and EXRET filled with their (excntry, eom) means. NIMTAAVG weights NIMTA 0, 3, 6
+           and 9 months back by DECAY^0..3 and EXRETAVG the last 12 EXRET by DECAY^0..11, scaled
+           as in Stambaugh and Yuan's code.
+        2) SIGMA filled with its (excntry, eom) mean where the stock has daily data that month.
+        3) MB, TLMTA and CASHMTA from the previous row, null after a gap of
+           DISTRESS_LAG_MAX_GAP_MONTHS or more.
+    Output:
+        DataFrame [gvkey, excntry, eom, NIMTAAVG, TLMTA, EXRETAVG, SIGMA, RSIZE, CASHMTA, MB, PRICE].
+    """
+    panel = panel.join(sigma.with_columns(__daily=pl.lit(True)), on=["id", "eom"], how="left").sort(
+        "gvkey", "eom"
     )
     panel = _fill_cs_mean(_fill_cs_mean(panel, "NIMTA"), "EXRET")
     sigma_mean = _cs_mean(panel, "SIGMA")
@@ -7206,7 +7218,7 @@ def chs_distress(
     q_suffix: str,
     msf_path: Path,
     dsf_path: Path,
-    market_ret_path: Path,
+    sp500_path: Path,
 ) -> None:
     """
     Description:
@@ -7215,16 +7227,16 @@ def chs_distress(
     Steps:
         1) Accounting inputs from the annual and quarterly panels of create_acc_chars
            (_distress_acc_panel; add_distress_acc_inputs), on JKP's public dates.
-        2) Market inputs from the firm's primary security (_distress_market_panel) and SIGMA
-           from its daily returns (_distress_sigma).
-        3) Combine, average, fill and lag (_distress_inputs); winsorize and score
-           (_distress_score).
+        2) Market inputs from the firm's primary security against the S&P 500 (CRSP msp500 at
+           sp500_path; _distress_market_panel) and SIGMA from its daily returns (_distress_sigma).
+        3) Pick annual or quarterly accounting inputs (_distress_pick_acc); average, fill and lag
+           (_distress_inputs); winsorize and score (_distress_score).
         4) Left-join `distress` to acc_chars_world on (gvkey, public_date) and rewrite it.
     Output:
         acc_chars_world.parquet with a `distress` column.
     """
     market = _distress_market_panel(
-        pl.scan_parquet(msf_path), pl.scan_parquet(market_ret_path)
+        pl.scan_parquet(msf_path), pl.scan_parquet(sp500_path)
     ).collect()
     sigma = (
         _distress_sigma(pl.scan_parquet(dsf_path))
@@ -7232,7 +7244,7 @@ def chs_distress(
         .collect(engine="streaming")
     )
     acc = _distress_acc_panel(ann_path, qtr_path, q_suffix).collect()
-    distress = _distress_score(_distress_inputs(market, acc, sigma))
+    distress = _distress_score(_distress_inputs(_distress_pick_acc(market, acc), sigma))
     out = paths.interim_dir / "acc_chars_world.parquet"
     tmp = paths.interim_dir / "__acc_chars_world_distress.parquet"
     pl.scan_parquet(out).join(
@@ -7930,73 +7942,6 @@ def _mp_polars_sql(df: pl.DataFrame, query: str, table: str = "src") -> pl.DataF
     ctx = pl.SQLContext()
     ctx.register(table, df.lazy())
     return ctx.execute(query).collect()
-
-
-def _mp_distress_cs_mean(
-    df: pl.DataFrame, value: str, by: list[str], *, min_obs: int = 1
-) -> pl.DataFrame:
-    """CHS cross-sectional fill reference: mean of the non-null `value` per `by`
-    group, kept for groups with at least min_obs of them. Returns [*by, mean_<value>]."""
-    return (
-        df.filter(col(value).is_not_null())
-        .group_by(by)
-        .agg(col(value).mean().alias(f"mean_{value}"), _f=pl.len())
-        .filter(col("_f") >= min_obs)
-        .drop("_f")
-    )
-
-
-def _mp_distress_bounds(scored: pl.DataFrame, by: list[str]) -> pl.DataFrame:
-    """CHS winsorization reference: 5th/95th quantile_disc of each score input
-    per `by` group. Returns [*by, _<c>_lo, _<c>_hi, ...]."""
-    wins_cols = ["NIMTAAVG", "lag_TLMTA", "EXRETAVG", "RSIZE", "lag_CASHMTA", "lag_MB", "SIGMA"]
-    select = by + [
-        f"quantile_disc({c}, 0.05) AS _{c}_lo, quantile_disc({c}, 0.95) AS _{c}_hi"
-        for c in wins_cols
-    ]
-    return _mp_polars_sql(scored, f"SELECT {', '.join(select)} FROM src GROUP BY {', '.join(by)}")
-
-
-def _mp_distress_score(scored: pl.DataFrame, bounds: pl.DataFrame, by: list[str]) -> pl.DataFrame:
-    """Clip the score inputs to `bounds` (_mp_distress_bounds) per `by` group,
-    require every input, and apply the CHS coefficients. Adds `distress`."""
-    wins_cols = ["NIMTAAVG", "lag_TLMTA", "EXRETAVG", "RSIZE", "lag_CASHMTA", "lag_MB", "SIGMA"]
-    return (
-        scored.join(bounds, on=by, how="left")
-        .with_columns(
-            [
-                pl.when(col(c) > col(f"_{c}_hi"))
-                .then(col(f"_{c}_hi"))
-                .when((col(c) < col(f"_{c}_lo")) & col(c).is_not_null())
-                .then(col(f"_{c}_lo"))
-                .otherwise(col(c))
-                .alias(c)
-                for c in wins_cols
-            ]
-        )
-        .drop([f"_{c}_lo" for c in wins_cols] + [f"_{c}_hi" for c in wins_cols])
-        .filter(
-            col("NIMTAAVG").is_not_null()
-            & col("lag_TLMTA").is_not_null()
-            & col("EXRETAVG").is_not_null()
-            & col("RSIZE").is_not_null()
-            & col("lag_CASHMTA").is_not_null()
-            & col("lag_MB").is_not_null()
-            & col("PRICE").is_not_null()
-            & col("SIGMA").is_not_null()
-        )
-        .with_columns(
-            distress=MP_DISTRESS_BETAS["intercept"]
-            + MP_DISTRESS_BETAS["NIMTAAVG"] * col("NIMTAAVG")
-            + MP_DISTRESS_BETAS["TLMTA"] * col("lag_TLMTA")
-            + MP_DISTRESS_BETAS["EXRETAVG"] * col("EXRETAVG")
-            + MP_DISTRESS_BETAS["SIGMA"] * col("SIGMA")
-            + MP_DISTRESS_BETAS["RSIZE"] * col("RSIZE")
-            + MP_DISTRESS_BETAS["CASHMTA"] * col("lag_CASHMTA")
-            + MP_DISTRESS_BETAS["MB"] * col("lag_MB")
-            + MP_DISTRESS_BETAS["PRICE"] * col("PRICE")
-        )
-    )
 
 
 def _mp_truncate_thin(
@@ -8824,389 +8769,175 @@ def _mp_compute_roa(
     return out
 
 
-def _mp_distress_market_inputs(crsp_full: pl.DataFrame, sp500_idx: pl.DataFrame) -> pl.DataFrame:
-    return (
-        crsp_full.with_columns(prc=col("PRC").abs().clip(upper_bound=15.0))
-        .join(sp500_idx, on="eom", how="left")
-        .with_columns(
-            PRICE=col("prc").log(),
-            EXRET=(1 + col("RET")).log() - (1 + col("sprtrn")).log(),
-            RSIZE=(col("me") / col("totval")).log(),
-        )
-        .sort("permno", "eom")
-        .with_columns(
-            form_eom=col("eom").shift(1).over("permno"),
-            lag_ME=col("me").shift(1).over("permno"),
-            lag_PRICE=col("PRICE").shift(1).over("permno"),
-            lag_EXRET=col("EXRET").shift(1).over("permno"),
-            lag_RSIZE=col("RSIZE").shift(1).over("permno"),
-        )
-        .with_columns(gap=_mp_month_diff(col("eom"), col("form_eom")))
-        .with_columns(
-            [
-                pl.when(col("gap") > 1).then(None).otherwise(col(c)).alias(c)
-                for c in ["lag_ME", "lag_PRICE", "lag_EXRET", "lag_RSIZE"]
-            ]
-        )
-        .select(
-            "eom",
-            "permno",
-            col("lag_ME").alias("ME"),
-            col("lag_PRICE").alias("PRICE"),
-            col("lag_EXRET").alias("EXRET"),
-            col("lag_RSIZE").alias("RSIZE"),
-        )
-    )
+def _mp_distress_acc_panel(jkp_interim_dir: Path, raw_dir: Path) -> pl.DataFrame:
+    """
+    Description:
+        Accounting inputs of the distress score (NIMTA, TLMTA, CASHMTA, MB) per (gvkey, eom),
+        each report used on Stambaugh and Yuan's announcement timing with a staleness cap. eom
+        is the month whose return the report sorts.
+    Steps:
+        1) Reports: the inputs per report from jkp's quarterly (qchars_world) and annual
+           (achars_world) characteristics. A US firm (its primary security in world_msf is US
+           at datadate) uses quarterly reports only; elsewhere the quarterly report wins over
+           an annual one with the same datadate.
+        2) Announcement date: US, Compustat rdq (acc_std_qtr); elsewhere the earliest IBES
+           anndats with a period end in the month of datadate (_ibes_gvkey_announcements).
+           Missing, or not after datadate: the end of the MP_DISTRESS_RDQ_FALLBACK_M-th month
+           after datadate (SY).
+        3) Window: from the month after the announcement month until the month before the
+           firm's next report becomes usable; the firm's last report until the end of the
+           calendar quarter after its first month (SY). Of reports first usable in the same
+           month, the latest datadate is kept.
+        4) Staleness cap: a report is used at most the firm's reporting interval plus
+           MP_DISTRESS_CAP_EXTRA_M months after datadate, the interval being the months since
+           the firm's previous report, at most 12 (first report: 3 if quarterly, 12 if annual).
+    Output:
+        DataFrame [gvkey, eom, NIMTA, TLMTA, CASHMTA, MB].
+    """
+    names = {"chs_nimta": "NIMTA", "chs_tlmta": "TLMTA", "chs_cashmta": "CASHMTA", "chs_mb": "MB"}
 
-
-def _mp_distress_book_equity_mb(cq_base: pl.DataFrame, crsp_full: pl.DataFrame) -> pl.DataFrame:
-    """MB = ME at the quarter end / adjusted book equity. Book equity is jkp's be_x before its
-    positive-only screen (seq_x, plus txditc_x for fiscal periods ending before
-    BE_DEFERRED_TAX_END_YEAR, minus pstk_x; missing txditc_x/pstk_x as 0); adjusted
-    BE = BE + 0.1 * (ME - BE), set to 1 ($ thousands) when negative, as Stambaugh and Yuan."""
-    return (
-        cq_base.with_columns(eom_match=col("datadate").dt.month_end())
-        .join(
-            crsp_full.select("permno", "eom", "me").rename({"me": "ME"}),
-            left_on=["permno", "eom_match"],
-            right_on=["permno", "eom"],
-            how="inner",
-        )
-        .rename({"eom_match": "eom"})
-        .with_columns(
-            BE=(
-                col("seq_x")
-                + pl.when(col("datadate").dt.year() < BE_DEFERRED_TAX_END_YEAR)
-                .then(pl.coalesce(col("txditc_x"), pl.lit(0.0)))
-                .otherwise(pl.lit(0.0))
-                - pl.coalesce(col("pstk_x"), pl.lit(0.0))
+    def per_report(file: str, suffix: str, quarterly: bool) -> pl.LazyFrame:
+        return (
+            pl.scan_parquet(jkp_interim_dir / file)
+            .select(
+                col("gvkey").cast(pl.Utf8),
+                "datadate",
+                "public_date",
+                *[col(f"{i}{suffix}").alias(n) for i, n in names.items()],
             )
-            * 1000
+            .filter(pl.any_horizontal(col(n).is_not_null() for n in names.values()))
+            .sort("gvkey", "datadate", "public_date")
+            .unique(["gvkey", "datadate"], keep="first", maintain_order=True)
+            .drop("public_date")
+            .with_columns(quarterly=pl.lit(quarterly))
         )
-        .with_columns(adj_BE=col("BE") + 0.1 * (col("ME") - col("BE")))
-        .with_columns(adj_BE=pl.when(col("adj_BE") < 0).then(1.0).otherwise(col("adj_BE")))
-        .with_columns(MB=safe_div(col("ME"), col("adj_BE"), "MB"))
+
+    us = (
+        pl.scan_parquet(jkp_interim_dir / "world_msf.parquet")
+        .filter((col("primary_sec") == 1) & col("gvkey").is_not_null())
+        .group_by(col("gvkey").cast(pl.Utf8), "eom")
+        .agg(us=(col("excntry") == US_EXCNTRY).any())
     )
-
-
-def _mp_distress_quarterly_inputs(
-    market_inputs: pl.DataFrame,
-    be: pl.DataFrame,
-    cq_base: pl.DataFrame,
-    compustat_quarterly: pl.DataFrame,
-    mp_con: duckdb.DuckDBPyConnection,
-) -> pl.DataFrame:
-    mp_con.register("market_inputs", market_inputs)
-    mp_con.register(
-        "be",
-        be.select(
-            "permno",
-            "datadate",
-            "rdq",
-            "rdq_crsp",
-            "lead_rdq_crsp",
-            "MB",
-            col("ME").alias("ME_lag"),
-        ),
-    )
-    quarterly_joined = mp_con.execute("""
-        SELECT a.*, b.MB, b.ME_lag, b.datadate AS datadate_q, b.rdq AS rdq_be
-        FROM market_inputs a LEFT JOIN be b
-          ON a.permno = b.permno AND a.eom >= b.rdq_crsp AND a.eom < b.lead_rdq_crsp
-    """).pl()
-    quarterly_joined = quarterly_joined.sort(
-        ["permno", "eom", "datadate_q", "rdq_be"], descending=[False, False, True, True]
-    ).unique(subset=["permno", "eom"], keep="first", maintain_order=True)
-
-    cq_extra = (
-        cq_base.select("permno", "datadate", "rdq", "rdq_crsp", "lead_rdq_crsp")
-        .join(
-            compustat_quarterly.select("permno", "datadate", "niq", "cheq"),
-            on=["permno", "datadate"],
-            how="left",
-        )
-        .join(cq_base.select("permno", "datadate", "ltq"), on=["permno", "datadate"], how="left")
-    )
-    mp_con.register("quarterly_joined", quarterly_joined)
-    mp_con.register("cq", cq_extra)
-    panel = mp_con.execute("""
-        SELECT a.*, b.niq AS NIQ, b.ltq AS LTQ, b.cheq AS CHEQ,
-               b.datadate AS datadate_q2, b.rdq AS rdq_q2
-        FROM quarterly_joined a LEFT JOIN cq b
-          ON a.permno = b.permno AND a.eom >= b.rdq_crsp AND a.eom < b.lead_rdq_crsp
-    """).pl()
-    return (
-        panel.sort(
-            ["permno", "eom", "datadate_q2", "rdq_q2"], descending=[False, False, True, True]
-        )
-        .unique(subset=["permno", "eom"], keep="first", maintain_order=True)
-        .with_columns(
-            NIMTA=safe_div(col("NIQ"), col("LTQ") + col("ME_lag") / 1000, "NIMTA"),
-            TLMTA=safe_div(col("LTQ"), col("LTQ") + col("ME_lag") / 1000, "TLMTA"),
-            CASHMTA=safe_div(col("CHEQ"), col("LTQ") + col("ME_lag") / 1000, "CASHMTA"),
-        )
-    )
-
-
-def _mp_distress_nimtaavg(
-    panel: pl.DataFrame, nimta_mean: pl.DataFrame
-) -> tuple[pl.DataFrame, date]:
-    """NIMTAAVG with missing NIMTA filled by nimta_mean ([eom, mean_NIMTA], eoms
-    with >= 10 obs). Also returns the EXRET start floor: 12 months before the
-    first eom of nimta_mean."""
-    if nimta_mean.height == 0:
-        raise RuntimeError("distress: no eom with >=10 NIMTA obs")
-    min_eom = nimta_mean["eom"].min()
-    floor_eom = pl.select(_mp_offset_months(pl.lit(min_eom), -12)).item()
-
-    panel = (
-        panel.join(nimta_mean, on="eom", how="left")
-        .with_columns(adj_NIMTA=pl.coalesce(col("NIMTA"), col("mean_NIMTA")))
-        .drop("mean_NIMTA")
-        .sort("permno", "eom")
-    )
-
-    scale_n = (1 - MP_CHS_DECAY**3) / (1 - MP_CHS_DECAY**12)
-    panel = (
-        panel.with_columns(
-            nimta_lag0=col("adj_NIMTA"),
-            nimta_lag3=col("adj_NIMTA").shift(3).over("permno"),
-            nimta_lag6=col("adj_NIMTA").shift(6).over("permno"),
-            nimta_lag9=col("adj_NIMTA").shift(9).over("permno"),
-            eom_lag3=col("eom").shift(3).over("permno"),
-            eom_lag6=col("eom").shift(6).over("permno"),
-            eom_lag9=col("eom").shift(9).over("permno"),
-        )
-        .with_columns(
-            nimta_ok=(
-                (col("eom_lag3") == _mp_offset_months("eom", -3))
-                & (col("eom_lag6") == _mp_offset_months("eom", -6))
-                & (col("eom_lag9") == _mp_offset_months("eom", -9))
-                & col("nimta_lag0").is_not_null()
-                & col("nimta_lag3").is_not_null()
-                & col("nimta_lag6").is_not_null()
-                & col("nimta_lag9").is_not_null()
-            )
-        )
-        .with_columns(
-            NIMTAAVG=pl.when(col("nimta_ok"))
-            .then(
-                scale_n
-                * (
-                    col("nimta_lag0")
-                    + col("nimta_lag3") * MP_CHS_DECAY
-                    + col("nimta_lag6") * MP_CHS_DECAY**2
-                    + col("nimta_lag9") * MP_CHS_DECAY**3
-                )
-            )
-            .otherwise(None)
-        )
-    )
-    return panel, floor_eom
-
-
-def _mp_distress_exretavg(
-    panel: pl.DataFrame, floor_eom: date, exret_mean: pl.DataFrame
-) -> pl.DataFrame:
-    """EXRETAVG with missing EXRET filled by exret_mean ([eom, mean_EXRET])."""
-    panel = (
-        panel.join(exret_mean, on="eom", how="left")
-        .with_columns(adj_EXRET=pl.coalesce(col("EXRET"), col("mean_EXRET")))
-        .drop("mean_EXRET")
-        .filter(col("eom") >= floor_eom)
-        .sort("permno", "eom")
-    )
-
-    scale_e = (1 - MP_CHS_DECAY) / (1 - MP_CHS_DECAY**12)
-    panel = panel.with_columns(
-        [col("adj_EXRET").shift(i).over("permno").alias(f"el{i}") for i in range(12)]
-        + [col("eom").shift(i).over("permno").alias(f"eoml{i}") for i in range(12)]
-    )
-    consec = pl.lit(True)
-    for i in range(12):
-        consec = consec & (col(f"eoml{i}") == _mp_offset_months("eom", -i))
-        consec = consec & col(f"el{i}").is_not_null()
-    weighted = sum(col(f"el{i}") * (MP_CHS_DECAY**i) for i in range(12))
-    return panel.with_columns(EXRETAVG=pl.when(consec).then(scale_e * weighted).otherwise(None))
-
-
-def _mp_distress_sigma(crsp_daily: pl.DataFrame) -> pl.DataFrame:
-    """Annualized 3-month daily volatility per (permno, eom) with daily data;
-    null without daily obs in the prior 3 months (filled later from the
-    cross-sectional mean, _mp_distress_lagged_inputs)."""
-    crsp_daily = crsp_daily.with_columns(eom=col("date").dt.month_end())
-    monthly = (
-        crsp_daily.with_columns(ret2=col("ret") ** 2)
-        .group_by("permno", "eom")
-        .agg(sum_ret2=col("ret2").sum(), obs_m=col("ret").is_not_null().sum().cast(pl.Int64))
-        .sort("permno", "eom")
-    )
-    expanded = (
-        monthly.select("permno", "eom")
-        .with_columns(_off=pl.lit([1, 2, 3]))
-        .explode("_off")
-        .with_columns(
-            eom_src=col("eom").dt.offset_by(pl.format("-{}mo", col("_off"))).dt.month_end()
-        )
-    )
-    sigma_agg = (
-        expanded.join(
-            monthly.select("permno", col("eom").alias("eom_src"), "sum_ret2", "obs_m"),
-            on=["permno", "eom_src"],
-            how="left",
-        )
-        .group_by("permno", "eom")
-        .agg(sum_total=col("sum_ret2").sum(), obs_total=col("obs_m").sum().cast(pl.Int64))
-    )
-    return (
-        monthly.join(sigma_agg, on=["permno", "eom"], how="left")
-        .with_columns(
-            SIGMA=pl.when(col("obs_total") > 0)
-            .then(((252.0 / col("obs_total")) * col("sum_total")).sqrt())
-            .otherwise(None)
-        )
-        .select("permno", "eom", "SIGMA")
-    )
-
-
-def _mp_distress_lagged_inputs(
-    chs_inputs: pl.DataFrame, sigma: pl.DataFrame, sigma_mean: pl.DataFrame
-) -> pl.DataFrame:
-    """CHS score inputs per (permno, eom): SIGMA filled by sigma_mean ([eom,
-    mean_SIGMA]) where the stock has daily data, and MB/TLMTA/CASHMTA lagged one
-    observation (null across gaps of 6+ months)."""
-    sigma = (
-        sigma.join(sigma_mean, on="eom", how="left")
-        .with_columns(SIGMA=pl.coalesce(col("SIGMA"), col("mean_SIGMA")))
-        .drop("mean_SIGMA")
-    )
-    return (
-        chs_inputs.join(sigma, on=["permno", "eom"], how="left")
-        .sort("permno", "eom")
-        .with_columns(
-            eom_prev=col("eom").shift(1).over("permno"),
-            lag_MB=col("MB").shift(1).over("permno"),
-            lag_TLMTA=col("TLMTA").shift(1).over("permno"),
-            lag_CASHMTA=col("CASHMTA").shift(1).over("permno"),
-        )
-        .with_columns(gap_m=_mp_month_diff(col("eom"), col("eom_prev")))
-        .with_columns(
-            [
-                pl.when(col("gap_m") >= 6).then(None).otherwise(col(c)).alias(c)
-                for c in ["lag_MB", "lag_TLMTA", "lag_CASHMTA"]
-            ]
-        )
-    )
-
-
-def _mp_distress_jkp_quarterly(
-    compustat_quarterly: pl.DataFrame, jkp_interim_dir: Path
-) -> pl.DataFrame:
-    """SY's quarterly rows and rdq windows with jkp's quarterly items (acc_std_qtr) in
-    place of SY's: niq = nix_qtr, ltq = lt, cheq = che, and the components of jkp's book
-    equity be_x (seq_x, txditc_x, pstk_x) in place of SY's seqq/ceqq/pstkq/pstkrq/atq ladder.
-    USD rows win a currency tie."""
-    items = {
-        "niq": "nix_qtr",
-        "ltq": "lt",
-        "cheq": "che",
-        "seq_x": "seq_x",
-        "txditc_x": "txditc_x",
-        "pstk_x": "pstk_x",
-    }
-    jkp = (
+    rdq = (
         pl.scan_parquet(jkp_interim_dir / "acc_std_qtr.parquet")
-        .sort("gvkey", "datadate", col("curcd") != "USD")
+        .filter(col("source").is_not_null() & col("rdq").is_not_null())
+        .group_by(col("gvkey").cast(pl.Utf8), "datadate")
+        .agg(col("rdq").min())
+    )
+    ibes = (
+        _ibes_gvkey_announcements(raw_dir, 1900, 2100)
+        .with_columns(eom=col("datadate").dt.month_end())
+        .sort("gvkey", "eom", "rdq", "gate")
+        .unique(["gvkey", "eom"], keep="first", maintain_order=True)
+        .select("gvkey", "eom", ibes_rdq="rdq")
+        if (raw_dir / "ibes_actu_epsint.parquet").exists()
+        else pl.LazyFrame(schema={"gvkey": pl.Utf8, "eom": pl.Date, "ibes_rdq": pl.Date})
+    )
+    ann = pl.when(col("us")).then(col("rdq")).otherwise(col("ibes_rdq"))
+    interval = _mp_month_diff(col("datadate"), col("datadate").shift(1).over("gvkey"))
+    return (
+        pl.concat(
+            [
+                per_report("qchars_world.parquet", "_qitem", True),
+                per_report("achars_world.parquet", "", False),
+            ]
+        )
+        .join(
+            us,
+            left_on=["gvkey", col("datadate").dt.month_end()],
+            right_on=["gvkey", "eom"],
+            how="left",
+        )
+        .filter(col("quarterly") | ~col("us").fill_null(False))
+        .sort("gvkey", "datadate", "quarterly", descending=[False, False, True])
         .unique(["gvkey", "datadate"], keep="first", maintain_order=True)
+        .join(rdq, on=["gvkey", "datadate"], how="left")
+        .join(
+            ibes,
+            left_on=["gvkey", col("datadate").dt.month_end()],
+            right_on=["gvkey", "eom"],
+            how="left",
+        )
+        .with_columns(
+            start=_mp_offset_months(
+                pl.when(ann > col("datadate"))
+                .then(ann)
+                .otherwise(_mp_offset_months("datadate", MP_DISTRESS_RDQ_FALLBACK_M)),
+                1,
+            ),
+            cap=_mp_offset_months(
+                "datadate",
+                pl.coalesce(
+                    interval.clip(upper_bound=12), pl.when(col("quarterly")).then(3).otherwise(12)
+                )
+                + MP_DISTRESS_CAP_EXTRA_M,
+            ),
+        )
+        .sort("gvkey", "start", "datadate")
+        .unique(["gvkey", "start"], keep="last", maintain_order=True)
+        .with_columns(
+            last=pl.min_horizontal(
+                _mp_offset_months(
+                    pl.coalesce(
+                        col("start").shift(-1).over("gvkey"), _mp_offset_qtrs_end("start", 1)
+                    ),
+                    -1,
+                ),
+                "cap",
+            )
+        )
+        .filter(col("last") >= col("start"))
         .select(
             "gvkey",
-            "datadate",
-            *[col(j).alias(i) for i, j in items.items()],
+            *names.values(),
+            eom=pl.date_ranges(col("start").dt.month_start(), col("last").dt.month_start(), "1mo"),
         )
+        .explode("eom")
+        .with_columns(col("eom").dt.month_end())
         .collect()
     )
-    sy_items = ["niq", "ltq", "cheq", "seqq", "ceqq", "pstkq", "pstkrq", "atq"]
-    return compustat_quarterly.drop(sy_items).join(jkp, on=["gvkey", "datadate"], how="left")
 
 
-def _mp_compute_distress(
-    mp_con: duckdb.DuckDBPyConnection,
-    raw_dir: Path,
-    interim_dir: Path,
-    jkp_interim_dir: Path,
-    refs: dict[str, pl.DataFrame] | None = None,
-) -> dict[str, pl.DataFrame]:
-    """Writes distress.parquet (CHS DISTRESS on the crsp_monthly keys). The accounting
-    inputs are jkp's quarterly items on SY's quarterly rows and rdq windows
-    (_mp_distress_jkp_quarterly).
-    refs: per-eom cross-sectional references (NIMTA/EXRET/SIGMA mean fills,
-    winsorization bounds); None computes them from this panel, as the CRSP
-    universe run does. Passing the universe's refs scores a population outside
-    the universe against the universe's cross-section. Returns the refs used."""
-    crsp_monthly_panel = pl.read_parquet(interim_dir / "crsp_monthly.parquet").select(
-        "permno", "eom", "me", "RET", "PRC"
+def _mp_distress_scores(jkp_interim_dir: Path, raw_dir: Path) -> pl.DataFrame:
+    """[gvkey, eom, distress]: the CHS score of jkp's chs_distress (S&P 500 market inputs,
+    daily SIGMA, fills and winsorization per country-month over jkp's main sample) with the
+    accounting inputs on announcement dates (_mp_distress_acc_panel). eom is the month whose
+    return the score sorts, in every country."""
+    market = _distress_market_panel(
+        pl.scan_parquet(jkp_interim_dir / "world_msf.parquet"),
+        pl.scan_parquet(raw_dir / "crsp_a_indexes_msp500.parquet"),
+    ).collect()
+    sigma = (
+        _distress_sigma(pl.scan_parquet(jkp_interim_dir / "world_dsf.parquet"))
+        .join(market.lazy().select("id").unique(), on="id")
+        .collect(engine="streaming")
     )
-    sp500_idx = (
-        pl.read_parquet(raw_dir / "crsp_a_indexes_msp500.parquet")
-        .with_columns(
-            col("totval").cast(pl.Float64, strict=False),
-            col("sprtrn").cast(pl.Float64, strict=False),
-        )
-        .with_columns(eom=col("caldt").dt.month_end())
-        .select("eom", "totval", "sprtrn")
+    panel = market.join(
+        _mp_distress_acc_panel(jkp_interim_dir, raw_dir), on=["gvkey", "eom"], how="left"
     )
-    compustat_quarterly = _mp_distress_jkp_quarterly(
-        pl.read_parquet(interim_dir / "compustat_quarterly.parquet"), jkp_interim_dir
-    )
-    cq_base = compustat_quarterly.select(
-        "permno",
-        "gvkey",
-        "datadate",
-        "fyearq",
-        "fqtr",
-        "rdq",
-        "rdq_crsp",
-        "lead_rdq_crsp",
-        "ltq",
-        "seq_x",
-        "txditc_x",
-        "pstk_x",
-    )
+    return _distress_score(_distress_inputs(panel, sigma))
 
-    market_inputs = _mp_distress_market_inputs(crsp_monthly_panel, sp500_idx)
-    be = _mp_distress_book_equity_mb(cq_base, crsp_monthly_panel)
-    panel = _mp_distress_quarterly_inputs(market_inputs, be, cq_base, compustat_quarterly, mp_con)
-    own = refs is None
-    refs = refs or {}
-    if own:
-        refs["NIMTA"] = _mp_distress_cs_mean(panel, "NIMTA", ["eom"], min_obs=10)
-    panel, floor_eom = _mp_distress_nimtaavg(panel, refs["NIMTA"])
-    if own:
-        refs["EXRET"] = _mp_distress_cs_mean(panel, "EXRET", ["eom"])
-    panel = _mp_distress_exretavg(panel, floor_eom, refs["EXRET"])
 
-    chs_inputs = panel.select(
-        "eom", "permno", "NIMTAAVG", "TLMTA", "EXRETAVG", "RSIZE", "CASHMTA", "MB", "PRICE"
+def _mp_compute_distress(interim_dir: Path, jkp_interim_dir: Path) -> None:
+    """Writes distress.parquet (DISTRESS on the crsp_monthly keys in interim_dir): the firm's
+    score for the month (mp_distress.parquet, _mp_distress_scores), the security linked to
+    its gvkey through world_msf."""
+    link = pl.scan_parquet(jkp_interim_dir / "world_msf.parquet").select(
+        permno=col("id").cast(pl.Int64), eom="eom", gvkey=col("gvkey").cast(pl.Utf8)
     )
-    sigma = _mp_distress_sigma(pl.read_parquet(interim_dir / "crsp_daily.parquet"))
-    if own:
-        refs["SIGMA"] = _mp_distress_cs_mean(sigma, "SIGMA", ["eom"])
-    scored = _mp_distress_lagged_inputs(chs_inputs, sigma, refs["SIGMA"])
-    if own:
-        refs["bounds"] = _mp_distress_bounds(scored, ["eom"])
-    distress = _mp_distress_score(scored, refs["bounds"], ["eom"]).select(
-        "eom", "permno", "distress"
-    )
-
     (
-        crsp_monthly_panel.select("permno", "eom")
-        .join(distress, on=["permno", "eom"], how="left")
-        .unique(subset=["permno", "eom"], keep="first", maintain_order=True)
-        .sort("permno", "eom")
+        pl.scan_parquet(interim_dir / "crsp_monthly.parquet")
+        .select(col("permno").cast(pl.Int64), "eom")
+        .join(link, on=["permno", "eom"], how="left")
+        .join(
+            pl.scan_parquet(jkp_interim_dir / "mp_distress.parquet"),
+            on=["gvkey", "eom"],
+            how="left",
+        )
         .select("eom", "permno", "distress")
+        .collect()
         .write_parquet(interim_dir / "distress.parquet")
     )
-    return refs
 
 
 def _mp_compute_anomalies(
@@ -9214,14 +8945,13 @@ def _mp_compute_anomalies(
     raw_dir: Path,
     interim_dir: Path,
     jkp_interim_dir: Path,
-    distress_refs: dict[str, pl.DataFrame] | None = None,
-) -> dict[str, pl.DataFrame]:
-    """US SY anomalies (incl. CHS DISTRESS) from the crsp_monthly, crsp_daily and
+) -> None:
+    """US SY anomalies (incl. CHS DISTRESS) from the crsp_monthly and
     compustat_annual/quarterly parquets in interim_dir, one parquet each there;
     MOMENTUM and COMPOSITE_ISSUE from jkp's market_chars_m and world_msf, ACCRUAL_ADJ,
     GP_ADJ, ASSET_GROWTH, INVASSET and STOCK_ISSUE from jkp's achars_world, OSCORE and NOA
-    from jkp's acc_std_ann and ROA from jkp's acc_std_qtr in jkp_interim_dir.
-    Returns the DISTRESS cross-sectional references used (_mp_compute_distress)."""
+    from jkp's acc_std_ann, ROA from jkp's acc_std_qtr and DISTRESS from
+    mp_distress.parquet (_mp_distress_scores) in jkp_interim_dir."""
     _mp_compute_accrual(interim_dir, jkp_interim_dir)
     _mp_compute_gross_profit(interim_dir, jkp_interim_dir)
     _mp_compute_oscore(interim_dir, jkp_interim_dir)
@@ -9232,16 +8962,15 @@ def _mp_compute_anomalies(
     _mp_compute_momentum(interim_dir, jkp_interim_dir)
     _mp_compute_composite_issue(interim_dir, jkp_interim_dir)
     _mp_compute_roa(mp_con, interim_dir, jkp_interim_dir)
-    return _mp_compute_distress(mp_con, raw_dir, interim_dir, jkp_interim_dir, distress_refs)
+    _mp_compute_distress(interim_dir, jkp_interim_dir)
 
 
 def _mp_build_comp_us_inputs(raw_dir: Path, interim_dir: Path, out_dir: Path) -> None:
     """US-path inputs for the Compustat-sourced US securities (world_msf
     source_crsp == 0), written to out_dir with the jkp id in the permno column:
     crsp_monthly from world_msf under the CRSP validity screens (prc and ret
-    present, me > 0; me in $ thousands like mthcap), crsp_daily from world_dsf,
-    and compustat_annual/quarterly linked by the security's own gvkey in place
-    of CCM."""
+    present, me > 0; me in $ thousands like mthcap) and compustat_annual/quarterly
+    linked by the security's own gvkey in place of CCM."""
     msf = pl.scan_parquet(interim_dir / "world_msf.parquet").filter(
         (col("excntry") == US_EXCNTRY) & (col("source_crsp") == 0)
     )
@@ -9258,14 +8987,6 @@ def _mp_build_comp_us_inputs(raw_dir: Path, interim_dir: Path, out_dir: Path) ->
         .sort("eom", "permno")
         .sink_parquet(out_dir / "crsp_monthly.parquet")
     )
-    (
-        pl.scan_parquet(interim_dir / "world_dsf.parquet")
-        .filter(col("ret").is_not_null())
-        .select("date", col("id").cast(pl.Int64).alias("permno"), "ret", "eom")
-        .join(ids.lazy().select("permno"), on="permno", how="semi")
-        .sort("permno", "date")
-        .sink_parquet(out_dir / "crsp_daily.parquet")
-    )
     _mp_annual_dedup(_mp_load_funda(raw_dir).join(ids, on="gvkey")).write_parquet(
         out_dir / "compustat_annual.parquet"
     )
@@ -9278,16 +8999,14 @@ def _mp_us_outside_anomalies(
     mp_con: duckdb.DuckDBPyConnection,
     raw_dir: Path,
     interim_dir: Path,
-    distress_refs: dict[str, pl.DataFrame],
 ) -> dict[str, pl.DataFrame]:
     """SY anomaly values for US security-months outside the CRSP universe
     (crsp_monthly), computed with the US code on every month of the security so
-    lags and DISTRESS time series see its full history:
+    lags see its full history:
       - CRSP securities with any month outside _mp_universe(), with CCM-linked
         accounting, in interim_dir/mp_outside_crsp;
       - Compustat-sourced US securities (_mp_build_comp_us_inputs) in
         interim_dir/mp_outside_comp.
-    DISTRESS fills and winsorizes with the universe's references (distress_refs).
     Returns {anom: [permno, eom, rank_var]} for months outside crsp_monthly; the
     permno column holds the jkp id."""
     crsp_dir = interim_dir / "mp_outside_crsp"
@@ -9302,14 +9021,13 @@ def _mp_us_outside_anomalies(
         .collect()["permno"]
     )
     _mp_build_crsp_monthly(raw_dir, crsp_dir, permnos)
-    _mp_build_crsp_daily(raw_dir, crsp_dir, permnos)
     for name in ("compustat_annual", "compustat_quarterly"):
         pl.read_parquet(interim_dir / f"{name}.parquet").filter(
             col("permno").is_in(permnos.cast(pl.Int64))
         ).write_parquet(crsp_dir / f"{name}.parquet")
-    _mp_compute_anomalies(mp_con, raw_dir, crsp_dir, interim_dir, distress_refs)
+    _mp_compute_anomalies(mp_con, raw_dir, crsp_dir, interim_dir)
     _mp_build_comp_us_inputs(raw_dir, interim_dir, comp_dir)
-    _mp_compute_anomalies(mp_con, raw_dir, comp_dir, interim_dir, distress_refs)
+    _mp_compute_anomalies(mp_con, raw_dir, comp_dir, interim_dir)
 
     universe_keys = pl.read_parquet(interim_dir / "crsp_monthly.parquet").select("permno", "eom")
     out = {}
@@ -10066,6 +9784,14 @@ def _mp_world_build_anomalies_panel(
         anomalies[sy_name] = _mp_world_annual_char(
             world_data, jkp_interim_dir, jkp_col, sy_name.lower()
         )
+    anomalies["DISTRESS"] = (
+        world_data.lazy()
+        .select("eom", "id", "excntry", col("gvkey").cast(pl.Utf8))
+        .join(pl.scan_parquet(jkp_interim_dir / "mp_distress.parquet"), on=["gvkey", "eom"])
+        .select("eom", "id", "excntry", "distress")
+        .sort("id", "eom")
+        .collect()
+    )
     anomalies["MOMENTUM"] = _mp_world_compute_momentum(world_data)
     anomalies["COMPOSITE_ISSUE"] = _mp_world_compute_composite_issue(world_data)
     anomalies["STOCK_ISSUE"] = anomalies["STOCK_ISSUE"].with_columns(col("stock_issue").log1p())
@@ -10257,11 +9983,11 @@ def gen_mispricing_data(
 
         # 3. Anomaly characteristics (11 anomalies + CHS DISTRESS): US one interim
         # parquet each, world in memory. US securities outside the universe get
-        # values from the same code on their full history, with DISTRESS filled
-        # and winsorized against the universe cross-section; ex US, DISTRESS is
-        # jkp's `distress` characteristic.
-        us_refs = _mp_compute_anomalies(mp_con, raw_dir, interim_dir, interim_dir)
-        us_outside = _mp_us_outside_anomalies(mp_con, raw_dir, interim_dir, us_refs)
+        # values from the same code on their full history. DISTRESS is scored once
+        # per firm-month for every country (_mp_distress_scores).
+        _mp_distress_scores(interim_dir, raw_dir).write_parquet(interim_dir / "mp_distress.parquet")
+        _mp_compute_anomalies(mp_con, raw_dir, interim_dir, interim_dir)
+        us_outside = _mp_us_outside_anomalies(mp_con, raw_dir, interim_dir)
         world_anomalies = _mp_world_build_anomalies_panel(world_data, interim_dir)
         world_outside = _mp_world_outside_anomalies(interim_dir, world_data)
 
@@ -17123,6 +16849,32 @@ def _dhs_ibes_gvkey_link(ibes: pl.LazyFrame, raw_dir: Path) -> pl.LazyFrame:
     return link
 
 
+def _ibes_gvkey_announcements(raw_dir: Path, beg: int, end: int) -> pl.LazyFrame:
+    """IBES international announcement dates per gvkey: ibes.actu_epsint rows (usfirm=0, QTR,
+    SAN or ANN periodicity, any measure) announced in years beg..end, the IBES ticker linked
+    to gvkey by SEDOL, then CUSIP, then Compustat ibtic (_dhs_ibes_gvkey_link). One row per
+    IBES record, not deduplicated. Returns [gvkey, datadate (=pends), rdq (=anndats), gate
+    (staleness months of the row's periodicity: QTR 6, SAN 9, ANN 15)]."""
+    ibes = pl.scan_parquet(raw_dir / "ibes_actu_epsint.parquet").filter(
+        (pl.col("usfirm") == 0)
+        & pl.col("pdicity").is_in(["QTR", "SAN", "ANN"])
+        & pl.col("ticker").is_not_null()
+        & pl.col("anndats").is_not_null()
+        & pl.col("pends").is_not_null()
+    )
+    return (
+        ibes.select(
+            "ticker",
+            pl.col("anndats").cast(pl.Date).alias("rdq"),
+            pl.col("pends").cast(pl.Date).alias("datadate"),
+            pl.col("pdicity").replace_strict({"QTR": 6, "SAN": 9, "ANN": 15}).alias("gate"),
+        )
+        .filter(pl.col("rdq").dt.year().is_between(beg, end))
+        .join(_dhs_ibes_gvkey_link(ibes, raw_dir), on="ticker", how="inner")
+        .select("gvkey", "datadate", "rdq", "gate")
+    )
+
+
 def _dhs_ibes_announcements(
     raw_dir: Path,
     interim_dir: Path,
@@ -17147,13 +16899,6 @@ def _dhs_ibes_announcements(
     [id, datadate (=pends), rdq (=anndats), gate (staleness months of the kept row's
     periodicity: QTR 6, SAN 9, ANN 15)]. `gv_id` [gvkey, id] overrides the bridge
     (the unscreened characteristics pass maps a gvkey to all its securities)."""
-    ibes = pl.scan_parquet(raw_dir / "ibes_actu_epsint.parquet").filter(
-        (pl.col("usfirm") == 0)
-        & pl.col("pdicity").is_in(["QTR", "SAN", "ANN"])
-        & pl.col("ticker").is_not_null()
-        & pl.col("anndats").is_not_null()
-        & pl.col("pends").is_not_null()
-    )
     # gvkey -> world id (primary security in the ROW universe), one id per gvkey
     if gv_id is None:
         gv_id = (
@@ -17165,14 +16910,7 @@ def _dhs_ibes_announcements(
             .unique(subset=["gvkey"], keep="first", maintain_order=True)
         )
     return (
-        ibes.select(
-            "ticker",
-            pl.col("anndats").cast(pl.Date).alias("rdq"),
-            pl.col("pends").cast(pl.Date).alias("datadate"),
-            pl.col("pdicity").replace_strict({"QTR": 6, "SAN": 9, "ANN": 15}).alias("gate"),
-        )
-        .filter(pl.col("rdq").dt.year().is_between(beg, end))
-        .join(_dhs_ibes_gvkey_link(ibes, raw_dir), on="ticker", how="inner")
+        _ibes_gvkey_announcements(raw_dir, beg, end)
         .join(gv_id, on="gvkey", how="inner")
         .select("id", "datadate", "rdq", "gate")
         # earliest announcement per (id, period-end); shortest gate (QTR) wins a tie

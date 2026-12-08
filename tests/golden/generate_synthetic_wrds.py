@@ -396,7 +396,7 @@ def gen_crsp_a_indexes_msp500(rng: np.random.Generator) -> pl.DataFrame:
     """Monthly S&P 500 index series. Columns: caldt, sprtrn, totval, vwretd, vwretx.
 
     Real WRDS crsp_a_indexes.msp500 is monthly (one row per month-end), and the
-    distress calculation (``_mp_compute_distress``) joins it on
+    distress calculation (``_distress_market_panel``) joins it on
     ``caldt.dt.month_end()`` assuming one row per eom. Emitting a daily calendar
     here put ~22 rows per eom, fanning out that join so the downstream
     ``unique(keep="first")`` picked a nondeterministic survivor under DuckDB's

@@ -90,13 +90,13 @@ class TestMarketPanel:
                 (1, "A", "USA", _eom(2000, 4), 30.0, 10.0, 0.00, 1),
             ]
         )
-        mkt = pl.LazyFrame(
-            {"excntry": ["USA"] * 3, "eom": [_eom(2000, m) for m in (1, 2, 4)], "mkt_vw": 0.05}
+        sp500 = pl.LazyFrame(
+            {"caldt": [date(2000, m, 28) for m in (1, 2, 4)], "sprtrn": 0.05, "totval": 1e5}
         )
-        out = af._distress_market_panel(msf, mkt).collect().filter(pl.col("gvkey") == "A")
+        out = af._distress_market_panel(msf, sp500).collect().filter(pl.col("gvkey") == "A")
         feb, apr = out.row(1, named=True), out.row(2, named=True)
         assert feb["EXRET"] == pytest.approx(pl.Series([1.1]).log()[0] - pl.Series([1.05]).log()[0])
-        assert feb["RSIZE"] == pytest.approx(pl.Series([0.3]).log()[0])  # 30 / (30 + 70)
+        assert feb["RSIZE"] == pytest.approx(pl.Series([0.3]).log()[0])  # 30e3 / 1e5
         assert feb["PRICE"] == pytest.approx(pl.Series([15.0]).log()[0])  # capped at 15
         assert apr["EXRET"] is None  # March is missing
 
@@ -145,7 +145,7 @@ class TestInputs:
             + [_acc(f"{g}", m, 0.5, 0.5, dd_a, dd_q) for g in range(1, n) for m in months]
         )
         sigma = market.select("id", "eom", SIGMA=pl.lit(0.3))
-        out = af._distress_inputs(market, acc, sigma)
+        out = af._distress_inputs(af._distress_pick_acc(market, acc), sigma)
         return out.filter((pl.col("gvkey") == "0") & (pl.col("eom") == months[-1]))["MB"].item()
 
     def test_us_uses_quarterly_only(self) -> None:
