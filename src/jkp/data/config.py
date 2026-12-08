@@ -353,6 +353,18 @@ ABR_REGULAR_DAY_SHARE = 0.5
 # next report is announced (Compustat quarterly reports count as QTR).
 ABR_MAX_AGE_MONTHS = {"QTR": 6, "SAN": 9, "ANN": 15}
 
+# Daniel, Hirshleifer and Sun (2020) factors. First year of the panel in every country;
+# in the US also of Compustat fiscal years (a 1966 report has no previous year, so no
+# NS) and of the 60-month IR window (the first US IR is June 1971).
+DHS_FIRST_YEAR = 1966
+# Their NS breakpoints: the negative issuers split at their median (low issuance at
+# or below it), the positive ones at their 70th percentile (high issuance above it).
+DHS_NS_NEG_BREAKPOINT = 0.50
+DHS_NS_POS_BREAKPOINT = 0.70
+# Their IR and announcement-return (PEAD) breakpoints: low at or below the 20th
+# percentile, high above the 80th.
+DHS_QUINTILE_BREAKPOINTS = (0.20, 0.80)
+
 # Floor on the standard deviation of raw USD `ret` over a rolling window. At or
 # below it the window counts as constant and the return-based statistics
 # (betas, residual vols and skews, correlations, residual momentum) are null.

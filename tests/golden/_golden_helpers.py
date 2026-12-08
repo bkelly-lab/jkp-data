@@ -45,6 +45,7 @@ INTERIM_FILES: tuple[str, ...] = (
     "achars_world.parquet",
     "acc_std_qtr.parquet",
     "market_returns_daily.parquet",
+    "world_data_prelim.parquet",
 )
 
 

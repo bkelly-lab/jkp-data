@@ -1,0 +1,479 @@
+"""
+Unit tests for the DHS (Daniel, Hirshleifer and Sun 2020) factor builder in
+aux_functions.py.
+
+One test class per build step, in build order: build_dhs_panel,
+compute_dhs_issuance_characteristics, assign_dhs_fin_portfolios,
+assign_dhs_pead_portfolios and compute_dhs_factor_returns.
+
+Does NOT call gen_dhs_data (covered by tests/golden/test_gen_dhs_data_golden.py).
+"""
+
+from __future__ import annotations
+
+import math
+from datetime import date
+
+import polars as pl
+import pytest
+
+from jkp.data.aux_functions import (
+    assign_dhs_fin_portfolios,
+    assign_dhs_pead_portfolios,
+    build_dhs_panel,
+    compute_dhs_factor_returns,
+    compute_dhs_issuance_characteristics,
+)
+from jkp.data.config import US_EXCNTRY
+from tests.unit.test_gen_hxz_data import _write_panel_inputs
+
+_JAN, _FEB, _MAR = date(2020, 1, 31), date(2020, 2, 29), date(2020, 3, 31)
+_JUN, _JUL, _AUG = date(2020, 6, 30), date(2020, 7, 31), date(2020, 8, 31)
+_NYSE = {"primaryexch": "N"}
+
+_PANEL_SCHEMA = {
+    "excntry": pl.Utf8,
+    "id": pl.Int64,
+    "date": pl.Date,
+    "ret": pl.Float64,
+    "me": pl.Float64,
+    "me_lag1": pl.Float64,
+    "bp_pool": pl.Boolean,
+    "pool_lag1": pl.Boolean,
+    "is_fin": pl.Boolean,
+    "is_fin_lag1": pl.Boolean,
+    "is_fin_june": pl.Boolean,
+}
+
+
+def _panel(rows: list[dict]) -> pl.DataFrame:
+    """A build_dhs_panel frame from rows giving id, date and what differs from a US
+    NYSE non-financial stock with ME 5 and me_lag1 5, in the pool and non-financial
+    last month."""
+    defaults = {"excntry": US_EXCNTRY, "ret": 0.01, "me": 5.0, "me_lag1": 5.0, "bp_pool": True,
+                "pool_lag1": True,
+                "is_fin": False, "is_fin_lag1": False, "is_fin_june": False}  # fmt: skip
+    return pl.DataFrame([defaults | r for r in rows], schema=_PANEL_SCHEMA)
+
+
+def _size_medians(rows: list[tuple[str, date, float]]) -> pl.DataFrame:
+    return pl.DataFrame(
+        rows, schema={"excntry": pl.Utf8, "date": pl.Date, "sizemedn": pl.Float64}, orient="row"
+    )
+
+
+def _issuance(rows: list[tuple[int, int, float | None, float | None]]) -> pl.DataFrame:
+    return pl.DataFrame(
+        rows,
+        schema={"id": pl.Int64, "port_year": pl.Int32, "ns": pl.Float64, "ir": pl.Float64},
+        orient="row",
+    )
+
+
+def _ports(out: pl.DataFrame, col: str, when: date) -> dict[int, str]:
+    return dict(out.filter(pl.col("date") == when).select("id", col).iter_rows())
+
+
+class TestBuildDhsPanel:
+    """build_dhs_panel: the authors' stock-month filters on the FF universe."""
+
+    def test_months_need_a_return_and_positive_me(self, test_paths):
+        """Security 1's February (no return) and security 2's January (ME 0) drop;
+        March's weight needs February's kept row, so it is null."""
+        _write_panel_inputs(
+            test_paths,
+            [
+                {"id": 1, "eom": _JAN, "me": 10.0, **_NYSE},
+                {"id": 1, "eom": _FEB, "me": 20.0, "ret": None, **_NYSE},
+                {"id": 1, "eom": _MAR, "me": 30.0, **_NYSE},
+                {"id": 2, "eom": _JAN, "me": 0.0, **_NYSE},
+                {"id": 2, "eom": _FEB, "me": 4.0, **_NYSE},
+            ],
+        )
+
+        out = build_dhs_panel(test_paths).sort("id", "date")
+
+        assert out.select("id", "date").rows() == [(1, _JAN), (1, _MAR), (2, _FEB)]
+        assert out["me_lag1"].to_list() == [None, None, None]
+
+    def test_lags_are_the_previous_months(self, test_paths):
+        """February's me_lag1 and pool_lag1 are January's ME and pool membership."""
+        _write_panel_inputs(
+            test_paths,
+            [
+                {"id": 1, "eom": _JAN, "me": 10.0, **_NYSE},
+                {"id": 1, "eom": _FEB, "me": 20.0, "primaryexch": "Q"},
+            ],
+        )
+
+        out = build_dhs_panel(test_paths).sort("date")
+
+        assert out["me_lag1"].to_list() == [None, 10.0]
+        assert out["pool_lag1"].to_list() == [None, True]
+        assert out["bp_pool"].to_list() == [True, False]
+
+    def test_us_stale_price_keeps_its_me(self, test_paths):
+        """A CRSP price from before the month's last trading day keeps JKP's ME, as
+        the authors' code does (FF and HXZ null it)."""
+        _write_panel_inputs(
+            test_paths,
+            [{"id": 1, "eom": _FEB, "me": 20.0, "mthprcdt": date(2020, 2, 27), **_NYSE}],
+        )
+
+        assert build_dhs_panel(test_paths)["me"].to_list() == [20.0]
+
+    def test_stock_keeps_the_month_it_leaves_its_exchange(self, test_paths):
+        """Security 1 is on NYSE at the end of January and off the major exchanges
+        at the end of February: it keeps February (in the sample at its start), out
+        of the breakpoint pool."""
+        _write_panel_inputs(
+            test_paths,
+            [
+                {"id": 1, "eom": _JAN, **_NYSE},
+                {"id": 1, "eom": _FEB, "primaryexch": "X"},
+                {"id": 1, "eom": _MAR, "primaryexch": "X"},
+            ],
+        )
+
+        out = build_dhs_panel(test_paths).sort("date")
+
+        assert out["date"].to_list() == [_JAN, _FEB]
+        assert out["bp_pool"].to_list() == [True, False]
+
+    def test_is_fin(self, test_paths):
+        _write_panel_inputs(
+            test_paths,
+            [
+                {"id": 1, "eom": _JAN, "sic": 6020, **_NYSE},
+                {"id": 2, "eom": _JAN, "sic": 3000, **_NYSE},
+                {"id": 101, "eom": _JAN, "excntry": "GBR", "source_crsp": 0,
+                 "size_grp": "large", "naics": "522110"},
+            ],
+        )  # fmt: skip
+
+        out = build_dhs_panel(test_paths).sort("id")
+
+        assert out["is_fin"].to_list() == [True, False, True]
+
+    def test_is_fin_june_is_the_formation_months(self, test_paths):
+        """Security 1 is financial in June and not in July, security 2 the reverse:
+        July's is_fin_june is June's."""
+        jun, jul = date(2020, 6, 30), date(2020, 7, 31)
+        _write_panel_inputs(
+            test_paths,
+            [
+                {"id": 1, "eom": jun, "sic": 6020, **_NYSE},
+                {"id": 1, "eom": jul, "sic": 3000, **_NYSE},
+                {"id": 2, "eom": jun, "sic": 3000, **_NYSE},
+                {"id": 2, "eom": jul, "sic": 6020, **_NYSE},
+            ],
+        )
+
+        out = build_dhs_panel(test_paths).filter(pl.col("date") == jul).sort("id")
+
+        assert out["is_fin"].to_list() == [False, True]
+        assert out["is_fin_june"].to_list() == [True, False]
+
+
+def _write_issuance_inputs(
+    test_paths,
+    reports: list[tuple[str, date, float | None, float | None]],
+    msf: list[tuple[int, str, date]],
+    prelim: list[dict],
+) -> None:
+    """acc_std_ann reports (gvkey, datadate, be_x, csho_gr1); world_msf links (id,
+    gvkey, eom) of CRSP securities; world_data_prelim rows giving id, gvkey, eom and
+    what differs from a US CRSP row with a return."""
+    pl.DataFrame(
+        reports,
+        schema={"gvkey": pl.Utf8, "datadate": pl.Date, "be_x": pl.Float64,
+                "csho_gr1": pl.Float64},
+        orient="row",
+    ).with_columns(source=pl.lit("NA")).write_parquet(
+        test_paths.interim_dir / "acc_std_ann.parquet"
+    )  # fmt: skip
+    pl.DataFrame(msf, schema={"id": pl.Int64, "gvkey": pl.Utf8, "eom": pl.Date}, orient="row").with_columns(
+        source_crsp=pl.lit(1)
+    ).write_parquet(test_paths.interim_dir / "world_msf.parquet")  # fmt: skip
+    defaults = {"excntry": US_EXCNTRY, "source_crsp": 1, "ret": 0.01, "ret_lag_dif": 1,
+                "eqnpo_60m": None}  # fmt: skip
+    pl.DataFrame(
+        [defaults | r for r in prelim],
+        schema={"id": pl.Int64, "gvkey": pl.Utf8, "eom": pl.Date, "excntry": pl.Utf8,
+                "source_crsp": pl.Int64, "ret": pl.Float64, "ret_lag_dif": pl.Int64,
+                "eqnpo_60m": pl.Float64},
+    ).write_parquet(test_paths.interim_dir / "world_data_prelim.parquet")  # fmt: skip
+
+
+def _months(first: date, last: date) -> list[date]:
+    return pl.date_range(first, last, "1mo", eager=True).dt.month_end().to_list()
+
+
+class TestComputeDhsIssuanceCharacteristics:
+    """compute_dhs_issuance_characteristics: NS and IR per security and June."""
+
+    def test_us_ns_from_the_linked_report_with_previous_be(self, test_paths):
+        """Permno 1 carries gvkey 001 at its 2018 and 2019 fiscal year ends. NS for
+        June 2020 is the 2019 report's; NS for June 2019 has no 2017 book equity."""
+        _write_issuance_inputs(
+            test_paths,
+            reports=[("001", date(2018, 12, 31), 5.0, 0.1), ("001", date(2019, 12, 31), 6.0, -0.2)],
+            msf=[(1, "001", date(2018, 12, 31)), (1, "001", date(2019, 12, 31))],
+            prelim=[],
+        )
+
+        out = compute_dhs_issuance_characteristics(test_paths)
+
+        assert out.rows() == [(1, 2020, pytest.approx(math.log1p(-0.2)), None)]
+
+    def test_negative_previous_be_and_zero_ns_drop(self, test_paths):
+        _write_issuance_inputs(
+            test_paths,
+            reports=[
+                ("001", date(2018, 12, 31), -1.0, 0.1),
+                ("001", date(2019, 12, 31), 6.0, -0.2),
+                ("002", date(2018, 12, 31), 3.0, 0.1),
+                ("002", date(2019, 12, 31), 3.0, 0.0),
+            ],
+            msf=[(i, g, d) for i, g in ((1, "001"), (2, "002"))
+                 for d in (date(2018, 12, 31), date(2019, 12, 31))],
+            prelim=[],
+        )  # fmt: skip
+
+        assert compute_dhs_issuance_characteristics(test_paths).is_empty()
+
+    def test_us_ir_needs_60_returns_and_the_previous_years_book_equity(self, test_paths):
+        """Permno 1 has 60 returns up to June 2020 and a fiscal 2019 report with
+        positive book equity: IR = -eqnpo_60m, without the fiscal 2020 report, filed
+        after June. Permno 2 misses one return in the window: no IR."""
+        months = _months(date(2015, 7, 31), _JUN)
+        prelim = [
+            {"id": i, "gvkey": g, "eom": m, "eqnpo_60m": -0.3 if m == _JUN else None,
+             "ret": None if (i == 2 and m == date(2017, 3, 31)) else 0.01}
+            for i, g in ((1, "001"), (2, "002")) for m in months
+        ]  # fmt: skip
+        _write_issuance_inputs(
+            test_paths,
+            reports=[(g, date(2019, 12, 31), 4.0, 0.0) for g in ("001", "002")],
+            msf=[(i, g, date(2019, 12, 31)) for i, g in ((1, "001"), (2, "002"))],
+            prelim=prelim,
+        )  # fmt: skip
+
+        out = compute_dhs_issuance_characteristics(test_paths)
+
+        assert out.rows() == [(1, 2020, None, pytest.approx(0.3))]
+
+    def test_ex_us_by_gvkey_on_june_rows(self, test_paths):
+        """Security 101 (gvkey 100): NS of fiscal 2019 with 2018 book equity, IR with
+        2019 book equity."""
+        _write_issuance_inputs(
+            test_paths,
+            reports=[("100", date(2018, 12, 31), 2.0, 0.05), ("100", date(2019, 12, 31), 3.0, 0.1)],
+            msf=[],
+            prelim=[{"id": 101, "gvkey": "100", "eom": _JUN, "excntry": "GBR", "source_crsp": 0,
+                     "eqnpo_60m": 0.2}],
+        )  # fmt: skip
+
+        out = compute_dhs_issuance_characteristics(test_paths)
+
+        assert out.rows() == [(101, 2020, pytest.approx(math.log1p(0.1)), pytest.approx(-0.2))]
+
+
+class TestAssignDhsFinPortfolios:
+    """assign_dhs_fin_portfolios: the June NS x IR sort, held July to June."""
+
+    _MEDIAN = _size_medians([(US_EXCNTRY, _JUN, 10.0)])
+
+    def _held(self, ids: list[int], months=(_JUN, _JUL, _AUG), **kw) -> pl.DataFrame:
+        return _panel([{"id": i, "date": m, **kw} for i in ids for m in months])
+
+    def test_ns_breakpoints_split_negatives_and_positives(self):
+        """Negative NS split at their median, positive NS at their 70th percentile;
+        held July and August 2020 (port_year 2020), not June."""
+        ns = {1: -0.4, 2: -0.3, 3: -0.2, 4: -0.1, 5: 0.1, 6: 0.2, 7: 0.3, 8: 0.4, 9: 0.5}
+        out = assign_dhs_fin_portfolios(
+            self._held(list(ns)),
+            _issuance([(i, 2020, v, None) for i, v in ns.items()]),
+            self._MEDIAN,
+            min_stocks_bp=3,
+        )
+
+        jul = _ports(out, "fin_port", _JUL)
+        assert jul[1] == "SL" and jul[4] == "SM"
+        assert jul[5] == "SM" and jul[9] == "SH"
+        assert _ports(out, "fin_port", _AUG) == jul
+        assert _ports(out, "fin_port", _JUN) == {}
+
+    def test_ir_quintile_extremes_and_overlap(self):
+        """IR L at or below its 20th and H above its 80th percentile. H with H, or H
+        with a missing class, is H; H with L is M."""
+        ir = {i: i / 10 for i in range(1, 11)}
+        ns = {1: None, 10: None, 9: 0.5}
+        rows = [(i, 2020, ns.get(i), v) for i, v in ir.items()]
+        rows += [(11, 2020, 0.4, None), (12, 2020, 0.3, None), (13, 2020, 0.1, None)]
+        rows += [(14, 2020, -0.5, None), (15, 2020, -0.4, None), (16, 2020, -0.1, None)]
+        out = assign_dhs_fin_portfolios(
+            self._held(list(range(1, 17))), _issuance(rows), self._MEDIAN, min_stocks_bp=3
+        )
+
+        jul = _ports(out, "fin_port", _JUL)
+        assert jul[1] == "SL"  # IR L, no NS
+        assert jul[10] == "SH"  # IR H, no NS
+        assert jul[5] == "SM"
+        assert jul[9] == "SH"  # IR H and NS H
+
+    def test_june_size_and_missing_june_me(self):
+        """Size by the June ME against the June median: 1 is big; 2 has no June row
+        and is small, as in the authors' code."""
+        panel = pl.concat([self._held([1], me=20.0), self._held([2], months=(_JUL,))])
+        out = assign_dhs_fin_portfolios(
+            panel, _issuance([(1, 2020, None, 0.1), (2, 2020, None, 0.2)]), self._MEDIAN,
+            min_stocks_bp=1,
+        )  # fmt: skip
+
+        jul = _ports(out, "fin_port", _JUL)
+        assert jul[1][0] == "B" and jul[2][0] == "S"
+
+    def test_breakpoints_use_the_june_pool(self):
+        """Stocks 4-6 are in the pool in July but not in June: they don't set the
+        IR breakpoints, which come from 1-3 alone, but are sorted on them."""
+        panel = pl.concat(
+            [
+                self._held([1, 2, 3]),
+                _panel([{"id": i, "date": _JUN, "bp_pool": False} for i in (4, 5, 6)]),
+                self._held([4, 5, 6], months=(_JUL, _AUG)),
+            ]
+        )
+        ir = {1: 0.1, 2: 0.2, 3: 0.3, 4: 0.05, 5: 0.25, 6: 0.9}
+        out = assign_dhs_fin_portfolios(
+            panel, _issuance([(i, 2020, None, v) for i, v in ir.items()]), self._MEDIAN,
+            min_stocks_bp=3,
+        )  # fmt: skip
+
+        jul = _ports(out, "fin_port", _JUL)
+        assert jul == {1: "SL", 2: "SM", 3: "SM", 4: "SL", 5: "SM", 6: "SH"}
+
+    def test_financial_screen_at_formation(self):
+        """Stock 1 was financial in June: not sorted for the year. Stock 2 becomes
+        financial in July, after formation: sorted in July and August."""
+        panel = pl.concat(
+            [
+                self._held([1], months=(_JUL, _AUG), is_fin_june=True),
+                self._held([2], months=(_JUN, _AUG)),
+                _panel([{"id": 2, "date": _JUL, "is_fin": True}]),
+            ]
+        )
+        out = assign_dhs_fin_portfolios(
+            panel, _issuance([(1, 2020, None, 0.1), (2, 2020, None, 0.2)]), self._MEDIAN,
+            min_stocks_bp=1,
+        )  # fmt: skip
+
+        assert sorted(out.select("id", "date").rows()) == [(2, _JUL), (2, _AUG)]
+
+    def test_below_min_stocks_bp_no_class(self):
+        out = assign_dhs_fin_portfolios(
+            self._held([1, 2]),
+            _issuance([(1, 2020, -0.1, None), (2, 2020, 0.1, None)]),
+            self._MEDIAN,
+            min_stocks_bp=3,
+        )
+
+        assert out.is_empty()
+
+
+class TestAssignDhsPeadPortfolios:
+    """assign_dhs_pead_portfolios: the monthly sort on the announcement return."""
+
+    def test_breakpoints_and_previous_month_size(self):
+        """abr L at or below its 20th and H above its 80th percentile; size against
+        June's median in July. Stock 11 has no June ME and 12 was financial in June;
+        13 becomes financial in July, after formation, and is sorted."""
+        abr = {i: i / 100 for i in range(1, 11)} | {11: 0.5, 12: 0.5, 13: 0.5}
+        panel = _panel(
+            [{"id": i, "date": _JUL, "me_lag1": 20.0 if i == 10 else 5.0} for i in range(1, 11)]
+            + [
+                {"id": 11, "date": _JUL, "me_lag1": None},
+                {"id": 12, "date": _JUL, "is_fin_lag1": True},
+                {"id": 13, "date": _JUL, "is_fin": True},
+            ]
+        )
+        out = assign_dhs_pead_portfolios(
+            panel,
+            pl.DataFrame({"id": list(abr), "eom": [_JUN] * len(abr), "abr": list(abr.values())}),
+            _size_medians([(US_EXCNTRY, _JUN, 10.0)]),
+            min_stocks_bp=3,
+        )
+
+        jul = _ports(out, "pead_port", _JUL)
+        assert jul[1] == "SL" and jul[5] == "SM" and jul[10] == "BH"
+        assert 11 not in jul and 12 not in jul and jul[13] == "SH"
+
+    def test_breakpoints_use_last_months_pool(self):
+        """Stock 4 is in the pool in July but not in June: it doesn't set July's
+        breakpoints (from 1-3), but is sorted on them."""
+        panel = _panel(
+            [{"id": i, "date": _JUL} for i in (1, 2, 3)]
+            + [{"id": 4, "date": _JUL, "pool_lag1": False}]
+        )
+        out = assign_dhs_pead_portfolios(
+            panel,
+            pl.DataFrame({"id": [1, 2, 3, 4], "eom": [_JUN] * 4, "abr": [0.1, 0.2, 0.3, 0.9]}),
+            _size_medians([(US_EXCNTRY, _JUN, 10.0)]),
+            min_stocks_bp=3,
+        )
+
+        assert _ports(out, "pead_port", _JUL) == {1: "SL", 2: "SM", 3: "SM", 4: "SH"}
+
+    def test_no_previous_median_no_sort(self):
+        panel = _panel([{"id": i, "date": _JUL} for i in range(1, 4)])
+        out = assign_dhs_pead_portfolios(
+            panel,
+            pl.DataFrame({"id": [1, 2, 3], "eom": [_JUN] * 3, "abr": [0.1, 0.2, 0.3]}),
+            _size_medians([(US_EXCNTRY, _JUL, 10.0)]),
+            min_stocks_bp=3,
+        )
+
+        assert out.is_empty()
+
+
+class TestComputeDhsFactorReturns:
+    """compute_dhs_factor_returns: value-weighted portfolios and the two spreads."""
+
+    def test_fin_and_pead_spreads(self):
+        """Each portfolio holds one stock with return r: FIN = (SL+BL)/2 -
+        (SH+BH)/2, PEAD = (SH+BH)/2 - (SL+BL)/2."""
+        r = {"SL": 0.01, "SM": 0.02, "SH": 0.03, "BL": 0.04, "BM": 0.05, "BH": 0.06}
+        held = pl.DataFrame(
+            {
+                "excntry": [US_EXCNTRY] * 6,
+                "id": list(range(6)),
+                "date": [_JUL] * 6,
+                "ret": list(r.values()),
+                "w": [1.0] * 6,
+                "fin_port": list(r),
+                "pead_port": list(r),
+            }
+        )
+
+        out = compute_dhs_factor_returns(held, min_stocks_pf=1)
+
+        assert out["fin_dhs"].item() == pytest.approx((0.01 + 0.04) / 2 - (0.03 + 0.06) / 2)
+        assert out["pead_dhs"].item() == pytest.approx((0.03 + 0.06) / 2 - (0.01 + 0.04) / 2)
+
+    def test_thin_portfolio_nulls_the_factor(self):
+        held = pl.DataFrame(
+            {
+                "excntry": [US_EXCNTRY] * 6,
+                "id": list(range(6)),
+                "date": [_JUL] * 6,
+                "ret": [0.01] * 6,
+                "w": [1.0] * 6,
+                "fin_port": ["SL", "SM", "SH", "BL", "BM", "BH"],
+                "pead_port": [None] * 6,
+            },
+            schema_overrides={"pead_port": pl.Utf8},
+        )
+
+        out = compute_dhs_factor_returns(held, min_stocks_pf=2)
+
+        assert out["fin_dhs"].to_list() == [None]

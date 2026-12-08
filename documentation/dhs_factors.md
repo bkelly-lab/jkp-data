@@ -1,0 +1,198 @@
+# DHS behavioral factors: methodology
+
+`gen_dhs_data` (src/jkp/data/aux_functions.py) builds the two behavioral factors
+of Daniel, Hirshleifer and Sun for every country, monthly and daily: FIN, the
+long-horizon financing factor, which buys low and sells high share issuers, and
+PEAD, the short-horizon post-earnings-announcement drift factor, which buys
+stocks with high and sells stocks with low returns around their latest earnings
+announcement. This note lists the rules the code follows: first those taken
+from the authors' paper and their SAS code (see References), then the rules
+where we depart from that code, and then the implementation choices we made in
+applying it to this data set and to countries outside the US.
+
+The factors are built from JKP, the Jensen, Kelly and Pedersen data set this
+repository produces. `world_msf` and `world_dsf` are its monthly and daily stock
+files, `world_data_prelim` its monthly characteristics before the accounting
+merge, and column names such as `be_x` (book equity), `csho_gr1` (growth in
+split-adjusted shares outstanding), `eqnpo_60m` (60-month net equity payout) and
+`abr` (earnings announcement return, defined under "PEAD signal" below) are its
+characteristics.
+
+## References
+
+- Daniel, Hirshleifer and Sun (2020), "Short- and long-horizon behavioral
+  factors", Review of Financial Studies 33(4), 1673-1736.
+- The authors' SAS code (Lin Sun, version of March 2026), which the rules below
+  follow where the paper leaves a choice open.
+
+## Output
+
+Two files in `interim/`, one row per country and period, returns as decimals:
+
+| File | Key | Columns |
+|---|---|---|
+| `dhs_factors_monthly.parquet` | `excntry`, `eom` | `fin_dhs`, `pead_dhs` |
+| `dhs_factors_daily.parquet` | `excntry`, `date` | `fin_dhs`, `pead_dhs` |
+
+`fin_dhs` is the average return of the two low-issuance portfolios minus that of
+the two high-issuance ones, (SL + BL)/2 - (SH + BH)/2, where S and B are small
+and big stocks and L and H low and high issuance. `pead_dhs` is high minus low
+announcement return, (SH + BH)/2 - (SL + BL)/2. The files do not hold the market
+factor of the authors' three-factor model.
+
+## Structure
+
+One code path serves every country. The functions appear in build order in
+aux_functions.py:
+
+1. `announcement_dates` and `announcement_return`, pipeline steps run from
+   main.py before `gen_dhs_data`, write `interim/announcement_return.parquet`,
+   which holds JKP's `abr` characteristic. The HXZ q-factors
+   (documentation/hxz_factors.md) use the same announcement dates.
+2. `build_dhs_panel` builds the monthly stock panel.
+3. `compute_dhs_issuance_characteristics` builds the two FIN signals,
+   `assign_dhs_fin_portfolios` the FIN portfolios and
+   `assign_dhs_pead_portfolios` the PEAD portfolios.
+4. `compute_dhs_factor_returns` turns the 12 portfolio returns (6 per factor)
+   into the two factors, monthly and daily.
+
+The stock universe, the size median, the breakpoint and portfolio-assignment
+helpers, the value-weighted portfolio returns and the daily holdings are shared
+with the Fama-French builder (documentation/ff_factors.md).
+
+## Rules from Daniel, Hirshleifer and Sun
+
+- **Sort:** each factor sorts stocks independently into 2 size groups and 3
+  signal groups, 6 portfolios. FIN is sorted each June and held from July to
+  June; PEAD is sorted at the end of every month and held the next month.
+- **Size:** a stock is big when its ME (price times shares outstanding) is above
+  the size median, small otherwise. FIN uses the June ME, PEAD the ME at the end
+  of the previous month. A stock in a FIN portfolio without a June ME is small.
+- **Size median, US:** the median ME of NYSE companies, each company's ME summed
+  over its share classes, as in the Fama-French builder. Each share class is
+  compared with this median by its own ME.
+- **FIN signals:** two measures of share issuance, for the sort of June t.
+  - NS, net share issuance: log(1 + `csho_gr1`), the log change in
+    split-adjusted shares outstanding over the fiscal year ending in calendar
+    year t-1. A stock with NS of exactly zero has no NS. Among the stocks in the
+    breakpoint pool, low issuance is NS at or below the median of the negative
+    values and high issuance NS above the 70th percentile of the positive values
+    (`DHS_NS_NEG_BREAKPOINT`, `DHS_NS_POS_BREAKPOINT`); the rest is middle.
+  - IR, composite issuance: minus JKP's `eqnpo_60m` in June t, so that high IR
+    means high issuance. `eqnpo_60m` is the five-year change in log market
+    equity not explained by the stock's returns. Low at or below the pool's 20th
+    percentile, high above its 80th (`DHS_QUINTILE_BREAKPOINTS`).
+  - Book equity screen: NS is null when `be_x` of fiscal year t-2 is missing or
+    negative, IR when `be_x` of fiscal year t-1 is.
+  - A stock is high issuance when one signal is high and the other high or
+    missing, low likewise, and middle otherwise. A stock with neither signal is
+    not sorted.
+- **PEAD signal:** `abr` at the end of the previous month: the stock's return
+  minus its country's value-weighted market return, summed from two days before
+  to one day after its latest earnings announcement (Compustat `rdq` in the
+  US), from at least `ABR_MIN_DAYS` (2) daily returns. An announcement whose
+  window ends after its month end gives no value. Low at or below the pool's
+  20th percentile, high above its 80th (`DHS_QUINTILE_BREAKPOINTS`). A stock has
+  no signal when the holding month is more than 6 months after the end of the
+  announced fiscal quarter.
+- **US sample for IR:** a return in each of the 60 months up to the June.
+- **Breakpoints, US:** NYSE stocks.
+- **Exclusions:** financial firms (US: SIC 6000-6999), and stock-months without
+  a return or a positive ME.
+- **Weights:** value weights, ME at the end of month t-1, rebalanced monthly.
+
+## Departures from the authors' code
+
+The first four rules remove information that is not known when the portfolio
+is formed. The others replace a choice the code makes in arbitrary order, count
+a shared announcement window once, and extend the authors' weekday calendar to
+markets with other trading weeks.
+
+- **Breakpoint pool at formation, every country.** The authors take the
+  breakpoint stocks (NYSE in the US) by their exchange in the first month the
+  portfolio is held: July for FIN, the holding month for PEAD. A stock that
+  leaves NYSE during July is therefore left out of breakpoints that were set at
+  the end of June. We use the pool at formation: June for FIN, the end of the
+  previous month for PEAD.
+- **Financial screen at formation, every country.** The authors drop a stock in
+  each holding month in which it is financial. FIN drops the stocks that were
+  financial in the June of formation, by the stock's most recent industry code
+  in `world_msf` up to that June (or the holding month's code when it has
+  none); PEAD drops those that were financial at the end of the previous month.
+- **US IR without the next report.** The authors also require the stock's
+  Compustat report for the fiscal year ending in calendar year t, which is
+  usually filed the following spring, so firms that delist before then drop out
+  of the June t sort. We require only the report of fiscal year t-1, which
+  supplies the book equity of the IR screen.
+- **Age of `abr` from what is known at formation.** The authors measure the age
+  of the signal from the latest announcement up to the end of the holding
+  month, so an announcement during the holding month can keep a stock in PEAD.
+  We use only announcements made by the end of the previous month.
+- **Two announcements in one month.** The authors' code keeps one of them,
+  chosen by row order. We keep the announcement of the latest fiscal period, as
+  JKP's accounting characteristics do.
+- **Several quarters announced on the same day.** The announcement counts once
+  and its age runs from the latest quarter end. The authors' code joins the
+  window's returns once per quarter, which multiplies both their count and
+  their sum. Their check of 2 to 4 returns then drops the announcement, or keeps
+  it at a multiple of its value. In the US, 1,803 announcements cover several
+  quarters and have at least 2 returns (against 1.93 million covering one); their
+  code drops 1,795 of them and keeps 8, each at twice its value.
+- **`abr` window days.** The authors count weekdays. We count the days of each
+  country's calendar: the days of the week on which it has a market return in
+  more than half of the year's weeks (`ABR_REGULAR_DAY_SHARE`, 0.5), holidays
+  included, plus any other day with a market return. For a Monday-to-Friday
+  market these are the weekdays; a Sunday-to-Thursday market counts those days.
+  The calendar has 766,070 country-days at 0.5; a share of 0.3 adds 7,494 and
+  a share of 0.7 removes 5,965.
+
+Three rules of the authors' code are kept where we considered changing them: a
+stock in a FIN portfolio without a June ME is small, rather than dropped; the
+size median is the NYSE company-level median, while each share class is sorted
+by its own ME; and an announcement without an `abr` (too few returns, or a
+window that ends after its month) is ignored, so the stock keeps its previous
+announcement's value until that value's age limit.
+
+## Implementation choices
+
+- **Universe:** the Fama-French builder's universe (`load_ff_universe`): in the
+  US, CRSP CIZ common shares of US companies on NYSE, AMEX and NASDAQ;
+  elsewhere, JKP's main sample. A stock is in the sample for a month if it was
+  in the sample at the start of that month, so a stock that leaves its exchange
+  during the month keeps that month's return.
+- **Unit:** the security (in the US the share class, CRSP permno), sorted and
+  weighted by its own ME. In the US, a Compustat report reaches the securities
+  that carry its gvkey in `world_msf` at its fiscal year end.
+- **Start:** the panel starts in 1966 in every country (`DHS_FIRST_YEAR`). In
+  the US, Compustat fiscal years and the 60 months of IR returns also start in
+  1966, so the first US IR is in June 1971.
+- **Returns:** JKP's `world_msf` and `world_dsf`, so US returns include CRSP's
+  delisting return. Outside the US, a monthly return that covers more than one
+  calendar month is not used.
+- **Financial firms outside the US:** the first classification present: NAICS
+  sectors 52 and 53, else SIC 6000-6999, else GICS sectors 40 and 60. A stock
+  with no code counts as non-financial.
+- **Breakpoints outside the US:** each country's own, set by JKP's small, large
+  and mega stocks (`size_grp`). Micro and nano caps are sorted but do not set
+  breakpoints. The size median is the Fama-French builder's, over the same
+  stocks.
+- **Signals outside the US:** NS from the report of fiscal year t-1 of the
+  stock's company (gvkey); IR is `eqnpo_60m` in June without the 60-return
+  requirement. `abr` uses IBES announcement dates (`anndats`) of quarterly,
+  semiannual and annual reports; a semiannual report's value lasts until 9
+  months after its period end and an annual one's until 15
+  (`ABR_MAX_AGE_MONTHS`), so that the value stays available until the next
+  report is due.
+- **Gaps in daily returns, every country:** a daily return more than
+  `ABR_MAX_RET_LAG_DAYS` (5) days after the stock's previous return covers days
+  outside the `abr` window and is not used.
+- **Minimums, every country, the US included:** at least
+  `FACTOR_MIN_STOCKS_BP` (10) stocks in the breakpoint pool to set a breakpoint
+  and `FACTOR_MIN_STOCKS_PF` (3) stocks for a portfolio return. A factor is null
+  in a month in which any of the four portfolios that enter it is null.
+- **Daily factors** hold the monthly portfolios (`build_ff_daily_holdings`, as
+  in the Fama-French builder). A stock held in month t is held on every trading
+  day of its country that month, at its monthly weight grown by its daily
+  returns since the start of the month, and earns 0 on a day without a return.
+  The daily portfolio returns therefore compound to the monthly ones, except
+  where a held stock has no daily returns for part of the month.

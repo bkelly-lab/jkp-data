@@ -22,6 +22,7 @@ from .aux_functions import (
     filter_world,
     finish_daily_chars,
     firm_age,
+    gen_dhs_data,
     gen_ff_data,
     gen_hxz_data,
     gen_raw_data_dfs,
@@ -154,6 +155,11 @@ def run_pipeline(
         paths,
         interim / "hxz_factors_monthly.parquet",
         interim / "hxz_factors_daily.parquet",
+    )
+    gen_dhs_data(
+        paths,
+        interim / "dhs_factors_monthly.parquet",
+        interim / "dhs_factors_daily.parquet",
     )
     ap_factors(
         paths,
