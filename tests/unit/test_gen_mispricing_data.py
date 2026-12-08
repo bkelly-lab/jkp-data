@@ -50,6 +50,7 @@ from jkp.data.aux_functions import (
     _mp_daily_vw_returns,
     _mp_diff_legs,
     _mp_distress_acc_panel,
+    _mp_distress_sec_months,
     _mp_distress_usable,
     _mp_double_sort_buckets,
     _mp_filter_full_buckets,
@@ -1328,6 +1329,30 @@ class TestMpDistressUsable:
         ).write_parquet(tmp_path / "mp_distress.parquet")
         out = _mp_distress_usable(tmp_path).collect().sort("gvkey", "eom")
         assert out.rows() == [("000001", _eom(2000, 2), -7.1), ("000002", _eom(2000, 1), -6.0)]
+
+
+class TestMpDistressSecMonths:
+    """History length restarts when a CRSP security enters SY's universe (crsp_monthly)."""
+
+    def test_counts_universe_months(self, tmp_path):
+        months = [_eom(2000, m) for m in range(1, 7)]
+        pl.DataFrame(
+            {
+                "id": [1] * 6 + [300001] * 6,
+                "eom": months * 2,
+                "source_crsp": [1] * 6 + [0] * 6,
+                "exch_main": [1] * 6 + [0, 0, 1, 1, 1, 1],
+            }
+        ).with_columns(common=pl.lit(1), primary_sec=pl.lit(1), obs_main=pl.lit(1)).write_parquet(
+            tmp_path / "world_msf.parquet"
+        )
+        # security 1 enters SY's universe in month 3 (e.g. reincorporates in the US)
+        pl.DataFrame({"eom": months[2:], "permno": [1] * 4}).write_parquet(
+            tmp_path / "crsp_monthly.parquet"
+        )
+        out = _mp_distress_sec_months(tmp_path).collect().sort("id", "eom")
+        # outside the universe: full history; inside: months since entry
+        assert out["sec_months"].to_list() == [1, 2, 1, 2, 3, 4, 1, 2, 1, 2, 3, 4]
 
 
 # ===========================================================================

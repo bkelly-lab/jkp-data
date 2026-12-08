@@ -8898,8 +8898,8 @@ def _mp_distress_scores(jkp_interim_dir: Path, raw_dir: Path) -> pl.DataFrame:
     inputs, daily SIGMA, fills and winsorization per country-month over jkp's main sample) with
     the accounting inputs on announcement dates (_mp_distress_acc_panel), dropped in months past
     the report's staleness cap. eom is the month whose return the score sorts, in every
-    country. sec_months: consecutive months, up to eom, that the security the market panel uses
-    at eom has a row in world_msf (filtered when the factors are built, _mp_distress_usable)."""
+    country. sec_months: the security's history length at eom (_mp_distress_sec_months), filtered
+    when the factors are built (_mp_distress_usable)."""
     market = _distress_market_panel(
         pl.scan_parquet(jkp_interim_dir / "world_msf.parquet"),
         pl.scan_parquet(raw_dir / "crsp_a_indexes_msp500.parquet"),
@@ -8911,20 +8911,9 @@ def _mp_distress_scores(jkp_interim_dir: Path, raw_dir: Path) -> pl.DataFrame:
     )
     acc = _mp_distress_acc_panel(jkp_interim_dir, raw_dir)
     panel = market.join(acc.drop("stale"), on=["gvkey", "eom"], how="left")
-    new_spell = _month_diff(col("eom"), col("eom").shift(1).over("id")) != 1
     sec_months = (
         market.select("gvkey", "eom", "id")
-        .join(
-            pl.scan_parquet(jkp_interim_dir / "world_msf.parquet")
-            .select("id", "eom")
-            .sort("id", "eom")
-            .with_columns(spell=new_spell.fill_null(True).cum_sum().over("id"))
-            .with_columns(sec_months=pl.int_range(1, pl.len() + 1).over("id", "spell"))
-            .select("id", "eom", "sec_months")
-            .collect(),
-            on=["id", "eom"],
-            how="left",
-        )
+        .join(_mp_distress_sec_months(jkp_interim_dir).collect(), on=["id", "eom"], how="left")
         .drop("id")
     )
     return (
@@ -8934,10 +8923,60 @@ def _mp_distress_scores(jkp_interim_dir: Path, raw_dir: Path) -> pl.DataFrame:
     )
 
 
+def _mp_consecutive_months(frame: pl.LazyFrame) -> pl.LazyFrame:
+    """[id, eom, sec_months]: per id, the number of consecutive months with a row, up to eom."""
+    new_spell = _month_diff(col("eom"), col("eom").shift(1).over("id")) != 1
+    return (
+        frame.select("id", "eom")
+        .sort("id", "eom")
+        .with_columns(spell=new_spell.fill_null(True).cum_sum().over("id"))
+        .with_columns(sec_months=pl.int_range(1, pl.len() + 1).over("id", "spell"))
+        .select("id", "eom", "sec_months")
+    )
+
+
+def _mp_distress_sec_months(jkp_interim_dir: Path) -> pl.LazyFrame:
+    """[id, eom, sec_months]: for a security-month in SY's universe, the consecutive months the
+    security has been in it, as SY's code starts a security's history when it enters its CRSP
+    sample; for a month outside it, the consecutive months in world_msf, the full history SY's
+    code sees there (_mp_us_outside_anomalies). The universe is crsp_monthly for CRSP securities
+    (_mp_universe: e.g. no OTC or non-US-incorporated months) and jkp's main filters otherwise."""
+    msf = (
+        pl.scan_parquet(jkp_interim_dir / "world_msf.parquet")
+        .select("id", "eom", "source_crsp", "common", "primary_sec", "obs_main", "exch_main")
+        .join(
+            pl.scan_parquet(jkp_interim_dir / "crsp_monthly.parquet").select(
+                id=col("permno"), eom="eom", in_crsp=pl.lit(True)
+            ),
+            on=["id", "eom"],
+            how="left",
+        )
+        .with_columns(
+            in_univ=pl.when(col("source_crsp") == 1)
+            .then(col("in_crsp").is_not_null())
+            .otherwise(
+                pl.all_horizontal(col("common", "primary_sec", "obs_main", "exch_main") == 1)
+            )
+            .fill_null(False)
+        )
+    )
+    return (
+        _mp_consecutive_months(msf)
+        .join(
+            _mp_consecutive_months(msf.filter(col("in_univ"))),
+            on=["id", "eom"],
+            how="left",
+            suffix="_univ",
+        )
+        .select("id", "eom", sec_months=pl.coalesce("sec_months_univ", "sec_months"))
+    )
+
+
 def _mp_distress_usable(jkp_interim_dir: Path) -> pl.LazyFrame:
     """[gvkey, eom, distress]: the scores of mp_distress.parquet (_mp_distress_scores) whose
-    security has been in world_msf at least MP_DISTRESS_MIN_SEC_MONTHS consecutive months, the
-    months of its 12 averaged (lagged) excess returns, as SY's code works per security."""
+    security has a history of at least MP_DISTRESS_MIN_SEC_MONTHS consecutive months
+    (_mp_distress_sec_months), the months of its 12 averaged (lagged) excess returns, as SY's
+    code works per security."""
     return (
         pl.scan_parquet(jkp_interim_dir / "mp_distress.parquet")
         .filter(col("sec_months") >= MP_DISTRESS_MIN_SEC_MONTHS)
