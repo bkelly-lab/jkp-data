@@ -348,9 +348,10 @@ MP_PERF_IDX = [4, 9, 10, 7, 5]  # DISTRESS, OSCORE, ROA, MOMENTUM, GP_ADJ
 
 # Stambaugh-Yuan DISTRESS timing (_mp_distress_acc_panel): a report without an announcement
 # date counts as announced at the end of the third month after its period end (SY's code);
-# a report is used at most the firm's reporting interval (months since its previous report,
-# at most 12) plus MP_DISTRESS_CAP_EXTRA_M months after its period end, our choice so that
-# an old report cannot fill a gap in the firm's reporting.
+# the score is dropped in months more than the firm's reporting interval (months since its
+# previous report, at most 12) plus MP_DISTRESS_CAP_EXTRA_M months after the period end of
+# its latest report, our choice so that an old report cannot fill a gap in the firm's
+# reporting.
 MP_DISTRESS_RDQ_FALLBACK_M = 3
 MP_DISTRESS_CAP_EXTRA_M = 3
 

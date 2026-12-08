@@ -1178,23 +1178,27 @@ class TestRoaFormula:
 
 class TestMpDistressAccPanel:
     """DISTRESS accounting inputs on announcement dates (_mp_distress_acc_panel). NIMTA
-    identifies the report; eom is the month whose return the report sorts."""
+    identifies the report (None: a report without inputs); eom is the month whose return the
+    report sorts; "stale" marks a month past the report's staleness cap."""
 
     # (gvkey, datadate, quarterly, NIMTA)
     REPORTS = [
         ("000001", date(2009, 12, 31), False, 9.0),  # US annual: not used
         ("000001", date(2010, 3, 31), True, 1.0),  # rdq 25 Apr -> May-Jul
         ("000001", date(2010, 6, 30), True, 2.0),  # rdq 28 Jul -> Aug, last: to Nov
-        ("000002", date(2010, 3, 31), True, 3.0),  # no rdq: 30 Jun -> Jul, cap Sep
+        ("000002", date(2010, 3, 31), True, 3.0),  # no rdq: 30 Jun -> Jul-Nov, stale Oct
         ("000003", date(2009, 12, 31), False, 4.0),  # IBES 15 Mar -> Apr-Aug
         ("000003", date(2010, 6, 30), True, 5.0),  # IBES 20 Aug -> Sep, last: to Nov
-        ("000004", date(2010, 3, 31), True, 6.0),  # IBES 20 Apr -> May, cap Sep 2010
+        ("000004", date(2010, 3, 31), True, 6.0),  # IBES 20 Apr -> May-Apr 2011, stale Oct
         ("000004", date(2011, 3, 31), True, 7.0),  # IBES 20 Apr 2011 -> May-Aug 2011
         ("000005", date(2010, 12, 31), False, 8.0),  # loses to the quarterly report
-        ("000005", date(2010, 12, 31), True, 10.0),  # IBES date before period end: Apr
+        ("000005", date(2010, 12, 31), True, 10.0),  # IBES before period end: Apr-Aug
+        ("000006", date(2010, 3, 31), True, 11.0),  # rdq 25 Apr -> May-Jul
+        ("000006", date(2010, 6, 30), True, None),  # no inputs, rdq 28 Jul: still ends 11
+        ("000006", date(2010, 9, 30), True, 12.0),  # rdq 28 Oct -> Nov-Feb 2011
     ]
 
-    def _run(self, tmp_path) -> dict[tuple[str, date], float]:
+    def _run(self, tmp_path) -> dict[tuple[str, date], float | str | None]:
         raw = tmp_path / "raw"
         raw.mkdir()
         for quarterly, file, suffix in [
@@ -1208,13 +1212,17 @@ class TestMpDistressAccPanel:
                     "datadate": [r[1] for r in rows],
                     "public_date": [_eom(r[1].year + 1, 1) for r in rows],
                     f"chs_nimta{suffix}": [r[3] for r in rows],
-                    f"chs_tlmta{suffix}": [0.5] * len(rows),
-                    f"chs_cashmta{suffix}": [0.1] * len(rows),
-                    f"chs_mb{suffix}": [2.0] * len(rows),
-                }
+                    f"chs_tlmta{suffix}": [None if r[3] is None else 0.5 for r in rows],
+                    f"chs_cashmta{suffix}": [None if r[3] is None else 0.1 for r in rows],
+                    f"chs_mb{suffix}": [None if r[3] is None else 2.0 for r in rows],
+                },
+                schema_overrides={
+                    f"chs_{x}{suffix}": pl.Float64 for x in ("nimta", "tlmta", "cashmta", "mb")
+                },
             ).write_parquet(tmp_path / file)
         us = [("000001", _eom(y, m)) for y, m in [(2009, 12), (2010, 3), (2010, 6)]]
         us += [("000002", _eom(2010, 3))]
+        us += [("000006", _eom(2010, m)) for m in (3, 6, 9)]
         pl.DataFrame(
             {
                 "gvkey": [g for g, _ in us] + ["000003"],
@@ -1225,10 +1233,12 @@ class TestMpDistressAccPanel:
         ).write_parquet(tmp_path / "world_msf.parquet")
         pl.DataFrame(
             {
-                "gvkey": ["000001", "000001", "000002"],
-                "datadate": [date(2010, 3, 31), date(2010, 6, 30), date(2010, 3, 31)],
-                "source": ["NA"] * 3,
-                "rdq": [date(2010, 4, 25), date(2010, 7, 28), None],
+                "gvkey": ["000001", "000001", "000002"] + ["000006"] * 3,
+                "datadate": [date(2010, 3, 31), date(2010, 6, 30), date(2010, 3, 31)]
+                + [date(2010, 3, 31), date(2010, 6, 30), date(2010, 9, 30)],
+                "source": ["NA"] * 6,
+                "rdq": [date(2010, 4, 25), date(2010, 7, 28), None]
+                + [date(2010, 4, 25), date(2010, 7, 28), date(2010, 10, 28)],
             }
         ).write_parquet(tmp_path / "acc_std_qtr.parquet")
         ibes = [
@@ -1256,10 +1266,11 @@ class TestMpDistressAccPanel:
         sec.clear().write_parquet(raw / "comp_security.parquet")
         out = _mp_distress_acc_panel(tmp_path, raw)
         assert out.select("gvkey", "eom").is_unique().all()
-        return {(g, e): v for g, e, v in out.select("gvkey", "eom", "NIMTA").iter_rows()}
+        rows = out.select("gvkey", "eom", "NIMTA", "stale").iter_rows()
+        return {(g, e): "stale" if st else v for g, e, v, st in rows}
 
     @staticmethod
-    def _months(vals, gvkey) -> dict[date, float]:
+    def _months(vals, gvkey) -> dict[date, float | str | None]:
         return {e: v for (g, e), v in vals.items() if g == gvkey}
 
     def test_us_rdq_windows(self, tmp_path):
@@ -1268,9 +1279,11 @@ class TestMpDistressAccPanel:
         expected |= {_eom(2010, m): 2.0 for m in (8, 9, 10, 11)}
         assert got == expected
 
-    def test_missing_rdq_falls_back_and_is_capped(self, tmp_path):
+    def test_missing_rdq_falls_back_and_goes_stale(self, tmp_path):
         got = self._months(self._run(tmp_path), "000002")
-        assert got == {_eom(2010, m): 3.0 for m in (7, 8, 9)}
+        expected = {_eom(2010, m): 3.0 for m in (7, 8, 9)}
+        expected |= {_eom(2010, m): "stale" for m in (10, 11)}
+        assert got == expected
 
     def test_ibes_dates_and_semiannual_interval(self, tmp_path):
         got = self._months(self._run(tmp_path), "000003")
@@ -1278,15 +1291,26 @@ class TestMpDistressAccPanel:
         expected |= {_eom(2010, m): 5.0 for m in (9, 10, 11)}
         assert got == expected
 
-    def test_staleness_cap_leaves_reporting_gap_empty(self, tmp_path):
+    def test_staleness_flags_reporting_gap(self, tmp_path):
         got = self._months(self._run(tmp_path), "000004")
         expected = {_eom(2010, m): 6.0 for m in (5, 6, 7, 8, 9)}
+        expected |= {_eom(2010, m): "stale" for m in (10, 11, 12)}
+        expected |= {_eom(2011, m): "stale" for m in (1, 2, 3, 4)}
         expected |= {_eom(2011, m): 7.0 for m in (5, 6, 7, 8)}
         assert got == expected
 
     def test_quarterly_wins_and_early_date_falls_back(self, tmp_path):
         got = self._months(self._run(tmp_path), "000005")
-        assert got == {_eom(2011, m): 10.0 for m in (4, 5, 6)}
+        expected = {_eom(2011, m): 10.0 for m in (4, 5, 6)}
+        expected |= {_eom(2011, m): "stale" for m in (7, 8)}
+        assert got == expected
+
+    def test_report_without_inputs_still_counts(self, tmp_path):
+        got = self._months(self._run(tmp_path), "000006")
+        expected = {_eom(2010, m): 11.0 for m in (5, 6, 7)}
+        expected |= {_eom(2010, m): None for m in (8, 9, 10)}
+        expected |= {_eom(2010, m): 12.0 for m in (11, 12)} | {_eom(2011, m): 12.0 for m in (1, 2)}
+        assert got == expected
 
 
 # ===========================================================================

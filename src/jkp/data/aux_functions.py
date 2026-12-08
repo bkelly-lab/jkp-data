@@ -8773,13 +8773,14 @@ def _mp_distress_acc_panel(jkp_interim_dir: Path, raw_dir: Path) -> pl.DataFrame
     """
     Description:
         Accounting inputs of the distress score (NIMTA, TLMTA, CASHMTA, MB) per (gvkey, eom),
-        each report used on Stambaugh and Yuan's announcement timing with a staleness cap. eom
-        is the month whose return the report sorts.
+        each report used on Stambaugh and Yuan's announcement timing, with a flag for months
+        past the report's staleness cap. eom is the month whose return the report sorts.
     Steps:
         1) Reports: the inputs per report from jkp's quarterly (qchars_world) and annual
            (achars_world) characteristics. A US firm (its primary security in world_msf is US
-           at datadate) uses quarterly reports only; elsewhere the quarterly report wins over
-           an annual one with the same datadate.
+           at datadate) uses quarterly reports only. A report counts even when all four inputs
+           are missing (SY); of reports with the same datadate, one with inputs wins, then the
+           quarterly one.
         2) Announcement date: US, Compustat rdq (acc_std_qtr); elsewhere the earliest IBES
            anndats with a period end in the month of datadate (_ibes_gvkey_announcements).
            Missing, or not after datadate: the end of the MP_DISTRESS_RDQ_FALLBACK_M-th month
@@ -8788,11 +8789,13 @@ def _mp_distress_acc_panel(jkp_interim_dir: Path, raw_dir: Path) -> pl.DataFrame
            firm's next report becomes usable; the firm's last report until the end of the
            calendar quarter after its first month (SY). Of reports first usable in the same
            month, the latest datadate is kept.
-        4) Staleness cap: a report is used at most the firm's reporting interval plus
+        4) stale: the month is more than the firm's reporting interval plus
            MP_DISTRESS_CAP_EXTRA_M months after datadate, the interval being the months since
            the firm's previous report, at most 12 (first report: 3 if quarterly, 12 if annual).
+           The window itself is not cut, so the inputs keep SY's timing (including the lagged
+           ones); _mp_distress_scores drops the score in stale months.
     Output:
-        DataFrame [gvkey, eom, NIMTA, TLMTA, CASHMTA, MB].
+        DataFrame [gvkey, eom, NIMTA, TLMTA, CASHMTA, MB, stale].
     """
     names = {"chs_nimta": "NIMTA", "chs_tlmta": "TLMTA", "chs_cashmta": "CASHMTA", "chs_mb": "MB"}
 
@@ -8805,11 +8808,13 @@ def _mp_distress_acc_panel(jkp_interim_dir: Path, raw_dir: Path) -> pl.DataFrame
                 "public_date",
                 *[col(f"{i}{suffix}").alias(n) for i, n in names.items()],
             )
-            .filter(pl.any_horizontal(col(n).is_not_null() for n in names.values()))
             .sort("gvkey", "datadate", "public_date")
             .unique(["gvkey", "datadate"], keep="first", maintain_order=True)
             .drop("public_date")
-            .with_columns(quarterly=pl.lit(quarterly))
+            .with_columns(
+                quarterly=pl.lit(quarterly),
+                has_data=pl.any_horizontal(col(n).is_not_null() for n in names.values()),
+            )
         )
 
     us = (
@@ -8845,7 +8850,7 @@ def _mp_distress_acc_panel(jkp_interim_dir: Path, raw_dir: Path) -> pl.DataFrame
         .with_columns(eom=col("datadate").dt.month_end())
         .join(us, on=["gvkey", "eom"], how="left")
         .filter(col("quarterly") | ~col("us").fill_null(False))
-        .sort("gvkey", "datadate", "quarterly", descending=[False, False, True])
+        .sort("gvkey", "datadate", "has_data", "quarterly", descending=[False, False, True, True])
         .unique(["gvkey", "datadate"], keep="first", maintain_order=True)
         .join(rdq, on=["gvkey", "datadate"], how="left", maintain_order="left")
         .join(ibes, on=["gvkey", "eom"], how="left", maintain_order="left")
@@ -8867,24 +8872,22 @@ def _mp_distress_acc_panel(jkp_interim_dir: Path, raw_dir: Path) -> pl.DataFrame
         .sort("gvkey", "start", "datadate")
         .unique(["gvkey", "start"], keep="last", maintain_order=True)
         .with_columns(
-            last=pl.min_horizontal(
-                _mp_offset_months(
-                    pl.coalesce(
-                        col("start").shift(-1).over("gvkey"), _mp_offset_qtrs_end("start", 1)
-                    ),
-                    -1,
-                ),
-                "cap",
+            last=_mp_offset_months(
+                pl.coalesce(col("start").shift(-1).over("gvkey"), _mp_offset_qtrs_end("start", 1)),
+                -1,
             )
         )
         .filter(col("last") >= col("start"))
         .select(
             "gvkey",
+            "cap",
             *names.values(),
             eom=pl.date_ranges(col("start").dt.month_start(), col("last").dt.month_start(), "1mo"),
         )
         .explode("eom")
         .with_columns(col("eom").dt.month_end())
+        .with_columns(stale=col("eom") > col("cap"))
+        .drop("cap")
         .collect()
     )
 
@@ -8892,8 +8895,9 @@ def _mp_distress_acc_panel(jkp_interim_dir: Path, raw_dir: Path) -> pl.DataFrame
 def _mp_distress_scores(jkp_interim_dir: Path, raw_dir: Path) -> pl.DataFrame:
     """[gvkey, eom, distress]: the CHS score of jkp's chs_distress (S&P 500 market inputs,
     daily SIGMA, fills and winsorization per country-month over jkp's main sample) with the
-    accounting inputs on announcement dates (_mp_distress_acc_panel). eom is the month whose
-    return the score sorts, in every country."""
+    accounting inputs on announcement dates (_mp_distress_acc_panel), dropped in months past
+    the report's staleness cap. eom is the month whose return the score sorts, in every
+    country."""
     market = _distress_market_panel(
         pl.scan_parquet(jkp_interim_dir / "world_msf.parquet"),
         pl.scan_parquet(raw_dir / "crsp_a_indexes_msp500.parquet"),
@@ -8903,10 +8907,11 @@ def _mp_distress_scores(jkp_interim_dir: Path, raw_dir: Path) -> pl.DataFrame:
         .join(market.lazy().select("id").unique(), on="id")
         .collect(engine="streaming")
     )
-    panel = market.join(
-        _mp_distress_acc_panel(jkp_interim_dir, raw_dir), on=["gvkey", "eom"], how="left"
+    acc = _mp_distress_acc_panel(jkp_interim_dir, raw_dir)
+    panel = market.join(acc.drop("stale"), on=["gvkey", "eom"], how="left")
+    return _distress_score(_distress_inputs(panel, sigma)).join(
+        acc.filter(col("stale")).select("gvkey", "eom"), on=["gvkey", "eom"], how="anti"
     )
-    return _distress_score(_distress_inputs(panel, sigma))
 
 
 def _mp_compute_distress(interim_dir: Path, jkp_interim_dir: Path) -> None:
