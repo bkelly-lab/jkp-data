@@ -870,8 +870,6 @@ def _write_raw_dsf(test_paths, day: date, primaryexch: list[str]) -> None:
             "primaryexch": primaryexch,
             "permco": list(range(1, n + 1)),
             "siccd": [None] * n,
-            "tradingstatusflg": ["A"] * n,
-            "conditionaltype": ["RW"] * n,
         },
         schema_overrides={"siccd": pl.Int64},
     ).write_parquet(test_paths.raw_tables_dir / "crsp_dsf_v2.parquet")
@@ -1511,7 +1509,8 @@ def _write_market_days(test_paths, excntry: str, days: list[date]) -> None:
 
 class TestBuildFFDailyHoldings:
     """build_ff_daily_holdings: the monthly holdings on every trading day of their
-    country, at the monthly weight grown by the daily returns."""
+    country, at the monthly weight grown by the daily returns ("grown") or at the
+    previous trading day's ME ("prior_day_me")."""
 
     def test_held_every_trading_day_from_monthly_weight(self, test_paths):
         """GBR trades on July 1, 2 and 3. Stock 1 has no July 2 row and a July 3 return
@@ -1584,7 +1583,7 @@ class TestBuildFFDailyHoldings:
 
     def test_prior_day_me_weights(self, test_paths):
         """prior_day_me: July 1 takes the monthly weight; July 2 the July 1 ME; July 3,
-        after a day without an ME, the July 1 ME still. Stock 2 has no daily ME, so it
+        after a day without an ME, the July 1 ME still. Stock 2 has a zero ME, so it
         keeps its monthly weight."""
         jul = [date(2020, 7, d) for d in (1, 2, 3)]
         eom = date(2020, 7, 31)
@@ -1596,7 +1595,7 @@ class TestBuildFFDailyHoldings:
                 {"id": 1, "date": jul[0], "ret": 0.1, "me": 120.0, **gbr},
                 {"id": 1, "date": jul[1], "ret": 0.0, "me": None, **gbr},
                 {"id": 1, "date": jul[2], "ret": 0.2, "me": 150.0, **gbr},
-                {"id": 2, "date": jul[0], "ret": 0.0, "me": None, **gbr},
+                {"id": 2, "date": jul[0], "ret": 0.0, "me": 0.0, **gbr},
             ],
         )
         monthly = pl.DataFrame(

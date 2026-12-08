@@ -82,9 +82,7 @@ Fama-French builder (documentation/ff_factors.md).
   has no Roe until the next report, as in JKP's accounting data.
 - **Listing, US:** a stock counts as listed on NYSE, AMEX or NASDAQ when CRSP
   marks its trading status active (`tradingstatusflg = 'A'`) and its trading
-  regular way (`conditionaltype = 'RW'`) (technical document, footnote 1). As
-  with the other listing rules, the condition holds at the start or the end of
-  the month, so a stock that delists mid-month keeps its last return.
+  regular way (`conditionaltype = 'RW'`) (technical document, footnote 1).
 - **Breakpoints, US:** NYSE stocks.
 - **Exclusions:** financial firms, and firms with negative book equity in the
   size and I/A sorts.
@@ -110,6 +108,10 @@ Fama-French builder (documentation/ff_factors.md).
   delisting return (-30% for a performance-related delisting without one).
   Outside the US, a monthly return that covers more than one calendar month,
   because the stock had no return in the months between, is not used.
+- **Listing timing, US:** the listing condition is checked at the end of the
+  month in which a portfolio is formed. A stock that fails it then has no ME and
+  is outside the breakpoint pool that month, so it is not held the next month;
+  a stock that fails it only later keeps its return for the month it is held.
 - **Financial firms:** US: SIC 6000-6999. Elsewhere, the first classification
   present: NAICS sectors 52 and 53, else SIC 6000-6999, else GICS sectors 40
   and 60. A stock with no code counts as non-financial.
@@ -159,5 +161,5 @@ Fama-French builder (documentation/ff_factors.md).
   return that spans several days kept whole. Its weight on the month's first
   trading day is its monthly weight, the ME at the end of the previous month.
   On a later day it is its `world_dsf` ME on the previous trading day; a day
-  without an ME keeps the last one. The daily portfolio returns therefore
+  without a positive ME keeps the last one. The daily portfolio returns therefore
   compound to the monthly ones only approximately.

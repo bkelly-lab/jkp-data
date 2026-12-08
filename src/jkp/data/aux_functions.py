@@ -10094,9 +10094,10 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
           breakpoint pool needs both (build_ff_firm_panel), HXZ's only bp_pool.
           last_day_prc, false on a monthly row priced before the month's last
           trading day, keeps the row out of portfolio formation
-          (build_ff_firm_panel). active_rw, CIZ's trading status active (A) and
-          regular-way trading (RW) at the start or end of the period, is HXZ's
-          listing condition (build_hxz_panel); FF doesn't use it. ret_lag_dif is the world
+          (build_ff_firm_panel). active_rw, monthly only (true on daily rows), is
+          CIZ's trading status active (A) and regular-way trading (RW) at the
+          row's own month end, HXZ's listing condition at formation
+          (build_hxz_panel); FF doesn't use it. ret_lag_dif is the world
           file's, as in every country: JKP sets it to 1 on every CRSP row, so the
           gap rule never nulls a US return.
         - Elsewhere: JKP's main sample (common stock, main observation, primary
@@ -10153,7 +10154,9 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
             last_day_prc=(
                 pl.col("mthprcdt").cast(pl.Date) == pl.col("mthcaldt").cast(pl.Date)
             ).fill_null(False),
-            active_rw=(pl.col("tradingstatusflg") == "A") & (pl.col("conditionaltype") == "RW"),
+            active_rw=(
+                (pl.col("tradingstatusflg") == "A") & (pl.col("conditionaltype") == "RW")
+            ).fill_null(False),
         )
     else:
         world = pl.scan_parquet(paths.interim_dir / "world_dsf.parquet")
@@ -10178,7 +10181,7 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
             caldt=pl.col("dlycaldt").cast(pl.Date),
             date=pl.col("dlycaldt").cast(pl.Date),
             last_day_prc=pl.lit(True),
-            active_rw=(pl.col("tradingstatusflg") == "A") & (pl.col("conditionaltype") == "RW"),
+            active_rw=pl.lit(True),
         )
     us = (
         us.filter(pl.col("source_crsp") == 1)
@@ -10187,11 +10190,9 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
         .pipe(_add_ff_contiguous, freq, ["permno"])
         .with_columns(w_cls=pl.when("contiguous").then(pl.col("me").shift(1).over("permno")))
         .join(
-            raw.with_columns(
-                active_rw=in_sample_at_period_start_or_end(pl.col("active_rw"), freq, "permno")
-            )
-            .filter(in_sample_at_period_start_or_end(pl.col("usincflg") == "Y", freq, "permno"))
-            .pipe(_add_ff_us_bp_screen, paths),
+            raw.filter(
+                in_sample_at_period_start_or_end(pl.col("usincflg") == "Y", freq, "permno")
+            ).pipe(_add_ff_us_bp_screen, paths),
             on=["permno", "date"],
             how="inner",
         )
@@ -10367,7 +10368,7 @@ def build_ff_daily_holdings(
         - "prior_day_me" (Hou, Xue and Zhang): the holding's ME at the end of the
           previous trading day (world_dsf me); on the month's first trading day,
           or before the holding has a daily ME that month, the monthly weight. A
-          day without an ME keeps the last one.
+          day without a positive ME keeps the last one.
         The returns are the security's world_dsf rows, whatever its daily
         flags: the monthly holdings already decide what is held, and a US class kept
         on its previous month's flags (in_sample_at_period_start_or_end) earns its
@@ -10439,7 +10440,12 @@ def build_ff_daily_holdings(
     w = (
         pl.col("w_month") * (1.0 + pl.col("ret")).cum_prod().shift(1).over(**over).fill_null(1.0)
         if weight == "grown"
-        else pl.col("me").forward_fill().shift(1).over(**over).fill_null(pl.col("w_month"))
+        else pl.when(pl.col("me") > 0)
+        .then(pl.col("me"))
+        .forward_fill()
+        .shift(1)
+        .over(**over)
+        .fill_null(pl.col("w_month"))
     )
     return (
         held.join(days, on=["excntry", "eom"])
@@ -11751,13 +11757,15 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
         breakpoint pool (bp_pool) is the FF universe's: NYSE in the US, size_grp
         small, large or mega elsewhere.
     Steps:
-        1) load_ff_universe, US rows with an active, regular-way listing
-           (active_rw), as Hou, Xue and Zhang define exchange listings; id = the
-           security (sec).
+        1) load_ff_universe; id = the security (sec).
         2) A return spanning a gap (ret_lag_dif over one month) is null. US: ME is
            null unless CRSP's price is from the month's last trading day (the
            universe's last_day_prc), as Hou, Xue and Zhang set such a price to
-           missing.
+           missing; and ME is null and the row leaves the breakpoint pool unless
+           the listing is active and regular-way at the month end (active_rw), as
+           Hou, Xue and Zhang define exchange listings. Either way the stock is not
+           formed on that month, so it is not held the next, while the row's own
+           return still counts when it was held.
         3) me_lag1, the weight, and pool_lag1, the Roe sort's breakpoint pool: the
            security's ME and bp_pool in the previous calendar month, when the Roe
            sort is formed; null when it has no row there. A row without ME stays, in
@@ -11775,8 +11783,10 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
     lag_ok = pl.col("date").shift(1).over("sec") == previous_month
     panel = (
         load_ff_universe(paths, "monthly")
-        .filter("active_rw")
-        .with_columns(me=pl.when("last_day_prc").then(pl.col("me")))
+        .with_columns(
+            me=pl.when(pl.col("last_day_prc") & pl.col("active_rw")).then(pl.col("me")),
+            bp_pool=pl.col("bp_pool") & pl.col("active_rw"),
+        )
         .sort("sec", "date")
         .select(
             "excntry",

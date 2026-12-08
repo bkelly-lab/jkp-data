@@ -708,26 +708,30 @@ class TestBuildHxzPanel:
         assert out["me"].to_list() == [10.0, None, 30.0, None, 5.0]
         assert out["me_lag1"].to_list() == [None, 10.0, None, None, None]
 
-    def test_us_needs_an_active_regular_way_listing(self, test_paths):
-        """Security 1 is halted at the end of February and March: February stays (active
-        at its start), March goes. Security 2 trades when-issued in January and February:
-        both go. Security 3 is suspended at the end of January only: January stays."""
+    def test_us_listing_is_checked_at_formation(self, test_paths):
+        """Security 1 is halted at the end of February: February has no ME and leaves
+        the breakpoint pool, so March (active again) has no lag and isn't formed on,
+        while February's own return stays. Security 2 trades when-issued at the end of
+        January only: January has no ME, February has no lag. All rows stay."""
         _write_panel_inputs(
             test_paths,
             [
-                {"id": 1, "eom": _JAN, "me": 10.0, **self._NYSE},
-                {"id": 1, "eom": _FEB, "me": 10.0, "tradingstatusflg": "H", **self._NYSE},
-                {"id": 1, "eom": date(2020, 3, 31), "me": 10.0, "tradingstatusflg": "H",
+                {"id": 1, "eom": _JAN, "me": 10.0, "ret": 0.01, **self._NYSE},
+                {"id": 1, "eom": _FEB, "me": 20.0, "ret": 0.02, "tradingstatusflg": "H",
                  **self._NYSE},
+                {"id": 1, "eom": date(2020, 3, 31), "me": 30.0, "ret": 0.03, **self._NYSE},
                 {"id": 2, "eom": _JAN, "me": 5.0, "conditionaltype": "WI", **self._NYSE},
-                {"id": 2, "eom": _FEB, "me": 5.0, "conditionaltype": "WI", **self._NYSE},
-                {"id": 3, "eom": _JAN, "me": 7.0, "tradingstatusflg": "S", **self._NYSE},
+                {"id": 2, "eom": _FEB, "me": 6.0, **self._NYSE},
             ],
         )  # fmt: skip
 
         out = build_hxz_panel(test_paths).sort("id", "date")
 
-        assert list(zip(out["id"], out["date"], strict=True)) == [(1, _JAN), (1, _FEB)]
+        assert out["me"].to_list() == [10.0, None, 30.0, None, 6.0]
+        assert out["bp_pool"].to_list() == [True, False, True, False, True]
+        assert out["me_lag1"].to_list() == [None, 10.0, None, None, None]
+        assert out["pool_lag1"].to_list() == [None, True, False, None, False]
+        assert out["ret"].to_list()[:3] == [0.01, 0.02, 0.03]
 
     def test_monthly_ret_is_null_when_it_spans_a_gap(self, test_paths):
         _write_panel_inputs(
