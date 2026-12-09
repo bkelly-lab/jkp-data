@@ -50,12 +50,21 @@ aux_functions.py:
    semi-annual and annual actual whose IBES ticker links to a Compustat gvkey.
    The link tries the SEDOL, then the CUSIP, then Compustat's IBES ticker
    (`ibtic`).
-2. `compute_hxz_us_quarterly_roe`, `compute_hxz_annual_characteristics` and
-   `compute_hxz_roe_by_month` build the I/A and Roe tables.
-3. `build_hxz_panel` builds the monthly stock panel and `assign_hxz_portfolios`
-   the size, I/A and Roe portfolios.
-4. `compute_hxz_factor_returns` turns the 18 portfolio returns into the
+2. `build_hxz_panel` builds the monthly stock panel.
+3. `compute_hxz_annual_characteristics` and `compute_hxz_roe_by_month` (with
+   the US quarters of `compute_hxz_us_quarterly_roe`) build the I/A and Roe
+   signals.
+4. `build_hxz_june_assignments` forms the June size and I/A portfolios and
+   `build_hxz_roe_assignments` the monthly Roe portfolios.
+5. `build_hxz_return_data` and `build_hxz_daily_return_data` attach the
+   portfolios and weights to the monthly and daily returns.
+6. `compute_hxz_factor_returns` turns the 18 portfolio returns into the
    factors, monthly and daily.
+
+Rules that differ between the US and other countries are not separate code
+paths: `load_ff_universe` sets them as row columns (`fin_sic_only`,
+`size_pool_any_be`, `hxz_start`, alongside FF's `bp_pool` and the others), and
+the later steps read the columns.
 
 The stock universe, the breakpoint and portfolio-assignment helpers, the
 value-weighted portfolio returns and the daily holdings are shared with the
