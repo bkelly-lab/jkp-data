@@ -171,7 +171,7 @@ announcement's value until that value's age limit.
   that carry its gvkey in `world_msf` at its fiscal year end.
 - **Start:** `DHS_FIRST_YEAR`, the first year of the panel in every country and,
   in the US, of the Compustat fiscal years and the 60 months of IR returns. The
-  default, `None`, uses JKP's full history. Set to 1966, it reproduces the
+  default, 1925, precedes CRSP's first month, so it keeps JKP's full history. Set to 1966, it reproduces the
   authors' data, whose CRSP download starts then, so the first US IR is in June
   1971; our comparisons with the authors use 1966.
 - **Returns:** JKP's `world_msf` and `world_dsf`, so US returns include CRSP's

@@ -128,14 +128,14 @@ class TestBuildDhsPanel:
         assert out["me_lag1"].to_list() == [None, 10.0, None]
 
     def test_first_year(self, test_paths):
-        """first_year drops the months before it; None keeps the full history."""
+        """first_year drops the months before it; the default keeps the full history."""
         _write_panel_inputs(
             test_paths,
             [{"id": 1, "eom": date(1965, 12, 31), **_NYSE}, {"id": 1, "eom": _JAN, **_NYSE}],
         )
 
         assert build_dhs_panel(test_paths, 1966)["date"].to_list() == [_JAN]
-        assert build_dhs_panel(test_paths, None).height == 2
+        assert build_dhs_panel(test_paths).height == 2
 
     def test_stock_keeps_the_month_it_leaves_its_exchange(self, test_paths):
         """Security 1 is on NYSE at the end of January and off the major exchanges
@@ -197,10 +197,10 @@ def _write_issuance_inputs(
     prelim: list[dict],
     announcements: list[tuple[str, date, date]] = (),
 ) -> None:
-    """acc_std_ann reports (gvkey, datadate, be_x, csho_gr1); world_msf links (id,
-    gvkey, eom) of CRSP securities; world_data_prelim rows giving id, gvkey, eom and
-    what differs from a US CRSP row with a return; announcement_dates (gvkey,
-    datadate, rdq)."""
+    """acc_std_ann reports (gvkey, datadate, be_x, csho_gr1); msf, the (id, gvkey,
+    eom) of US CRSP rows that only link a report; world_data_prelim rows giving id,
+    gvkey, eom and what differs from a US CRSP row with a return, written over the
+    msf rows of the same (id, eom); announcement_dates (gvkey, datadate, rdq)."""
     pl.DataFrame(
         list(announcements),
         schema={"gvkey": pl.Utf8, "datadate": pl.Date, "rdq": pl.Date},
@@ -214,13 +214,12 @@ def _write_issuance_inputs(
     ).with_columns(source=pl.lit("NA")).write_parquet(
         test_paths.interim_dir / "acc_std_ann.parquet"
     )  # fmt: skip
-    pl.DataFrame(msf, schema={"id": pl.Int64, "gvkey": pl.Utf8, "eom": pl.Date}, orient="row").with_columns(
-        source_crsp=pl.lit(1)
-    ).write_parquet(test_paths.interim_dir / "world_msf.parquet")  # fmt: skip
     defaults = {"excntry": US_EXCNTRY, "source_crsp": 1, "ret": 0.01, "ret_lag_dif": 1,
                 "eqnpo_60m": None}  # fmt: skip
+    rows = {(i, eom): {"id": i, "gvkey": g, "eom": eom} for i, g, eom in msf}
+    rows |= {(r["id"], r["eom"]): r for r in prelim}
     pl.DataFrame(
-        [defaults | r for r in prelim],
+        [defaults | r for r in rows.values()],
         schema={"id": pl.Int64, "gvkey": pl.Utf8, "eom": pl.Date, "excntry": pl.Utf8,
                 "source_crsp": pl.Int64, "ret": pl.Float64, "ret_lag_dif": pl.Int64,
                 "eqnpo_60m": pl.Float64},

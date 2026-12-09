@@ -12294,12 +12294,7 @@ def gen_hxz_data(
     )
 
 
-def _from_year(date: pl.Expr, first_year: int | None) -> pl.Expr:
-    """True from first_year on; always true when first_year is None."""
-    return pl.lit(True) if first_year is None else date.dt.year() >= first_year
-
-
-def build_dhs_panel(paths: DataPaths, first_year: int | None = DHS_FIRST_YEAR) -> pl.DataFrame:
+def build_dhs_panel(paths: DataPaths, first_year: int = DHS_FIRST_YEAR) -> pl.DataFrame:
     """
     Description:
         The monthly stock panel of the DHS factors: the FF universe (load_ff_universe),
@@ -12311,8 +12306,7 @@ def build_dhs_panel(paths: DataPaths, first_year: int | None = DHS_FIRST_YEAR) -
         after the portfolio is formed. A US row whose CRSP price is from before the
         month's last trading day (last_day_prc false) keeps its return but has no ME,
         as in the FF and HXZ factors: it can't be sized, set breakpoints or give the
-        next month's weight. From first_year (DHS_FIRST_YEAR; None for the full
-        history).
+        next month's weight. From first_year (DHS_FIRST_YEAR).
     Steps:
         1) load_ff_universe; id = the security (sec); a return spanning a gap
            (ret_lag_dif over one month) is null.
@@ -12345,7 +12339,7 @@ def build_dhs_panel(paths: DataPaths, first_year: int | None = DHS_FIRST_YEAR) -
         .filter(
             pl.col("ret").is_not_null()
             & (pl.col("me") > 0)
-            & _from_year(pl.col("date"), first_year)
+            & (pl.col("date").dt.year() >= first_year)
         )
         .with_columns(me=pl.when("last_day_prc").then(pl.col("me")))
         .join(
@@ -12395,7 +12389,7 @@ def _previous_year_be(unit: str) -> pl.Expr:
 
 
 def compute_dhs_issuance_characteristics(
-    paths: DataPaths, first_year: int | None = DHS_FIRST_YEAR
+    paths: DataPaths, first_year: int = DHS_FIRST_YEAR
 ) -> pl.DataFrame:
     """
     Description:
@@ -12407,42 +12401,48 @@ def compute_dhs_issuance_characteristics(
         acc_std_ann report of its gvkey and calendar year of the fiscal year end
         (fy). A signal is null when the book equity (be_x) of the fiscal year before
         its report is missing or negative; for IR, that of fy = June year - 1. NS of
-        zero is null, as the authors drop it.
-        - US (CRSP securities), as the authors' code: a report links to the
-          securities that carry its gvkey in world_msf at its fiscal year end, one
-          report per security and year (the latest), from Compustat fiscal year
-          first_year (DHS_FIRST_YEAR; None for the full history), whose report has
-          no NS; book equity is lagged along the
-          security, so it may come from the security's previous gvkey. IR needs a
-          return in each of the 60 calendar months up to the June, counting from
-          first_year. One departure: the authors also require the security's
-          report of fy = June year, usually filed the next spring, which drops
-          firms that disappear in between (look-ahead).
-        - Elsewhere: every world_data_prelim June row, with its gvkey's reports. A
-          report announced after the June (_report_announcements) is not known at
-          the sort and drops before the latest report of the year is picked
-          (drop_late_reports, as the Fama-French factors), so an earlier record of
-          the same year that was public by June takes its place; without one, the
-          stock has neither signal that year. A report without an announcement date
-          counts as known, as the June t / fiscal year t - 1 convention assumes.
+        zero is null, as the authors drop it. One pipeline for every country; the
+        rules that differ are expressions on crsp (a US CRSP security):
+        - US, as the authors' code: a report links to the securities that carry its
+          gvkey at its fiscal year end, one report per security and year (the
+          latest), from Compustat fiscal year first_year (DHS_FIRST_YEAR), whose
+          report has no NS; book equity is lagged along the security, so it may come
+          from the security's previous gvkey. IR needs a return in each of the 60
+          calendar months up to the June, counting from first_year. One departure:
+          the authors also require the security's report of fy = June year,
+          usually filed the next spring, which drops firms that disappear in
+          between (look-ahead).
+        - Elsewhere: a report links to the security that carries its gvkey in the
+          June after its fiscal year, from the June of first_year; book equity is
+          lagged along the gvkey. A report announced after the June
+          (_report_announcements) is not known at the sort and drops before the
+          latest report of the year is picked (drop_late_reports, as the
+          Fama-French factors), so an earlier record of the same year that was
+          public by June takes its place; without one, the stock has neither signal
+          that year. A report without an announcement date counts as known, as the
+          June t / fiscal year t - 1 convention assumes.
     Steps:
-        1) The latest report per gvkey and fy.
-        2) US: the reports linked to their CRSP securities, with the previous
-           year's book equity; NS for June fy + 1, IR from world_data_prelim's US
-           CRSP rows for June fy, with the book equity of the fy - 1 report.
-        3) Elsewhere: the June rows of world_data_prelim with NS of fy = June year
-           - 1 and the book equity of the years before, from the reports known at
-           the June.
+        1) The latest report per gvkey and fy: of every report for the US, of
+           those known at the June elsewhere.
+        2) Each report linked to its securities in world_data_prelim (at the
+           fiscal year end in the US, in the June elsewhere), one per security and
+           fy, with the previous year's book equity; NS for June fy + 1.
+        3) IR of each June row, with the book equity of its fy - 1 report.
     Output:
         Eager [id, port_year, ns, ir], one row per security and June (port_year)
         with either signal.
     """
     interim = paths.interim_dir
+    crsp = pl.col("crsp")
     annual = (
         pl.scan_parquet(interim / "acc_std_ann.parquet")
         .filter(pl.col("gvkey").is_not_null() & pl.col("source").is_not_null())
         .select(
-            "gvkey", "datadate", "be_x", "csho_gr1", fy=pl.col("datadate").dt.year().cast(pl.Int32)
+            pl.col("gvkey").cast(pl.Utf8),
+            "datadate",
+            "be_x",
+            "csho_gr1",
+            fy=pl.col("datadate").dt.year().cast(pl.Int32),
         )
     )
 
@@ -12452,106 +12452,91 @@ def compute_dhs_issuance_characteristics(
         )
 
     reports = latest_per_year(annual)
-    # outside the US, the latest record of the year known at the June sort
-    row_reports = latest_per_year(
-        drop_late_reports(annual.collect(), _report_announcements(paths)).lazy()
+    # the US takes every report, as the authors' code; elsewhere only those known at
+    # the June sort
+    records = pl.concat(
+        [
+            reports.with_columns(crsp=pl.lit(True)),
+            latest_per_year(
+                drop_late_reports(annual.collect(), _report_announcements(paths)).lazy()
+            ).with_columns(crsp=pl.lit(False)),
+        ]
     )
-    ns = pl.col("csho_gr1").log1p()
-    valid_ns = (pl.col("be_prev") >= 0) & (pl.col("ns") != 0)
-    prelim = pl.scan_parquet(interim / "world_data_prelim.parquet").select(
-        "excntry",
-        "source_crsp",
-        "gvkey",
-        "eom",
-        "ret",
-        "ret_lag_dif",
-        pl.col("id").cast(pl.Int64),
-        ir=-pl.col("eqnpo_60m"),
+    securities = (
+        pl.scan_parquet(interim / "world_data_prelim.parquet")
+        .with_columns(crsp=pl.col("source_crsp") == 1)
+        # US rows are CRSP's; a US Compustat-only row is in neither sample
+        .filter(crsp | (pl.col("excntry") != US_EXCNTRY))
+        .select(
+            "crsp",
+            "eom",
+            "ret",
+            "ret_lag_dif",
+            pl.col("id").cast(pl.Int64),
+            gvkey=pl.col("gvkey").cast(pl.Utf8),
+            ir=-pl.col("eqnpo_60m"),
+        )
     )
     june_year = pl.col("eom").dt.year().cast(pl.Int32)
-
     # Compustat's fiscal year: one ending in January to May belongs to the year before
     fyear = pl.col("datadate").dt.year() - (pl.col("datadate").dt.month() <= 5).cast(pl.Int32)
-    us_reports = (
-        reports.filter(pl.lit(True) if first_year is None else fyear >= first_year)
-        .with_columns(eom=pl.col("datadate").dt.month_end())
+    link_eom = (
+        pl.when(crsp)
+        .then(pl.col("datadate").dt.month_end())
+        .otherwise(pl.date(pl.col("fy") + 1, 6, 30))
+    )
+    ns = pl.col("csho_gr1").log1p()
+    linked = (
+        records.with_columns(eom=link_eom)
+        .filter(pl.when(crsp).then(fyear >= first_year).otherwise(june_year >= first_year))
         .join(
-            pl.scan_parquet(interim / "world_msf.parquet")
-            .filter((pl.col("source_crsp") == 1) & pl.col("gvkey").is_not_null())
-            .select("gvkey", "eom", id=pl.col("id").cast(pl.Int64)),
-            on=["gvkey", "eom"],
+            securities.filter(pl.col("gvkey").is_not_null()).select("crsp", "eom", "gvkey", "id"),
+            on=["crsp", "gvkey", "eom"],
         )
         .sort("id", "fy", "datadate", "gvkey")
         .unique(["id", "fy"], keep="last", maintain_order=True)
+        .with_columns(be_security=_previous_year_be("id"))
+        .join(
+            reports.select("gvkey", be_company="be_x", fy=pl.col("fy") + 1),
+            on=["gvkey", "fy"],
+            how="left",
+        )
         .with_columns(
-            ns=ns if first_year is None else pl.when(fyear > first_year).then(ns),
-            be_prev=_previous_year_be("id"),
+            ns=pl.when(~crsp | (fyear > first_year)).then(ns),
+            # the book equity of the previous report: in the US the security's,
+            # elsewhere the company's
+            be_prev=pl.when(crsp).then("be_security").otherwise("be_company"),
         )
     )
     full_window = (
         pl.col("ret").is_not_null()
         & (pl.col("ret_lag_dif") == 1)
-        & _from_year(pl.col("eom"), first_year)
+        & (pl.col("eom").dt.year() >= first_year)
     )
-    us_ir = (
-        prelim.filter((pl.col("excntry") == US_EXCNTRY) & (pl.col("source_crsp") == 1))
-        .sort("id", "eom")
+    # US: 60 returns in the 60 calendar months up to the June
+    has_60_returns = (pl.col("n_valid") == 60) & (
+        pl.col("first_eom") == pl.col("eom").dt.offset_by("-59mo").dt.month_end()
+    )
+    ir = (
+        securities.sort("id", "eom")
         .with_columns(
             n_valid=full_window.cast(pl.Int32).rolling_sum(60, min_samples=60).over("id"),
             first_eom=pl.col("eom").shift(59).over("id"),
         )
-        # 60 returns in the 60 calendar months up to the June
-        .filter(
-            (pl.col("eom").dt.month() == 6)
-            & (pl.col("n_valid") == 60)
-            & (pl.col("first_eom") == pl.col("eom").dt.offset_by("-59mo").dt.month_end())
-        )
-        .select("id", "ir", fy=june_year)
-    )
-    us = us_reports.select(
-        "id", port_year=pl.col("fy") + 1, ns=pl.when(valid_ns).then(pl.col("ns"))
-    ).join(
-        # the IR of June fy needs only the report known by then, of fy - 1
-        us_reports.select("id", "be_x", fy=pl.col("fy") + 1)
-        .join(us_ir, on=["id", "fy"])
-        .select("id", port_year="fy", ir=pl.when(pl.col("be_x") >= 0).then(pl.col("ir"))),
-        on=["id", "port_year"],
-        how="full",
-        coalesce=True,
-    )
-
-    row = (
-        prelim.filter(
-            (pl.col("excntry") != US_EXCNTRY)
-            & (pl.col("eom").dt.month() == 6)
-            & _from_year(pl.col("eom"), first_year)
-        )
-        .select("id", "gvkey", "ir", port_year=june_year)
-        .join(
-            # the book equity of fy - 1 is public by the June after fy, late or not
-            row_reports.join(
-                reports.select("gvkey", be_prev="be_x", fy=pl.col("fy") + 1),
-                on=["gvkey", "fy"],
-                how="left",
-            ).select(
-                pl.col("gvkey").cast(pl.Utf8),
-                "be_prev",
-                "be_x",
-                ns=ns,
-                port_year=pl.col("fy") + 1,
-            ),
-            on=["gvkey", "port_year"],
-            how="left",
-        )
+        .filter((pl.col("eom").dt.month() == 6) & (june_year >= first_year))
         .select(
             "id",
-            "port_year",
-            ns=pl.when(valid_ns).then(pl.col("ns")),
-            ir=pl.when(pl.col("be_x") >= 0).then(pl.col("ir")),
+            port_year=june_year,
+            ir=pl.when(~crsp | has_60_returns).then(pl.col("ir")),
         )
+        # the IR of June t needs only the report known by then, of fy t - 1
+        .join(linked.select("id", "be_x", port_year=pl.col("fy") + 1), on=["id", "port_year"])
+        .select("id", "port_year", ir=pl.when(pl.col("be_x") >= 0).then(pl.col("ir")))
     )
+    valid_ns = (pl.col("be_prev") >= 0) & (pl.col("ns") != 0)
     return (
-        pl.concat([us, row], how="vertical_relaxed")
+        linked.select("id", port_year=pl.col("fy") + 1, ns=pl.when(valid_ns).then(pl.col("ns")))
+        .join(ir, on=["id", "port_year"], how="full", coalesce=True)
         .filter(pl.col("ns").is_not_null() | pl.col("ir").is_not_null())
         .collect()
     )
@@ -12798,12 +12783,55 @@ def compute_dhs_factor_returns(
     )
 
 
+def build_dhs_holdings(panel: pl.DataFrame, fin: pl.DataFrame, pead: pl.DataFrame) -> pl.DataFrame:
+    """
+    Description:
+        The monthly holdings of the DHS factors: each panel stock-month held in a
+        FIN or a PEAD portfolio, with its return and its weight, the ME at the end
+        of the previous month.
+    Steps:
+        1) The FIN and PEAD portfolios on the panel rows; keep rows in either.
+    Output:
+        Eager [excntry, id, date, ret, fin_port, pead_port, w].
+    """
+    return (
+        panel.join(fin, on=["id", "date"], how="left")
+        .join(pead, on=["id", "date"], how="left")
+        .filter(pl.col("fin_port").is_not_null() | pl.col("pead_port").is_not_null())
+        .select("excntry", "id", "date", "ret", "fin_port", "pead_port", w="me_lag1")
+    )
+
+
+def build_dhs_daily_holdings(paths: DataPaths, holdings: pl.DataFrame) -> pl.DataFrame:
+    """
+    Description:
+        The daily holdings of the DHS factors: each monthly holding on every trading
+        day of its month (build_ff_daily_holdings, the weight grown by the stock's
+        daily returns since the start of the month), in its monthly portfolios.
+    Steps:
+        1) build_ff_daily_holdings on the monthly holdings.
+        2) Each day's FIN and PEAD portfolios from its month's holding.
+    Output:
+        Eager [excntry, id, sec, date, ret, w, eom, fin_port, pead_port].
+    """
+    return (
+        build_ff_daily_holdings(
+            paths, holdings.select("excntry", "id", "date", "ret", "w", sec="id")
+        )
+        .with_columns(eom=pl.col("date").dt.month_end())
+        .join(
+            holdings.select("excntry", "id", "fin_port", "pead_port", eom="date"),
+            on=["excntry", "id", "eom"],
+        )
+    )
+
+
 @measure_time
 def gen_dhs_data(
     paths: DataPaths,
     monthly_factors_path: Path,
     daily_factors_path: Path,
-    first_year: int | None = DHS_FIRST_YEAR,
+    first_year: int = DHS_FIRST_YEAR,
 ) -> None:
     """
     Description:
@@ -12811,48 +12839,38 @@ def gen_dhs_data(
         every country, monthly and daily. The rules, which of them follow the
         authors and which are our implementation choices, are in
         documentation/dhs_factors.md. first_year (DHS_FIRST_YEAR) starts the data
-        in that year; None uses JKP's full history, 1966 reproduces the authors'.
+        in that year; the default precedes the data, 1966 reproduces the authors'.
+        Reads interim/announcement_return.parquet, so announcement_return must run
+        first (main.py does).
     Steps:
-        1) Monthly panel (build_dhs_panel) and the FF size medians
+        1) Panel: the monthly stock panel (build_dhs_panel).
+        2) Signals: NS and IR (compute_dhs_issuance_characteristics); the
+           announcement return from announcement_return.parquet.
+        3) Portfolios: FIN (assign_dhs_fin_portfolios) and PEAD
+           (assign_dhs_pead_portfolios), sized against the FF size medians
            (size_breakpoints over build_ff_firm_panel).
-        2) FIN portfolios from the issuance signals (assign_dhs_fin_portfolios,
-           compute_dhs_issuance_characteristics); PEAD portfolios from
-           announcement_return.parquet (assign_dhs_pead_portfolios).
-        3) Monthly factors (compute_dhs_factor_returns), weighted by ME at the end
-           of the previous month.
-        4) Daily factors: the monthly holdings on each trading day
-           (build_ff_daily_holdings), with their monthly portfolios.
+        4) Return data: the monthly holdings (build_dhs_holdings) and their daily
+           rows (build_dhs_daily_holdings).
+        5) Factor returns (compute_dhs_factor_returns), monthly and daily.
     Output:
         - <monthly_factors_path> [excntry, eom, fin_dhs, pead_dhs]
         - <daily_factors_path> [excntry, date, fin_dhs, pead_dhs]
     """
     panel = build_dhs_panel(paths, first_year)
+    issuance = compute_dhs_issuance_characteristics(paths, first_year)
+    abr = pl.read_parquet(paths.interim_dir / "announcement_return.parquet")
     size_medians = size_breakpoints(
         build_ff_firm_panel(paths, "monthly"), "ff", FACTOR_MIN_STOCKS_BP
     )
-    fin = assign_dhs_fin_portfolios(
-        panel, compute_dhs_issuance_characteristics(paths, first_year), size_medians
+    holdings = build_dhs_holdings(
+        panel,
+        assign_dhs_fin_portfolios(panel, issuance, size_medians),
+        assign_dhs_pead_portfolios(panel, abr, size_medians),
     )
-    pead = assign_dhs_pead_portfolios(
-        panel, pl.read_parquet(paths.interim_dir / "announcement_return.parquet"), size_medians
-    )
-    held = (
-        panel.join(fin, on=["id", "date"], how="left")
-        .join(pead, on=["id", "date"], how="left")
-        .filter(pl.col("fin_port").is_not_null() | pl.col("pead_port").is_not_null())
-        .select("excntry", "id", "date", "ret", "fin_port", "pead_port", w="me_lag1")
-    )
-    del panel, fin, pead, size_medians
-    compute_dhs_factor_returns(held).rename({"date": "eom"}).write_parquet(monthly_factors_path)
-    (
-        build_ff_daily_holdings(paths, held.select("excntry", "id", "date", "ret", "w", sec="id"))
-        .with_columns(eom=pl.col("date").dt.month_end())
-        .join(
-            held.select("excntry", "id", "fin_port", "pead_port", eom="date"),
-            on=["excntry", "id", "eom"],
-        )
-        .pipe(compute_dhs_factor_returns)
-        .write_parquet(daily_factors_path)
+    del panel, issuance, abr, size_medians
+    compute_dhs_factor_returns(holdings).rename({"date": "eom"}).write_parquet(monthly_factors_path)
+    compute_dhs_factor_returns(build_dhs_daily_holdings(paths, holdings)).write_parquet(
+        daily_factors_path
     )
 
 
