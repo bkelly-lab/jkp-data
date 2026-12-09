@@ -7197,8 +7197,9 @@ def _announcement_windows(
         Announcement timing for reports [gvkey, datadate, public_date, source, quarterly,
         *values] under both rules (Stambaugh and Yuan's timing, as HXZ's Roe): the months each report sorts,
         with a flag for months past its staleness cap. us marks the US rule, which a US
-        security-month takes; every other security-month takes the ex-US rule. eom is the
-        month whose return the report sorts.
+        security-month takes unless its firm's ex-US-rule report in force is from Compustat
+        Global (the firm files outside North America); every other security-month takes the
+        ex-US rule. eom is the month whose return the report sorts.
     Steps:
         1) Reports with at least one value, once per rule: the US rule keeps the Compustat
            North America quarterly reports only, the ex-US rule all reports. Per (gvkey,
@@ -7215,8 +7216,8 @@ def _announcement_windows(
            months after datadate, the interval being the months since the previous report
            under the rule, at most 12 (first report: 3 if quarterly, 12 if annual).
     Output:
-        LazyFrame [gvkey, us, datadate, eom, *values, stale]; datadate is the report in
-        force.
+        LazyFrame [gvkey, us, datadate, eom, source, *values, stale]; datadate and source
+        (Compustat "NA" or "GLOBAL") are those of the report in force.
     """
     rdq = (
         pl.scan_parquet(paths.interim_dir / "acc_std_qtr.parquet")
@@ -7271,6 +7272,7 @@ def _announcement_windows(
             "gvkey",
             "us",
             "datadate",
+            "source",
             "cap",
             *values,
             eom=pl.date_ranges(
@@ -7431,20 +7433,23 @@ def chs_distress(paths: DataPaths) -> None:
     Description:
         Campbell, Hilscher and Szilagyi (2008) distress score as Stambaugh and Yuan (2017)
         compute it, per security-month: the firm's accounting inputs on announcement timing
-        under the rule of the security's country (US or not), its primary security's market
-        data.
+        under the rule of the security's country (US or not; a US security of a firm whose
+        report in force is from Compustat Global takes the ex-US rule), its primary
+        security's market data.
     Steps:
         1) Market inputs per (gvkey, eom) from the firm's primary security against the S&P 500
            (CRSP msp500; _distress_market_panel), SIGMA from its daily returns
            (_distress_sigma).
         2) Accounting inputs NIMTA, TLMTA, CASHMTA and MB per report (qchars_world *_qitem,
            achars_world) on announcement windows under both rules (_announcement_windows).
-        3) Rows per (gvkey, us, eom) for each rule the firm needs (the countries of its
-           securities, US or not); __base marks the rule of its primary security's country,
+        3) Rows per (gvkey, us, eom) for each rule the firm needs (the ex-US rule, and the
+           US rule if it has a US security); __base marks the rule of its primary security's country,
            the row that enters the cross-sectional fills and winsorization bounds. Average,
            fill and lag (_distress_inputs); winsorize and score (_distress_score); drop the
            months past the report's staleness cap.
-        4) Each world_msf security-month takes the score of its gvkey under its own rule.
+        4) Each world_msf security-month takes the score of its gvkey under its own rule; a
+           US security-month whose firm's ex-US-rule report in force is from Compustat
+           Global (the firm files outside North America) takes the ex-US rule.
     Output:
         interim/distress.parquet [id, eom, distress, distress_datadate, distress_id]: the
         report in force and the security whose market data the score uses.
@@ -7470,7 +7475,8 @@ def chs_distress(paths: DataPaths) -> None:
         pl.col("gvkey").is_not_null()
     )
     is_us = (pl.col("excntry") == US_EXCNTRY).fill_null(False)
-    rules = msf.select(pl.col("gvkey").cast(pl.Utf8), us=is_us).unique()
+    gvkey = pl.col("gvkey").cast(pl.Utf8)
+    rules = pl.concat([msf.select(gvkey, us=is_us), msf.select(gvkey, us=pl.lit(False))]).unique()
     acc = _announcement_windows(paths, reports, list(names.values()))
     market = (
         _distress_market_panel(
@@ -7498,7 +7504,12 @@ def chs_distress(paths: DataPaths) -> None:
         )
         .filter(~pl.col("stale").fill_null(False))
     )
-    msf.select("id", "eom", pl.col("gvkey").cast(pl.Utf8), us=is_us).join(
+    files_global = market.filter(~pl.col("us")).select(
+        "gvkey", "eom", __global=(pl.col("source") != "NA").fill_null(False)
+    )
+    msf.select("id", "eom", gvkey, us=is_us).join(
+        files_global.lazy(), on=["gvkey", "eom"], how="left"
+    ).with_columns(us=pl.col("us") & ~pl.col("__global").fill_null(False)).join(
         score.lazy(), on=["gvkey", "us", "eom"]
     ).select("id", "eom", "distress", "distress_datadate", "distress_id").sink_parquet(
         paths.interim_dir / "distress.parquet"
