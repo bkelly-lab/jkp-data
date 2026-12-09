@@ -11687,7 +11687,8 @@ def compute_hxz_us_quarterly_roe(paths: DataPaths) -> pl.DataFrame:
         1) The Compustat rows of announcement_dates (announcement_dates)
            with a fiscal quarter, one row per (gvkey, fyearq, fqtr): FYE changes can
            file the same quarter under two datadate; keep the latest datadate, then
-           rdq, then the first filing.
+           rdq, then the row whose fyr fits the month of datadate (a quarter end
+           3, 6, 9 or 12 months from the fiscal year-end), then the first filing.
         2) One row per quarter end (one_row_per_date): when two fiscal calendars
            report the same quarter end, the established one's row, as the
            accounting stage does.
@@ -11709,9 +11710,10 @@ def compute_hxz_us_quarterly_roe(paths: DataPaths) -> pl.DataFrame:
         pl.scan_parquet(paths.interim_dir / "announcement_dates.parquet")
         .filter((pl.col("source") == "comp_na") & pl.col("fqtr").is_not_null())
         .with_row_index("n")
+        .with_columns(fyr_fits=(pl.col("fyr") - pl.col("datadate").dt.month()) % 3 == 0)
         .sort(
-            ["gvkey", "fyearq", "fqtr", "datadate", "rdq", "n"],
-            descending=[False, False, False, True, True, False],
+            ["gvkey", "fyearq", "fqtr", "datadate", "rdq", "fyr_fits", "n"],
+            descending=[False, False, False, True, True, True, False],
             nulls_last=True,
         )
         .unique(subset=["gvkey", "fyearq", "fqtr"], keep="first", maintain_order=True)
