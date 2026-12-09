@@ -12,7 +12,7 @@ WRDS I/O for helpers that only need in-memory DataFrames.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 import numpy as np
 import polars as pl
@@ -39,8 +39,9 @@ from tests.golden.generate_synthetic_wrds import write_empty_ibes_inputs
 from tests.unit.test_gen_ff_data import _write_world_msf
 
 
-def _write_acc(path, rows):
-    """acc_std_ann from report rows (gvkey, datadate, be_x, ni_x[, at_x]), on its monthly grid:
+def _write_acc(path, rows, ni: str = "ni_x"):
+    """acc_std_ann (or, with ni="ni_qtr", acc_std_qtr) from report rows (gvkey,
+    datadate, be_x, ni[, at_x]), on its monthly grid:
     one row per gvkey-month from the first to the last report, with source and the
     values on report months only, as in production."""
     reports = pl.DataFrame(
@@ -48,14 +49,14 @@ def _write_acc(path, rows):
             "gvkey": [r[0] for r in rows],
             "datadate": [r[1] for r in rows],
             "be_x": [r[2] for r in rows],
-            "ni_x": [r[3] for r in rows],
+            ni: [r[3] for r in rows],
             "at_x": [r[4] if len(r) > 4 else 100.0 for r in rows],
         },
         schema={
             "gvkey": pl.Utf8,
             "datadate": pl.Date,
             "be_x": pl.Float64,
-            "ni_x": pl.Float64,
+            ni: pl.Float64,
             "at_x": pl.Float64,
         },
     ).with_columns(
@@ -154,13 +155,14 @@ def _write_msf(test_paths, rows: list[tuple[str, int, str | None, int, int | Non
 
 
 def _write_accounting(test_paths, rows: list[tuple[str, date, float, float]], at_gr1) -> None:
-    """acc_std_ann reports (gvkey, datadate, be_x, ni_x) on its monthly grid,
-    achars_world at_gr1 per (gvkey, datadate), and an empty announcement_dates
-    (a test with announcement dates writes its own after this)."""
+    """acc_std_ann reports (gvkey, datadate, be_x, ni_x) on its monthly grid, an
+    empty acc_std_qtr, achars_world at_gr1 per (gvkey, datadate), and an empty
+    announcement_dates (a test with announcement dates writes its own after this)."""
     pl.DataFrame(
         schema={"source": pl.Utf8, "gvkey": pl.Utf8, "datadate": pl.Date, "rdq": pl.Date}
     ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
     _write_acc(test_paths.interim_dir / "acc_std_ann.parquet", rows)
+    _write_acc(test_paths.interim_dir / "acc_std_qtr.parquet", [], ni="ni_qtr")
     pl.DataFrame(
         {
             "gvkey": [g for g, _, _ in at_gr1],
@@ -515,8 +517,8 @@ class TestComputeHxzAnnualCharacteristics:
 
 
 class TestComputeHxzRoeByMonth:
-    """compute_hxz_roe_by_month: the Roe each security has in each month, quarterly
-    in the US and annual elsewhere."""
+    """compute_hxz_roe_by_month: the Roe each security has in each month: quarterly
+    in the US; elsewhere the most recently announced annual or quarterly report."""
 
     def test_roe_table(self, test_paths):
         us_quarters = _write_characteristic_inputs(test_paths)
@@ -537,11 +539,11 @@ class TestComputeHxzRoeByMonth:
             eom = pl.lit(date(y, m, 1)).dt.month_end()
             return roe.filter((pl.col("id") == i) & (pl.col("eom") == eom))["roe"].to_list()
 
-        # GBR: annual roe_a from the month after its announcement (FY2018: March 2019),
-        # or 6 months after the fiscal year-end without one (FY2019), to 18 months
-        # after it; the latest year wins
+        # GBR: annual Roe from the month after its announcement (FY2018: March 2019),
+        # or from the 4th month after the fiscal year-end without one (FY2019: April
+        # 2020), until the next report is usable
         assert [at(10, 2019, m) for m in (3, 4)] == [[], [0.2]]
-        assert [at(10, 2020, m) for m in (5, 6)] == [[0.2], [0.3]]
+        assert [at(10, 2020, m) for m in (3, 4)] == [[0.2], [0.3]]
         # US Compustat: month after rdq to seven months after the quarter end
         assert [at(200001, 2019, m) for m in (10, 11)] == [[], [0.1]]
         assert [at(200001, 2020, m) for m in (4, 5)] == [[0.1], []]
@@ -580,12 +582,13 @@ class TestComputeHxzRoeByMonth:
         roe = compute_hxz_roe_by_month(test_paths, us_quarters).filter(pl.col("id") == 200001)
         assert roe["eom"].to_list() == [date(2019, 11, 30), date(2019, 12, 31), date(2020, 1, 31)]
 
-    def test_row_roe_runs_18_months_from_its_announcement(self, test_paths):
-        """Without a newer report, an announced ex-US Roe lasts 18 months after the
-        announcement (g11: March 2019 -> April 2019 to September 2020); an undated one
-        counts as announced 5 months after the fiscal year-end (g13: June 2019 to
-        November 2020); so does one dated more than ANNOUNCEMENT_MAX_LAG_MONTHS after
-        the fiscal year-end (g12: August 2020, 20 months)."""
+    def test_row_roe_held_until_stale(self, test_paths):
+        """Without a newer report, an ex-US annual Roe is held to 15 months (the
+        12-month reporting interval plus 3) after the fiscal year-end: g11, announced
+        in February 2019, from March 2019 to March 2020. An undated one counts as
+        announced at the end of the 3rd month after the fiscal year-end (g13: from
+        April 2019); so does one dated more than ANNOUNCEMENT_MAX_LAG_MONTHS after the
+        fiscal year-end (g12: August 2020, 20 months)."""
         lo, hi = date(2017, 12, 1), date(2021, 6, 1)
         _write_msf(test_paths, [("GBR", i, f"g{i}", 0, None, lo, hi) for i in (11, 12, 13)])
         d17, d18 = date(2017, 12, 31), date(2018, 12, 31)
@@ -599,7 +602,7 @@ class TestComputeHxzRoeByMonth:
                 "source": ["ibes", "ibes"],
                 "gvkey": ["g11", "g12"],
                 "datadate": [d18, d18],
-                "rdq": [date(2019, 3, 15), date(2020, 8, 3)],
+                "rdq": [date(2019, 2, 15), date(2020, 8, 3)],
             }
         ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
         us_quarters = pl.DataFrame(
@@ -612,8 +615,8 @@ class TestComputeHxzRoeByMonth:
             months = roe.filter(pl.col("id") == i)["eom"]
             return (months.min(), months.max())
 
-        assert span(11) == (date(2019, 4, 30), date(2020, 9, 30))
-        assert span(13) == (date(2019, 6, 30), date(2020, 11, 30))
+        assert span(11) == (date(2019, 3, 31), date(2020, 3, 31))
+        assert span(13) == (date(2019, 4, 30), date(2020, 3, 31))
         assert span(12) == span(13)
 
     @staticmethod
@@ -621,7 +624,7 @@ class TestComputeHxzRoeByMonth:
         test_paths, reports: list[tuple[str, date]], be: list, ni: list
     ) -> list[list[float]]:
         """Undated ex-US reports (one GBR security per gvkey): the Roe each security
-        has in the first month its report is usable, 6 months after the fiscal
+        has in the first month its report is usable, 4 months after the fiscal
         year-end. A later report is not usable yet, so that is the report's own Roe,
         or a previous one still in its window."""
         gvkeys = sorted({g for g, _ in reports})
@@ -636,6 +639,7 @@ class TestComputeHxzRoeByMonth:
             test_paths.interim_dir / "acc_std_ann.parquet",
             [(g, d, b, n) for (g, d), b, n in zip(reports, be, ni, strict=True)],
         )
+        _write_acc(test_paths.interim_dir / "acc_std_qtr.parquet", [], ni="ni_qtr")
         pl.DataFrame(
             schema={"source": pl.Utf8, "gvkey": pl.Utf8, "datadate": pl.Date, "rdq": pl.Date}
         ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
@@ -646,7 +650,7 @@ class TestComputeHxzRoeByMonth:
         return [
             roe.filter(
                 (pl.col("id") == gvkeys.index(g))
-                & (pl.col("eom") == pl.lit(d).dt.offset_by("6mo").dt.month_end())
+                & (pl.col("eom") == pl.lit(d).dt.offset_by("4mo").dt.month_end())
             )["roe"].to_list()
             for g, d in reports
         ]
@@ -691,6 +695,60 @@ class TestComputeHxzRoeByMonth:
         )
         tenth = [pytest.approx(0.1)]
         assert got == [[], tenth, [], [], [], tenth, [], [], tenth]
+
+    def test_row_quarterly_and_annual_reports(self, test_paths):
+        """g50 reports quarterly: each quarter's Roe (ni_qtr over the be_x of 3 months
+        earlier, times 4) from the month after its announcement until the next
+        report's; the FY2019 annual report and Q4 share a period end, so Q4's Roe is
+        used; the undated Q1 2020 is usable from July 2020 and stale after September
+        (3-month interval plus 3). g51 reports semi-annually: its quarters have no
+        Roe, so its annual report is used."""
+        lo, hi = date(2018, 12, 1), date(2020, 12, 1)
+        _write_msf(test_paths, [("GBR", i, f"g{i}", 0, None, lo, hi) for i in (50, 51)])
+        d18, d19 = date(2018, 12, 31), date(2019, 12, 31)
+        _write_accounting(
+            test_paths,
+            [(g, d, 100.0, ni) for g in ("g50", "g51") for d, ni in ((d18, 0.0), (d19, 20.0))],
+            [],
+        )
+        _write_acc(
+            test_paths.interim_dir / "acc_std_qtr.parquet",
+            [
+                ("g50", date(2019, 6, 30), 100.0, 1.0),
+                ("g50", date(2019, 9, 30), 100.0, 1.0),
+                ("g50", d19, 100.0, 3.0),
+                ("g50", date(2020, 3, 31), 100.0, 2.0),
+                ("g51", date(2019, 6, 30), 100.0, 5.0),
+                ("g51", d19, 100.0, 10.0),
+            ],
+            ni="ni_qtr",
+        )
+        pl.DataFrame(
+            {
+                "source": ["ibes"] * 3,
+                "gvkey": ["g50", "g50", "g51"],
+                "datadate": [date(2019, 9, 30), d19, d19],
+                "rdq": [date(2019, 11, 10), date(2020, 2, 10), date(2020, 3, 10)],
+            }
+        ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
+        us_quarters = pl.DataFrame(
+            schema={"gvkey": pl.Utf8, "datadate": pl.Date, "rdq": pl.Date, "roe": pl.Float64}
+        )
+
+        roe = compute_hxz_roe_by_month(test_paths, us_quarters)
+
+        def by_month(i: int) -> dict[date, float]:
+            return dict(roe.filter(pl.col("id") == i).select("eom", "roe").iter_rows())
+
+        def eom(y: int, m: int) -> date:
+            return (date(y, m, 28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+
+        q3, q4, q1 = 0.04, 0.12, 0.08
+        expected = {eom(2019, 12): q3, eom(2020, 1): q3, eom(2020, 2): q3}
+        expected |= {eom(2020, m): q4 for m in (3, 4, 5, 6)}
+        expected |= {eom(2020, m): q1 for m in (7, 8, 9)}
+        assert by_month(50) == {k: pytest.approx(v) for k, v in expected.items()}
+        assert by_month(51) == {eom(2020, m): pytest.approx(0.2) for m in range(4, 13)}
 
 
 class TestBuildHxzPanel:

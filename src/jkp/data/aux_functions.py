@@ -62,7 +62,8 @@ from .config import (
     FF_US_BP_EXCLUDE_NAICS,
     FF_US_BP_EXCLUDE_SIC,
     HXZ_ROW_ROE_FALLBACK_LAG_MONTHS,
-    HXZ_ROW_ROE_MAX_LAG_MONTHS,
+    HXZ_ROW_ROE_QTR_SCALE,
+    HXZ_ROW_ROE_STALE_EXTRA_MONTHS,
     HXZ_ROW_START,
     HXZ_US_ROE_MAX_LAG_MONTHS,
     HXZ_US_START,
@@ -11787,24 +11788,33 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
         1) US: quarterly Roe (compute_hxz_us_quarterly_roe), usable from the month
            after the announcement (rdq, after the quarter end) to
            HXZ_US_ROE_MAX_LAG_MONTHS after the quarter end.
-        2) Elsewhere: jkp's annual Roe, ni_x over the be_x of 12 months earlier on
-           acc_std_ann's monthly grid (Hou, Xue and Zhang's (2020) 1-year-lagged book
-           equity), safe_div mode 4, the accounting stage's rule for ratios to lagged
-           values: null without a report exactly 12 months earlier, e.g. after a gap
-           year or a fiscal year-end change. acc_std_ann is in USD, each record at
-           the FX rate of its own datadate. Usable from the month after its
-           announcement to HXZ_ROW_ROE_MAX_LAG_MONTHS after it. The announcement is
-           _report_announcements': the earliest date in announcement_dates (any
-           source or periodicity) for the gvkey's period ending in the fiscal
-           year-end month, after that month-end and at most
-           ANNOUNCEMENT_MAX_LAG_MONTHS after it; without one, Roe counts as
-           announced in the month before HXZ_ROW_ROE_FALLBACK_LAG_MONTHS after the
-           fiscal year-end.
-        3) Each report over its window; per (gvkey, US or not, month) the latest
-           fiscal period wins, even with a null Roe, as in JKP, where the newest
-           report replaces the previous one: the month then has no Roe.
+        2) Elsewhere: annual and quarterly reports, on one set of windows. Annual
+           Roe is jkp's: ni_x over the be_x of 12 months earlier on acc_std_ann's
+           monthly grid (Hou, Xue and Zhang's (2020) 1-year-lagged book equity),
+           safe_div mode 4, null without a report exactly 12 months earlier, e.g.
+           after a gap year or a fiscal year-end change. Quarterly Roe is the US
+           formula on acc_std_qtr (Compustat North America or Global) times
+           HXZ_ROW_ROE_QTR_SCALE, to the annual scale; a quarter without one (no
+           report 3 months earlier: a semi-annual or annual reporter) is not a
+           quarterly report. Both are in USD, each record at the FX rate of its own
+           datadate. Of an annual and a quarterly report with the same period end,
+           the quarterly one. Each report is usable from the month after its
+           announcement (_report_announcements: the earliest date in
+           announcement_dates for the gvkey's period ending in that month, after it
+           and at most ANNOUNCEMENT_MAX_LAG_MONTHS later; without one, the end of the
+           HXZ_ROW_ROE_FALLBACK_LAG_MONTHS-th month after the period end) until the
+           firm's next report becomes usable: the most recently announced report is
+           in force, even with a null Roe, as in JKP, where the newest report
+           replaces the previous one. Of reports first usable in the same month, the
+           latest period end. A month more than the firm's reporting interval (the
+           months since its previous report, at most 12; first report: 3 if
+           quarterly, else 12) plus HXZ_ROW_ROE_STALE_EXTRA_MONTHS after the period
+           end has no Roe. This is Stambaugh and Yuan's timing (_sy_announcement_windows
+           on the SY builder).
+        3) US: each quarter over its window; per (gvkey, month) the latest fiscal
+           quarter wins, even with a null Roe.
         4) Each security-month takes the Roe of the gvkey on its world_msf row (for a
-           CRSP security, JKP's CCM link), quarterly in the US and annual elsewhere; a
+           CRSP security, JKP's CCM link), the US table in the US; a
            CRSP class without one takes its permco's Roe (_hxz_us_class_fill). Null
            Roe rows are dropped last, so a class whose own report has no Roe does
            not take another class's.
@@ -11812,31 +11822,75 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
         Eager [id, eom, roe], sorted by (id, eom).
     """
     fye = pl.col("datadate").dt.month_end()
-    announced = _report_announcements(paths)
-    row = (
+    grid = pl.col("gvkey").cum_count().over(["gvkey", "curcd"])
+    annual = (
         pl.scan_parquet(paths.interim_dir / "acc_std_ann.parquet")
         .sort(["gvkey", "curcd", "datadate"])
-        .with_columns(count=pl.col("gvkey").cum_count().over(["gvkey", "curcd"]))
+        .with_columns(count=grid)
         .with_columns(safe_div("ni_x", "be_x", "roe", mode=4))
         .filter(pl.col("source").is_not_null())
-        .with_columns(pl.col("gvkey").cast(pl.Utf8), fye=fye)
-        .join(announced, on=["gvkey", "fye"], how="left")
-        # Without a date, the report counts as announced in the month before the
-        # fallback start.
-        .with_columns(
-            announced=pl.coalesce(
-                "announced",
-                fye.dt.offset_by(f"{HXZ_ROW_ROE_FALLBACK_LAG_MONTHS - 1}mo").dt.month_end(),
-            )
-        )
+        .select("gvkey", pl.col("datadate").cast(pl.Date), "roe", quarterly=pl.lit(False))
+    )
+    quarterly = (
+        pl.scan_parquet(paths.interim_dir / "acc_std_qtr.parquet")
+        .sort(["gvkey", "curcd", "datadate"])
+        .with_columns(count=grid)
+        .with_columns(safe_div("ni_qtr", "be_x", "roe", mode=9))
+        .filter(pl.col("source").is_not_null() & pl.col("roe").is_not_null())
         .select(
             "gvkey",
-            "datadate",
+            pl.col("datadate").cast(pl.Date),
+            pl.col("roe") * HXZ_ROW_ROE_QTR_SCALE,
+            quarterly=pl.lit(True),
+        )
+    )
+    interval = year_month("datadate") - year_month("datadate").shift(1).over("gvkey")
+    first_interval = pl.when("quarterly").then(3).otherwise(12)
+    stale_after = pl.coalesce(interval.clip(upper_bound=12), first_interval)
+    row = (
+        pl.concat([annual, quarterly])
+        .with_columns(pl.col("gvkey").cast(pl.Utf8))
+        # Same period end: the quarterly report; roe only fixes the row order.
+        .sort(
+            ["gvkey", "datadate", "quarterly", "roe"],
+            descending=[False, False, True, True],
+            nulls_last=True,
+        )
+        .unique(["gvkey", "datadate"], keep="first", maintain_order=True)
+        .with_columns(
+            fye=fye,
+            cap=fye.dt.offset_by(
+                pl.format("{}mo", stale_after + HXZ_ROW_ROE_STALE_EXTRA_MONTHS)
+            ).dt.month_end(),
+        )
+        .join(_report_announcements(paths), on=["gvkey", "fye"], how="left")
+        .with_columns(
+            first=pl.coalesce(
+                "announced",
+                fye.dt.offset_by(f"{HXZ_ROW_ROE_FALLBACK_LAG_MONTHS}mo").dt.month_end(),
+            )
+            .dt.offset_by("1mo")
+            .dt.month_end()
+        )
+        .sort("gvkey", "first", "datadate")
+        .unique(["gvkey", "first"], keep="last", maintain_order=True)
+        .with_columns(
+            last=pl.coalesce(
+                pl.col("first").shift(-1).over("gvkey").dt.offset_by("-1mo").dt.month_end(),
+                "cap",
+            ).clip(upper_bound=pl.col("cap"))
+        )
+        .filter(pl.col("last") >= pl.col("first"))
+        .select(
+            "gvkey",
             "roe",
             us=pl.lit(False),
-            first=pl.col("announced").dt.offset_by("1mo"),
-            last=pl.col("announced").dt.offset_by(f"{HXZ_ROW_ROE_MAX_LAG_MONTHS}mo"),
+            eom=pl.date_ranges(
+                pl.col("first").dt.month_start(), pl.col("last").dt.month_start(), "1mo"
+            ),
         )
+        .explode("eom")
+        .select("gvkey", pl.col("eom").dt.month_end(), "us", "roe")
     )
     us = (
         us_quarters.lazy()
@@ -11847,13 +11901,9 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
             "gvkey",
             "datadate",
             "roe",
-            us=pl.lit(True),
             first=pl.col("rdq").dt.month_end().dt.offset_by("1mo"),
             last=fye.dt.offset_by(f"{HXZ_US_ROE_MAX_LAG_MONTHS}mo"),
         )
-    )
-    by_gvkey = (
-        pl.concat([us, row], how="vertical_relaxed")
         .with_columns(
             eom=pl.date_ranges(
                 pl.col("first").dt.month_start(), pl.col("last").dt.month_start(), "1mo"
@@ -11861,16 +11911,13 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
         )
         .explode("eom")
         .filter(pl.col("eom").is_not_null())
-        # datadate ASC + keep="last": the latest fiscal period, even with a null Roe.
-        # A gvkey has one report per (us, datadate), so roe only fixes the row order.
-        .sort(
-            ["gvkey", "us", "eom", "datadate", "roe"],
-            descending=[False, False, False, False, True],
-        )
-        .unique(subset=["gvkey", "us", "eom"], keep="last", maintain_order=True)
-        .select("gvkey", pl.col("eom").dt.month_end(), "us", "roe")
-        .collect()
+        # datadate ASC + keep="last": the latest fiscal quarter, even with a null Roe.
+        # A gvkey has one quarter per datadate, so roe only fixes the row order.
+        .sort(["gvkey", "eom", "datadate", "roe"], descending=[False, False, False, True])
+        .unique(subset=["gvkey", "eom"], keep="last", maintain_order=True)
+        .select("gvkey", pl.col("eom").dt.month_end(), us=pl.lit(True), roe="roe")
     )
+    by_gvkey = pl.concat([us, row], how="vertical_relaxed").collect()
     months = (
         pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
         .select(
