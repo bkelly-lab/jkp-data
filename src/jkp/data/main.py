@@ -28,6 +28,7 @@ from .aux_functions import (
     gen_ff_data,
     gen_hxz_data,
     gen_raw_data_dfs,
+    gen_sy_data,
     market_beta,
     market_chars_monthly,
     market_returns,
@@ -35,7 +36,6 @@ from .aux_functions import (
     merge_qmj_to_world_data,
     merge_roll_apply_daily_results,
     merge_world_data_prelim,
-    mispricing_factors,
     nyse_size_cutoffs,
     prepare_comp_sf,
     prepare_crsp_sf,
@@ -173,6 +173,12 @@ def run_pipeline(
         interim / "dhs_factors_monthly.parquet",
         interim / "dhs_factors_daily.parquet",
     )
+    gen_sy_data(
+        paths,
+        interim / "sy_factors_monthly.parquet",
+        interim / "sy_factors_daily.parquet",
+        interim / "sy_scores.parquet",
+    )
     ap_factors(
         paths,
         interim / "ap_factors_daily.parquet",
@@ -194,7 +200,6 @@ def run_pipeline(
         3,
     )
     firm_age(paths, interim / "world_msf.parquet")
-    mispricing_factors(paths, interim / "world_data_prelim.parquet", 10, min_fcts=3)
     market_beta(
         paths,
         interim / "beta_60m.parquet",
