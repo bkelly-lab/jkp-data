@@ -10752,11 +10752,13 @@ def add_dff_book_equity(comp_ccm: pl.DataFrame, dff_path: Path) -> pl.DataFrame:
 def compute_ff_annual_characteristics(paths: DataPaths, panel: pl.DataFrame) -> pl.DataFrame:
     """
     Description:
-        FF book equity, operating profitability, investment and December ME for
-        every unit, keyed by the July-June year they apply to: port_year y uses
-        fiscal year y-1 accounting and December y-1 ME. The June sorts read this
-        table. A US CRSP security's records belong to its company, the permco in
-        world_msf, so every share class of a company carries the company's values.
+        FF book equity, operating profitability, investment, December ME and B/M
+        for every unit in world_msf, in the FF universe or not, keyed by the
+        July-June year they apply to: port_year y uses fiscal year y-1 accounting
+        and December y-1 ME. The June sorts read this table and keep the units in
+        the universe that December (dec_universe). A US CRSP security's records
+        belong to its company, the permco in world_msf, so every share class of a
+        company carries the company's values.
     Steps:
         1) Fiscal year y-1 records (link_accounting_to_securities on select_ff_fiscal_records;
            outside the US the latest record known at the June y sort, drop_late_reports),
@@ -10766,29 +10768,24 @@ def compute_ff_annual_characteristics(paths: DataPaths, panel: pl.DataFrame) -> 
            year-end, then gvkey, then security), whose BE already includes its own permno's DFF BE
            (add_dff_book_equity); a DFF record on another class fills BE only when the
            Compustat BE is missing.
-        2) December y-1 ME from the panel's December rows, kept when > 0. A unit
-           outside the FF universe that December has no December ME, so it leaves
-           the year's B/M, OP and INV sorts.
+        2) December y-1 ME, kept when > 0: the panel's for a unit in the FF universe
+           that December (dec_universe), else the unit's world_msf December rows,
+           aggregated as in build_ff_firm_panel (a US company's me_company, else the
+           sum of its rows' me). The B/M, OP and INV sorts need dec_universe.
         3) Full join on (id, port_year); beme = be / dec_me.
     Output:
-        Eager [id, port_year, be, op, inv, dec_me, beme].
+        Eager [id, port_year, be, op, inv, dec_me, dec_universe, beme].
     """
     acc_cols = ["be", "op", "inv"]
     jkp_acc = load_jkp_annual_accounting(paths)
     comp = select_ff_fiscal_records(jkp_acc)
     ex_us_comp = select_ff_fiscal_records(drop_late_reports(jkp_acc, _report_announcements(paths)))
-    unit = (
-        pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
-        .select(
-            security=pl.col("id").cast(pl.Int64),
-            id=pl.when(pl.col("source_crsp") == 1)
-            .then(pl.col("permco"))
-            .otherwise(pl.col("id"))
-            .cast(pl.Int64),
-        )
-        .drop_nulls()
-        .unique()
+    is_us = pl.col("source_crsp") == 1
+    world_msf = pl.scan_parquet(paths.interim_dir / "world_msf.parquet").with_columns(
+        security=pl.col("id").cast(pl.Int64),
+        id=pl.when(is_us).then(pl.col("permco")).otherwise(pl.col("id")).cast(pl.Int64),
     )
+    unit = world_msf.select("security", "id").drop_nulls().unique()
     records = (
         link_accounting_to_securities(
             paths, comp, dff_path=get_dff_be_path(), ex_us_comp=ex_us_comp
@@ -10819,14 +10816,33 @@ def compute_ff_annual_characteristics(paths: DataPaths, panel: pl.DataFrame) -> 
     accounting = compustat.join(dff, on=["id", "year"], how="full", coalesce=True).select(
         "id", pl.coalesce("be", "be_dff").alias("be"), "op", "inv", port_year=pl.col("year") + 1
     )
+    me = pl.col("me")
+    world_december = (
+        world_msf.filter(pl.col("id").is_not_null() & (pl.col("eom").dt.month() == 12))
+        .group_by("id", port_year=pl.col("eom").dt.year() + 1)
+        .agg(
+            world_me=pl.coalesce(
+                pl.col("me_company").filter(is_us).max(),
+                pl.when(me.is_not_null().any()).then(me.sum()),
+            )
+        )
+        .filter(pl.col("world_me") > 0)
+    )
     december = (
         panel.lazy()
-        .filter((pl.col("date").dt.month() == 12) & (pl.col("me") > 0))
-        .select("id", port_year=pl.col("date").dt.year() + 1, dec_me="me")
+        .filter((pl.col("date").dt.month() == 12) & (me > 0))
+        .select("id", port_year=pl.col("date").dt.year() + 1, universe_me="me")
+        .join(world_december, on=["id", "port_year"], how="full", coalesce=True)
+        .select(
+            "id",
+            "port_year",
+            dec_me=pl.coalesce("universe_me", "world_me"),
+            dec_universe=pl.col("universe_me").is_not_null(),
+        )
     )
     return (
         accounting.join(december, on=["id", "port_year"], how="full", coalesce=True)
-        .select("id", "port_year", *acc_cols, "dec_me")
+        .select("id", "port_year", *acc_cols, "dec_me", pl.col("dec_universe").fill_null(False))
         .with_columns(beme=safe_div(pl.col("be"), pl.col("dec_me"), "beme"))
         .sort("id", "port_year")
         .collect()
@@ -10837,11 +10853,11 @@ def ff_sort_definitions() -> dict[str, tuple[str, list[str], pl.Expr]]:
     """
     Description:
         The four FF sorts. B/M, OP and INV form in June; momentum forms every period.
-        - B/M: positive beme and June ME; beme needs December t-1 ME, which only a
-          unit in the FF universe that December has.
-        - OP and INV: positive June and December t-1 ME (French requires both for all
-          four FF5 sorts); OP also needs positive BE and positive BE plus minority
-          interest.
+        - B/M: positive beme and June ME, and the unit in the FF universe in
+          December t-1 with positive ME (dec_universe).
+        - OP and INV: positive June ME and dec_universe (French requires June and
+          December t-1 ME for all four FF5 sorts); OP also needs positive BE and
+          positive BE plus minority interest.
         - Momentum: the 2-12 signal and positive ME (ME at t-1 in the momentum frame,
           compute_ff_momentum_signal).
     Steps:
@@ -10850,15 +10866,15 @@ def ff_sort_definitions() -> dict[str, tuple[str, list[str], pl.Expr]]:
         {sort: (signal column, portfolio labels from low to high signal, eligibility)}.
     """
     me_ok = pl.col("me") > 0
-    dec_me_ok = (pl.col("dec_me") > 0).fill_null(False)
+    dec_ok = pl.col("dec_universe").fill_null(False)
     return {
-        "bm": ("beme", ["L", "M", "H"], (pl.col("beme") > 0) & me_ok),
+        "bm": ("beme", ["L", "M", "H"], (pl.col("beme") > 0) & me_ok & dec_ok),
         "op": (
             "op",
             ["W", "N", "R"],
-            me_ok & dec_me_ok & (pl.col("be") > 0) & pl.col("op").is_not_null(),
+            me_ok & dec_ok & (pl.col("be") > 0) & pl.col("op").is_not_null(),
         ),
-        "inv": ("inv", ["C", "N", "A"], me_ok & dec_me_ok & pl.col("inv").is_not_null()),
+        "inv": ("inv", ["C", "N", "A"], me_ok & dec_ok & pl.col("inv").is_not_null()),
         "mom": ("mom_2_12", ["L", "N", "H"], pl.col("mom_2_12").is_not_null() & me_ok),
     }
 

@@ -256,6 +256,8 @@ def test_compute_ff_annual_characteristics_late_report_gives_way(test_paths: Dat
         excntry=pl.lit("GBR"),
         source_crsp=pl.lit(0),
         permco=pl.lit(None, dtype=pl.Int64),
+        me=pl.lit(None, dtype=pl.Float64),
+        me_company=pl.lit(None, dtype=pl.Float64),
     ).write_parquet(test_paths.interim_dir / "world_msf.parquet")
     march, december = date(2019, 3, 31), date(2019, 12, 31)
     pl.DataFrame(
