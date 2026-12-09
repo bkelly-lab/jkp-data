@@ -12850,13 +12850,11 @@ def compute_dhs_issuance_characteristics(
 
 
 def _dhs_size(me: str) -> pl.Expr:
-    """The authors' size split against sizemedn: B above it, S at or below it or
-    without ME, null (not sorted) without a median."""
+    """The authors' size split against sizemedn: B above it, S at or below it,
+    null (not sorted) without ME or without a median."""
     return (
-        pl.when(pl.col("sizemedn").is_null())
+        pl.when(pl.col("sizemedn").is_null() | pl.col(me).is_null())
         .then(None)
-        .when(pl.col(me).is_null())
-        .then(pl.lit("S"))
         .when(pl.col(me) > pl.col("sizemedn"))
         .then(pl.lit("B"))
         .otherwise(pl.lit("S"))
@@ -12887,7 +12885,7 @@ def assign_dhs_fin_portfolios(
         breakpoints. Issuance: H when one class is H and the other H or missing, L
         likewise, else M; not sorted with neither class. Size by the stock's ME in
         the June of port_year against that June's size median (_dhs_size); a stock
-        whose June row has no ME (a stale price) is not sorted that year.
+        without a June ME (no June row, or a stale price) is not sorted that year.
     Steps:
         1) Sorted stock-months; one row per stock and year, its first.
         2) NS and IR breakpoints per (excntry, port_year) from the June pool rows
@@ -12966,7 +12964,7 @@ def assign_dhs_fin_portfolios(
         )
     )
     june_me = panel.filter(pl.col("date").dt.month() == 6).select(
-        "id", me_june="me", port_year=july_june_year() + 1, june_row=pl.lit(True)
+        "id", me_june="me", port_year=july_june_year() + 1
     )
     june_median = size_medians.filter(pl.col("date").dt.month() == 6).select(
         "excntry", "sizemedn", port_year=pl.col("date").dt.year().cast(pl.Int32)
@@ -12975,7 +12973,6 @@ def assign_dhs_fin_portfolios(
         sorted_months.join(issuance_class, on=["id", "port_year"])
         .join(june_me, on=["id", "port_year"], how="left")
         .join(june_median, on=["excntry", "port_year"], how="left")
-        .filter(~(pl.col("june_row").fill_null(False) & pl.col("me_june").is_null()))
         .select("id", "date", fin_port=_dhs_size("me_june") + pl.col("issuance"))
         .filter(pl.col("fin_port").is_not_null())
     )

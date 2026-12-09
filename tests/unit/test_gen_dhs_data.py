@@ -458,16 +458,15 @@ class TestAssignDhsFinPortfolios:
         assert jul[9] == "SH"  # IR H and NS H
 
     def test_june_size_and_missing_june_me(self):
-        """Size by the June ME against the June median: 1 is big; 2 has no June row
-        and is small, as in the authors' code."""
+        """Size by the June ME against the June median: 1 is big; 2 has no June row,
+        so no June ME, and is not sorted."""
         panel = pl.concat([self._held([1], me=20.0), self._held([2], months=(_JUL,))])
         out = assign_dhs_fin_portfolios(
             panel, _issuance([(1, 2020, None, 0.1), (2, 2020, None, 0.2)]), self._MEDIAN,
             min_stocks_bp=1,
         )  # fmt: skip
 
-        jul = _ports(out, "fin_port", _JUL)
-        assert jul[1][0] == "B" and jul[2][0] == "S"
+        assert _ports(out, "fin_port", _JUL) == {1: "BL"}
 
     def test_breakpoints_use_the_june_pool(self):
         """Stocks 4-6 are in the pool in July but not in June: they don't set the

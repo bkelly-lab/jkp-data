@@ -67,7 +67,8 @@ with the Fama-French builder (documentation/ff_factors.md).
   June; PEAD is sorted at the end of every month and held the next month.
 - **Size:** a stock is big when its ME (price times shares outstanding) is above
   the size median, small otherwise. FIN uses the June ME, PEAD the ME at the end
-  of the previous month. A stock in a FIN portfolio without a June ME is small.
+  of the previous month. A stock without that ME is not sorted, as in the
+  Fama-French and HXZ builders.
 - **Size median, US:** the median ME of NYSE companies, each company's ME summed
   over its share classes, as in the Fama-French builder. Each share class is
   compared with this median by its own ME.
@@ -152,8 +153,7 @@ weekday calendar to markets with other trading weeks.
   The calendar has 766,070 country-days at 0.5; a share of 0.3 adds 7,494 and
   a share of 0.7 removes 5,965.
 
-Three rules of the authors' code are kept where we considered changing them: a
-stock in a FIN portfolio without a June ME is small, rather than dropped; the
+Two rules of the authors' code are kept where we considered changing them: the
 size median is the NYSE company-level median, while each share class is sorted
 by its own ME; and an announcement without an `abr` (too few returns, or a
 window that ends after its month) is ignored, so the stock keeps its previous
