@@ -15087,7 +15087,8 @@ def compute_sy_annual_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
         report sorting months SY_LAG_M + 1 to SY_LAG_M + 12 after its fiscal year-end and the
         latest report winning.
     Steps:
-        1) One row per achars_world report [gvkey, datadate] with the seven values
+        1) One row per achars_world report [gvkey, datadate], its first public_date's, with
+           the seven values
            (STOCK_ISSUE = log1p(csho_c_gr1)) and the US screens, which keep SY's raw-item
            coverage: items_ok, act, che, lct, dlc and txp reported this year and 12 rows
            earlier on acc_std_ann's monthly grid (per gvkey, curcd), dp reported, at > 0 in
@@ -15175,10 +15176,12 @@ def compute_sy_annual_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
         .select(
             pl.col("gvkey").cast(pl.Utf8),
             "datadate",
+            "public_date",
             *[pl.col(c).alias(a) for a, c in SY_ANNUAL_JKP_CHAR.items()],
         )
-        .group_by("gvkey", "datadate")
-        .agg(pl.col(annual).drop_nulls().first())
+        .sort("gvkey", "datadate", "public_date")
+        .unique(["gvkey", "datadate"], keep="first", maintain_order=True)
+        .drop("public_date")
         .with_columns(pl.col("STOCK_ISSUE").log1p())
         .with_columns(fye_eom=pl.col("datadate").dt.month_end())
         .join(flags, on=["gvkey", "datadate"], how="left")

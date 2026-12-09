@@ -856,6 +856,7 @@ def _annual_inputs(paths: DataPaths) -> None:
     ach = {
         "gvkey": [f"G{i}" for i in (1, 2, 3, 4)],
         "datadate": [D(1999, 12, 31)] * 4,
+        "public_date": [D(1999, 12, 31)] * 4,
         **{c: [None] * 4 for c in SY_ANNUAL_JKP_CHAR.values()},
     }
     ach["noai_at"] = [0.5] * 4
@@ -865,7 +866,7 @@ def _annual_inputs(paths: DataPaths) -> None:
         "achars_world.parquet",
         pl.DataFrame(
             ach,
-            schema={"gvkey": pl.Utf8, "datadate": T}
+            schema={"gvkey": pl.Utf8, "datadate": T, "public_date": T}
             | dict.fromkeys(SY_ANNUAL_JKP_CHAR.values(), pl.Float64),
         ),
     )
