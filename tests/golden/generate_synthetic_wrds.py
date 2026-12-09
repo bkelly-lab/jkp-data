@@ -1289,6 +1289,7 @@ def write_sy_inputs(out_dir: Path, rng: np.random.Generator) -> None:
     achars = pl.read_parquet(out_dir / "achars_world.parquet")
     n = achars.height
     achars.with_columns(
+        source=pl.lit("NA"),
         acc_at=normal(n, 0.0, 0.05),
         gp_at=uniform(n, 0.05, 0.6),
         ppeinv_gr1a=normal(n, 0.05, 0.1),
@@ -1311,6 +1312,7 @@ def write_sy_inputs(out_dir: Path, rng: np.random.Generator) -> None:
     )
     n = q.height
     q.with_columns(
+        source=pl.lit("NA"),
         niq_at_qitem=normal(n, 0.01, 0.02),
         chs_nimta_qitem=normal(n, 0.0, 0.02),
         chs_tlmta_qitem=uniform(n, 0.1, 0.9),

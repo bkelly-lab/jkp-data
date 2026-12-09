@@ -40,6 +40,7 @@ from jkp.data.config import (
     SY_MIN_STKS_US,
     SY_POSITIVE_ANOMALIES,
     SY_ROA_QTR_SCALE,
+    SY_STALE_EXTRA_M,
 )
 from jkp.data.paths import DataPaths
 
@@ -519,8 +520,19 @@ def _write(paths: DataPaths, name: str, df: pl.DataFrame, raw: bool = False) -> 
 
 
 def _link_msf(rows: list[tuple]) -> pl.DataFrame:
-    """world_msf link rows (gvkey, eom, excntry)."""
-    return pl.DataFrame(rows, schema={"gvkey": pl.Utf8, "eom": T, "excntry": pl.Utf8}, orient="row")
+    """world_msf link rows (gvkey, eom, excntry[, common, exch_main]); a common share on a
+    main exchange unless given."""
+    return pl.DataFrame(
+        [(*r, 1, 1)[:5] if len(r) == 3 else r for r in rows],
+        schema={
+            "gvkey": pl.Utf8,
+            "eom": T,
+            "excntry": pl.Utf8,
+            "common": pl.Int64,
+            "exch_main": pl.Int64,
+        },
+        orient="row",
+    )
 
 
 def _windows_inputs(
@@ -534,20 +546,21 @@ def _windows_inputs(
         paths,
         "acc_std_qtr.parquet",
         pl.DataFrame(list(rdq), schema=sch, orient="row").with_columns(
-            source=pl.lit("c"), at=pl.lit(1.0)
+            source=pl.lit("NA"), at=pl.lit(1.0)
         ),
     )
     _write(paths, "announcement_dates.parquet", pl.DataFrame(list(ann), schema=sch, orient="row"))
 
 
 def _reports(rows: list[tuple]) -> pl.LazyFrame:
-    """Reports (gvkey, datadate, quarterly) with value 1.0."""
+    """Reports (gvkey, datadate, quarterly[, source]) with value 1.0; source defaults to "NA"."""
     return pl.DataFrame(
-        [(g, d, d, q, 1.0) for g, d, q in rows],
+        [(g, d, d, r[3] if len(r) > 3 else "NA", q, 1.0) for r in rows for g, d, q in [r[:3]]],
         schema={
             "gvkey": pl.Utf8,
             "datadate": T,
             "public_date": T,
+            "source": pl.Utf8,
             "quarterly": pl.Boolean,
             "val": pl.Float64,
         },
@@ -562,17 +575,61 @@ class TestAnnouncementWindows:
         out = _sy_announcement_windows(paths, _reports(reports), ["val"]).collect()
         return out["eom"].min()
 
-    def test_us_firm_if_any_security_is_us_not_only_primary(self, test_paths: DataPaths) -> None:
-        # Two securities carry G1 in the report month; only the non-primary one is in the US.
-        msf = [("G1", self.Q1, XX), ("G1", self.Q1, USA)]
+    @pytest.mark.parametrize(
+        ("common", "exch_main", "first_month"),
+        [
+            pytest.param(1, 1, D(2000, 6, 30), id="common_main_is_us"),
+            pytest.param(0, 1, D(2000, 5, 31), id="not_common_is_not_us"),
+            pytest.param(1, 0, D(2000, 5, 31), id="not_main_exchange_is_not_us"),
+        ],
+    )
+    def test_us_firm_needs_a_us_common_share_on_a_main_exchange(
+        self, test_paths: DataPaths, common: int, exch_main: int, first_month: date
+    ) -> None:
+        # Two securities carry G1 in the report month; the non-US one is a common main share.
+        msf = [("G1", self.Q1, XX, 1, 1), ("G1", self.Q1, USA, common, exch_main)]
         _windows_inputs(
             test_paths,
             msf,
             rdq=[("G1", self.Q1, D(2000, 5, 10))],
             ann=[("G1", self.Q1, D(2000, 4, 15))],
         )
-        # US: Compustat rdq (May) wins over the shared announcement date (April).
-        assert self._first_month(test_paths, [("G1", self.Q1, True)]) == D(2000, 6, 30)
+        # US: NA rdq (May) wins over the shared announcement date (April), which a non-US
+        # firm uses.
+        assert self._first_month(test_paths, [("G1", self.Q1, True)]) == first_month
+
+    def test_us_firm_uses_only_na_quarterly_reports_and_na_rdq(self, test_paths: DataPaths) -> None:
+        _windows_inputs(
+            test_paths,
+            [("G1", self.Q1, USA), ("G1", D(2000, 6, 30), USA)],
+            rdq=[("G1", self.Q1, D(2000, 5, 10))],
+            ann=[("G1", self.Q1, D(2000, 4, 15))],
+        )
+        # A GLOBAL quarterly report and an annual report are dropped; the NA one is used.
+        reports = [
+            ("G1", self.Q1, True, "GLOBAL"),
+            ("G1", self.Q1, False, "NA"),
+            ("G1", D(2000, 6, 30), True, "NA"),
+        ]
+        out = _sy_announcement_windows(test_paths, _reports(reports), ["val"]).collect()
+        assert out["datadate"].unique().to_list() == [D(2000, 6, 30)]
+        # With the March NA quarterly report present, its NA rdq (May) is the announcement,
+        # so it sorts from June (not April, the shared announcement date).
+        reports = [("G1", self.Q1, True, "NA"), ("G1", D(2000, 6, 30), True, "NA")]
+        out = _sy_announcement_windows(test_paths, _reports(reports), ["val"]).collect()
+        assert out.filter(pl.col("datadate") == self.Q1)["eom"].min() == D(2000, 6, 30)
+
+    def test_last_report_is_held_until_its_staleness_cap(self, test_paths: DataPaths) -> None:
+        _windows_inputs(test_paths, [("G1", self.Q1, XX)])
+        out = _sy_announcement_windows(
+            test_paths, _reports([("G1", self.Q1, True)]), ["val"]
+        ).collect()
+        # Fallback announcement (July) starts the window; a quarterly first report is held to
+        # datadate + 3 + SY_STALE_EXTRA_M months (September) and not produced after that.
+        assert out["eom"].sort().to_list() == _month_ends(
+            D(2000, 7, 1), D(2000, 6 + SY_STALE_EXTRA_M, 1)
+        )
+        assert not out["stale"].any()
 
     def test_firm_before_its_first_world_msf_month_takes_the_first_months_country(
         self, test_paths: DataPaths
@@ -609,15 +666,30 @@ class TestAnnouncementWindows:
             rdq=[("G1", self.Q1, D(2000, 5, 10))],
             ann=[("G1", self.Q1, announced)],
         )
-        assert self._first_month(test_paths, [("G1", self.Q1, True)]) == first_month
+        # A later report keeps this one from being the last (which is held only to its cap).
+        reports = [("G1", self.Q1, True), ("G1", D(2001, 3, 31), True)]
+        out = _sy_announcement_windows(test_paths, _reports(reports), ["val"]).collect()
+        assert out.filter(pl.col("datadate") == self.Q1)["eom"].min() == first_month
 
     def test_exus_without_any_date_uses_fallback_months(self, test_paths: DataPaths) -> None:
         _windows_inputs(test_paths, [("G1", self.Q1, XX)])
         assert self._first_month(test_paths, [("G1", self.Q1, True)]) == D(2000, 7, 31)
 
 
-_ROA_SCH_Q = {"gvkey": pl.Utf8, "datadate": T, "public_date": T, "niq_at_qitem": pl.Float64}
-_ROA_SCH_A = {"gvkey": pl.Utf8, "datadate": T, "public_date": T, "ni_atl1": pl.Float64}
+_ROA_SCH_Q = {
+    "gvkey": pl.Utf8,
+    "datadate": T,
+    "public_date": T,
+    "source": pl.Utf8,
+    "niq_at_qitem": pl.Float64,
+}
+_ROA_SCH_A = {
+    "gvkey": pl.Utf8,
+    "datadate": T,
+    "public_date": T,
+    "source": pl.Utf8,
+    "ni_atl1": pl.Float64,
+}
 
 
 def _rows(spec: list[tuple]) -> pl.DataFrame:
@@ -638,12 +710,14 @@ def _roa_inputs(
     _write(
         paths,
         "qchars_world.parquet",
-        pl.DataFrame([(g, d, d, v) for g, d, v in quarterly], schema=_ROA_SCH_Q, orient="row"),
+        pl.DataFrame(
+            [(g, d, d, "NA", v) for g, d, v in quarterly], schema=_ROA_SCH_Q, orient="row"
+        ),
     )
     _write(
         paths,
         "achars_world.parquet",
-        pl.DataFrame([(g, d, d, v) for g, d, v in annual], schema=_ROA_SCH_A, orient="row"),
+        pl.DataFrame([(g, d, d, "NA", v) for g, d, v in annual], schema=_ROA_SCH_A, orient="row"),
     )
     _write(
         paths,
