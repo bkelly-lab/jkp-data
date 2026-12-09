@@ -11734,8 +11734,9 @@ def _hxz_us_class_fill(crsp: pl.DataFrame, firms: pl.DataFrame, period: str) -> 
         record, so every class of a company carries the company's I/A or Roe.
         The company is the CRSP permco, as in the FF builder.
     Steps:
-        1) Source: per (firm, period), the record of the firm's smallest permno
-           that has one.
+        1) Source: per (firm, period), the record of the firm's class with the
+           largest ME (`me` in `firms`) that has one; the smallest permno on equal
+           or missing ME.
         2) Every other class of the firm without its own record that period takes
            the source record, even when its Roe is null: the company's newest report
            has none, so neither has the class.
@@ -11746,12 +11747,13 @@ def _hxz_us_class_fill(crsp: pl.DataFrame, firms: pl.DataFrame, period: str) -> 
     """
     source = (
         crsp.join(firms, on=["id", period])
-        .sort("firm", period, "id")
+        .sort(["firm", period, "me", "id"], descending=[False, False, True, False], nulls_last=True)
         .unique(["firm", period], keep="first", maintain_order=True)
-        .drop("id")
+        .drop("id", "me")
     )
     filled = (
-        firms.join(source, on=["firm", period])
+        firms.drop("me")
+        .join(source, on=["firm", period])
         .join(crsp, on=["id", period], how="anti")
         .select(crsp.columns)
     )
@@ -11788,12 +11790,13 @@ def compute_hxz_annual_characteristics(paths: DataPaths) -> pl.DataFrame:
         .select(
             pl.col("id").cast(pl.Int64),
             "eom",
+            "me",
             firm=pl.when(pl.col("source_crsp") == 1).then(pl.col("permco")).cast(pl.Int64),
         )
         .collect()
     )
     classes = months.filter((pl.col("eom").dt.month() == 6) & pl.col("firm").is_not_null()).select(
-        "id", "firm", port_year=pl.col("eom").dt.year()
+        "id", "firm", "me", port_year=pl.col("eom").dt.year()
     )
     jkp_acc = load_jkp_annual_accounting(paths)
     records = link_accounting_to_securities(
@@ -11866,7 +11869,8 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
            America, e.g. an ADR or an over-the-counter line)
            takes that Roe divided by HXZ_ROW_ROE_QTR_SCALE, to the US quarterly
            scale; a
-           CRSP class without one takes its permco's Roe (_hxz_us_class_fill). Null
+           CRSP class without one takes its permco's Roe (_hxz_us_class_fill; the
+           class with the largest ME at the end of the previous month). Null
            Roe rows are dropped last, so a class whose own report has no Roe does
            not take another class's.
     Output:
@@ -11984,6 +11988,7 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
             firm=pl.when(pl.col("source_crsp") == 1).then(pl.col("permco")).cast(pl.Int64),
             us=pl.col("excntry") == US_EXCNTRY,
             crsp=pl.col("source_crsp") == 1,
+            me_prev=pl.col("me").shift(1).over("id", order_by="eom"),
         )
         .collect()
     )
@@ -12018,7 +12023,7 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
         )
         .pipe(
             _hxz_us_class_fill,
-            months.filter(pl.col("firm").is_not_null()).select("id", "eom", "firm"),
+            months.filter(pl.col("firm").is_not_null()).select("id", "eom", "firm", me="me_prev"),
             "eom",
         )
         .filter(pl.col("roe").is_not_null())

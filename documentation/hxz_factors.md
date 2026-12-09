@@ -113,7 +113,8 @@ Fama-French builder (documentation/ff_factors.md).
   elsewhere, JKP's main sample.
 - **Unit, US:** the share class (CRSP permno), sorted and weighted by its own
   ME. A share class without its own Compustat link takes the I/A and Roe of its
-  company (CRSP permco): those of the company's lowest permno that has them
+  company (CRSP permco): those of the company's class with the largest ME that
+  has them, June ME for I/A and the previous month's ME for Roe
   (`_hxz_us_class_fill`).
 - **Returns:** JKP's `world_msf` and `world_dsf`, so US returns include CRSP's
   delisting return (-30% for a performance-related delisting without one).

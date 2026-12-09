@@ -80,10 +80,11 @@ def _write_acc(path, rows, ni: str = "ni_x"):
     )
 
 
-def _firms(rows: list[tuple[int, int, int]]) -> pl.DataFrame:
-    """[id, port_year, firm] rows: each class's permco in each period."""
-    schema = {"id": pl.Int64, "port_year": pl.Int64, "firm": pl.Int64}
-    return pl.DataFrame(rows, schema=schema, orient="row")
+def _firms(rows: list[tuple]) -> pl.DataFrame:
+    """[id, port_year, firm, me] rows: each class's permco and ME in each period
+    (ME null when a row gives only three values)."""
+    schema = {"id": pl.Int64, "port_year": pl.Int64, "firm": pl.Int64, "me": pl.Float64}
+    return pl.DataFrame([(*r, None)[:4] for r in rows], schema=schema, orient="row")
 
 
 _JAN, _FEB, _APR = date(2020, 1, 31), date(2020, 2, 29), date(2020, 4, 30)
@@ -150,6 +151,7 @@ def _write_msf(test_paths, rows: list[tuple[str, int, str | None, int, int | Non
                 gvkey=pl.lit(gvkey, dtype=pl.Utf8),
                 source_crsp=pl.lit(src, dtype=pl.Int64),
                 permco=pl.lit(permco, dtype=pl.Int64),
+                me=pl.lit(1.0),
             )
         )
     pl.concat(frames).write_parquet(test_paths.interim_dir / "world_msf.parquet")
@@ -393,12 +395,12 @@ class TestComputeHxzUsQuarterlyRoe:
 
 class TestHxzUsClassFill:
     """_hxz_us_class_fill: a US share class without its own record takes its
-    permco's (the permco's smallest permno with one), in the periods the class
-    has a row."""
+    permco's (the class with the largest ME that has one; the smallest permno on
+    equal or missing ME), in the periods the class has a row."""
 
     @staticmethod
     def _fill(
-        firms: list[tuple[int, int, int]],
+        firms: list[tuple],
         records: list[tuple[int, int, float, float]],
     ) -> list[tuple]:
         annual = pl.DataFrame(
@@ -415,6 +417,12 @@ class TestHxzUsClassFill:
         firms = [(1, 2020, 1), (1, 2021, 1), (2, 2021, 1)]
         out = self._fill(firms, [(1, 2020, 0.1, 5.0), (1, 2021, 0.2, 6.0)])
         assert out == [(1, 2020, 0.1, 5.0), (1, 2021, 0.2, 6.0), (2, 2021, 0.2, 6.0)]
+
+    def test_source_is_the_largest_class(self):
+        # 31 and 32 both linked, 32 larger: 33 takes 32's record
+        firms = [(31, 2020, 30, 10.0), (32, 2020, 30, 50.0), (33, 2020, 30, 1.0)]
+        out = self._fill(firms, [(31, 2020, 0.1, 5.0), (32, 2020, 0.4, 7.0)])
+        assert out[-1] == (33, 2020, 0.4, 7.0)
 
     def test_class_with_own_record_keeps_it(self):
         # 20 and 21 both linked in 2020 and keep their own records; 22 takes the
