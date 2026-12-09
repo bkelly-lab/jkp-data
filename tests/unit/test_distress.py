@@ -240,7 +240,9 @@ QUARTERS = pl.date_range(date(1998, 12, 31), date(2001, 9, 30), "3mo", eager=Tru
 SCORED = _eom(2001, 8)
 
 
-def _stage_distress(paths: DataPaths, with_deu_listing: bool, global_filer: bool = False) -> None:
+def _stage_distress(
+    paths: DataPaths, with_deu_listing: bool, global_filer: bool = False, g_crsp: bool = False
+) -> None:
     """Stage a small world for chs_distress.
 
     Ten US firms 0-9, firm X with a US primary security (id 100) and optionally a non-primary
@@ -249,7 +251,8 @@ def _stage_distress(paths: DataPaths, with_deu_listing: bool, global_filer: bool
     X has one extra annual report, fiscal year ending 2001-04-30, announced 2001-05-20 with an
     extreme total-liabilities ratio. The US rule ignores it (annual), the ex-US rule uses it.
     With global_filer, X's annual report is from Compustat Global and firm G (id 12, a US
-    security) reports only to Compustat Global, so the US rule has nothing for G.
+    security, in CRSP only with g_crsp) reports only to Compustat Global, so the US rule has
+    nothing for G.
     """
     interim = paths.interim_dir
     months = pl.date_range(date(1998, 1, 31), date(2001, 12, 31), "1mo", eager=True).dt.month_end()
@@ -264,13 +267,15 @@ def _stage_distress(paths: DataPaths, with_deu_listing: bool, global_filer: bool
             ret = 0.01 * ((k + i) % 7 - 3)
             msf_rows.append(
                 {"id": sid, "gvkey": gvkey, "excntry": "USA", "eom": m, "me": 100.0 + 50 * k,
-                 "prc": 10.0 + k, "ret": ret, "ret_lag_dif": 1, **FLAGS}
+                 "prc": 10.0 + k, "ret": ret, "ret_lag_dif": 1, **FLAGS,
+                 "source_crsp": int(gvkey != "G" or g_crsp)}
             )  # fmt: skip
             dsf_rows.append({"id": sid, "eom": m, "ret": ret, **FLAGS})
             if gvkey == "X" and with_deu_listing:
                 msf_rows.append(
                     {"id": 101, "gvkey": "X", "excntry": "DEU", "eom": m, "me": 20.0,
-                     "prc": 5.0, "ret": ret, "ret_lag_dif": 1, **FLAGS, "primary_sec": 0}
+                     "prc": 5.0, "ret": ret, "ret_lag_dif": 1, **FLAGS, "primary_sec": 0,
+                     "source_crsp": 0}
                 )  # fmt: skip
     pl.DataFrame(msf_rows).write_parquet(interim / "world_msf.parquet")
     pl.DataFrame(dsf_rows).write_parquet(interim / "world_dsf.parquet")
@@ -326,9 +331,9 @@ def _stage_distress(paths: DataPaths, with_deu_listing: bool, global_filer: bool
 
 
 def _run_distress(
-    paths: DataPaths, with_deu_listing: bool, global_filer: bool = False
+    paths: DataPaths, with_deu_listing: bool, global_filer: bool = False, g_crsp: bool = False
 ) -> pl.DataFrame:
-    _stage_distress(paths, with_deu_listing, global_filer)
+    _stage_distress(paths, with_deu_listing, global_filer, g_crsp)
     af.chs_distress(paths)
     return pl.read_parquet(paths.interim_dir / "distress.parquet")
 
@@ -342,6 +347,12 @@ class TestChsDistress:
         # G has no Compustat NA quarterly report, so the US rule gives nothing; it falls back.
         assert g.height == 1
         assert g["distress_id"][0] == 12
+
+    def test_crsp_security_of_a_global_filer_does_not_fall_back(
+        self, test_paths: DataPaths
+    ) -> None:
+        out = _run_distress(test_paths, with_deu_listing=False, global_filer=True, g_crsp=True)
+        assert out.filter(pl.col("id") == 12).is_empty()
 
     def test_existing_us_score_is_not_replaced_by_the_fallback(self, test_paths: DataPaths) -> None:
         out = _run_distress(test_paths, with_deu_listing=False, global_filer=True)

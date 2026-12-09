@@ -7173,9 +7173,10 @@ def _announcement_windows(
         Announcement timing for reports [gvkey, datadate, public_date, source, quarterly,
         *values] under both rules (Stambaugh and Yuan's timing, as HXZ's Roe): the months each report sorts,
         with a flag for months past its staleness cap. us marks the US rule, which a US
-        security-month takes (a caller may fall back to the ex-US rule where the US rule has
-        no value and the firm's ex-US-rule report in force is from Compustat Global, i.e. it
-        files outside North America); every other security-month takes the ex-US rule. eom is the month whose return the report sorts.
+        security-month takes (a caller may fall back to the ex-US rule for a US security
+        without CRSP data where the US rule has no value and the firm's ex-US-rule report in
+        force is from Compustat Global, i.e. it files outside North America); every other
+        security-month takes the ex-US rule. eom is the month whose return the report sorts.
     Steps:
         1) Reports with at least one value, once per rule: the US rule keeps the Compustat
            North America quarterly reports only, the ex-US rule all reports. Per (gvkey,
@@ -7409,9 +7410,9 @@ def chs_distress(paths: DataPaths) -> None:
     Description:
         Campbell, Hilscher and Szilagyi (2008) distress score as Stambaugh and Yuan (2017)
         compute it, per security-month: the firm's accounting inputs on announcement timing
-        under the rule of the security's country (US or not; a US security without a
-        US-rule score whose firm's report in force is from Compustat Global takes the ex-US
-        score), its primary security's market data.
+        under the rule of the security's country (US or not; a US security without CRSP data
+        and without a US-rule score whose firm's report in force is from Compustat Global
+        takes the ex-US score), its primary security's market data.
     Steps:
         1) Market inputs per (gvkey, eom) from the firm's primary security against the S&P 500
            (CRSP msp500; _distress_market_panel), SIGMA from its daily returns
@@ -7424,9 +7425,9 @@ def chs_distress(paths: DataPaths) -> None:
            fill and lag (_distress_inputs); winsorize and score (_distress_score); drop the
            months past the report's staleness cap.
         4) Each world_msf security-month takes the score of its gvkey under its own rule; a
-           US security-month without a US-rule score whose firm's ex-US-rule report in force
-           is from Compustat Global (the firm files outside North America) takes the ex-US
-           score.
+           US security-month without CRSP data and without a US-rule score whose firm's
+           ex-US-rule report in force is from Compustat Global (the firm files outside North
+           America) takes the ex-US score.
     Output:
         interim/distress.parquet [id, eom, distress, distress_datadate, distress_id]: the
         report in force and the security whose market data the score uses.
@@ -7487,10 +7488,12 @@ def chs_distress(paths: DataPaths) -> None:
     out = ["distress", "distress_datadate", "distress_id"]
     by_rule = score.lazy().select("gvkey", "us", "eom", *out)
     take_ex_us = ~pl.col("us") | (
-        pl.col("distress").is_null() & pl.col("__global").fill_null(False)
+        pl.col("distress").is_null()
+        & pl.col("__global").fill_null(False)
+        & (pl.col("source_crsp") == 0)
     )
     (
-        msf.select("id", "eom", gvkey, us=is_us)
+        msf.select("id", "eom", "source_crsp", gvkey, us=is_us)
         .join(files_global.lazy(), on=["gvkey", "eom"], how="left")
         .join(by_rule.filter("us").drop("us"), on=["gvkey", "eom"], how="left")
         .join(
