@@ -15098,10 +15098,10 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
            calendar quarter after its first month. A quarter needs a previous one less than
            SY_ROA_MAX_QTR_GAP_M months earlier and total assets (nonzero) in the quarter three
            months before; of overlapping quarters the latest datadate wins.
-        2) Ex US: niq_at times SY_ROA_QTR_SCALE on announcement windows
-           (_sy_announcement_windows), stale months dropped; where no quarterly value is
-           live, JKP's annual ni_atl1 in months SY_LAG_M + 1 to SY_LAG_M + 12 after its
-           period end, the latest report winning.
+        2) Ex US: quarterly niq_at times SY_ROA_QTR_SCALE and annual ni_atl1 on the same
+           announcement windows (_sy_announcement_windows), so the most recently announced
+           report is in force and, for the same period end, the quarterly one; stale
+           months dropped.
     Output:
         LazyFrame [id, eom, ROA].
     """
@@ -15180,9 +15180,8 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
         .unique(["id", "eom"], keep="first", maintain_order=True)
         .drop("datadate")
     )
-    quarterly = (
-        _sy_announcement_windows(
-            paths,
+    reports = pl.concat(
+        [
             niq.select(
                 "gvkey",
                 "datadate",
@@ -15190,37 +15189,25 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
                 quarterly=pl.lit(True),
                 roa=pl.col("niq_at_qitem") * SY_ROA_QTR_SCALE,
             ),
-            ["roa"],
-        )
-        .filter(~pl.col("stale"))
-        .drop("stale")
+            pl.scan_parquet(paths.interim_dir / "achars_world.parquet").select(
+                pl.col("gvkey").cast(pl.Utf8),
+                "datadate",
+                "public_date",
+                quarterly=pl.lit(False),
+                roa=pl.col("ni_atl1"),
+            ),
+        ]
     )
-    annual = (
-        pl.scan_parquet(paths.interim_dir / "achars_world.parquet")
-        .filter(pl.col("ni_atl1").is_not_null())
-        .select(pl.col("gvkey").cast(pl.Utf8), "datadate", "ni_atl1")
-        .unique(["gvkey", "datadate"])
-        .with_columns(lag=pl.int_ranges(SY_LAG_M + 1, SY_LAG_M + 13))
-        .explode("lag")
-        .with_columns(
-            eom=pl.col("datadate").dt.offset_by(pl.format("{}mo", pl.col("lag"))).dt.month_end()
-        )
-        .sort(["gvkey", "eom", "datadate"], descending=[False, False, True])
-        .unique(["gvkey", "eom"], keep="first", maintain_order=True)
-        .select("gvkey", "eom", "ni_atl1")
-    )
+    exus = _sy_announcement_windows(paths, reports, ["roa"]).filter(~pl.col("stale")).drop("stale")
     return (
         rows.lazy()
         .select("id", "gvkey", "excntry", "eom")
         .join(us, on=["id", "eom"], how="left")
-        .join(quarterly, on=["gvkey", "eom"], how="left")
-        .join(annual, on=["gvkey", "eom"], how="left")
+        .join(exus, on=["gvkey", "eom"], how="left")
         .select(
             "id",
             "eom",
-            ROA=pl.when(pl.col("excntry") == US_EXCNTRY)
-            .then("us_roa")
-            .otherwise(pl.coalesce("roa", "ni_atl1")),
+            ROA=pl.when(pl.col("excntry") == US_EXCNTRY).then("us_roa").otherwise("roa"),
         )
         .filter(pl.col("ROA").is_not_null())
     )
