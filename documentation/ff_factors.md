@@ -61,6 +61,11 @@ as it does in main.py.
   December t-1 row, with no fallback to earlier months, so a stock halted over
   June or December leaves that year's sorts. The B/M, OP and INV sorts also need
   the stock in the universe in December t-1.
+- **Characteristics outside the universe:** BE, OP, INV, December ME and B/M are
+  computed for every company or security in world_msf, in the universe or not
+  (`compute_ff_annual_characteristics`). Outside the universe that December, Dec
+  ME comes from world_msf (a US company's me_company, else the security's me);
+  these stocks have the characteristics but don't enter the sorts.
 - **Size median, every country:** one per country and date, shared by the B/M,
   OP and INV sorts, over every breakpoint-pool stock with ME > 0, whatever its
   sort eligibility (`compute_ff_breakpoints`).
