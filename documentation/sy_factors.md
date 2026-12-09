@@ -194,8 +194,11 @@ aux_functions.py:
   calendar month, so a stock returning after a gap waits a month.
 - **Minimums, ex US:** at least 10 sample values for an anomaly's percentiles
   and at least 3 stocks with a return in a portfolio, against SY's 30 and 10.
-- **Size breakpoint, ex US:** the median of all stocks in the ranking sample
-  with a score, where the US uses NYSE stocks.
+- **Size breakpoint, ex US:** the median of the stocks in the portfolio sample
+  with a score that were small, large or mega caps (JKP's `size_grp`) at the end
+  of the previous month (`SY_EXUS_SIZE_POOL_GRPS`), as the Fama-French factors'
+  breakpoint pool outside the US; the US uses NYSE stocks. A country-month without
+  such a stock has no size breakpoint and no factors.
 - **Annual anomalies outside US CRSP:** ex US and for US securities from
   Compustat, the link and timing are the US CRSP ones, but SY's screens on
   report items do not apply: the values are JKP's, with its fallbacks for
@@ -265,6 +268,7 @@ we chose it.
 | `SY_START_FACTOR` | 1963-01-01 | SY | First factor month |
 | `SY_US_MIN_PRC` | 5.0 | SY | US stocks priced at $5 or less at t-1 are not in the ranking sample |
 | `SY_EXUS_EXCLUDED_SIZE_GRP` | nano | Ours | Ex US, nano caps at t-1 are not in the ranking sample |
+| `SY_EXUS_SIZE_POOL_GRPS` | small, large, mega | Ours | Ex-US size-median pool at t-1, as the Fama-French factors |
 | `SY_DAILY_MAX_GAP_DAYS` | 5 | Ours | Longest span of an ex-US daily return, as in the Fama-French factors |
 | `SY_LAG_M` | 4 | SY | An annual report sorts months 5 to 16 after its period end |
 | `SY_RDQ_FALLBACK_M` | 3 | SY | A report without an announcement date counts as announced at the end of the 3rd month after its period end |

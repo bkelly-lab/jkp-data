@@ -94,6 +94,7 @@ from .config import (
     SY_DAILY_MAX_GAP_DAYS,
     SY_DISTRESS_MIN_SEC_MONTHS,
     SY_EXUS_EXCLUDED_SIZE_GRP,
+    SY_EXUS_SIZE_POOL_GRPS,
     SY_EXUS_START,
     SY_LAG_M,
     SY_MGMT_ANOMALIES,
@@ -15750,7 +15751,8 @@ def assign_sy_portfolios(scores: pl.DataFrame, panel: pl.DataFrame) -> pl.DataFr
     Description:
         SY's 2x3 sorts of the ranking sample, per leg and country-month: size split at the
         median mktcap (US: of stocks on NYSE at the end of the previous month, when mktcap
-        is measured; ex US: of all stocks), score split at the 20th
+        is measured; ex US: of the small, large and mega caps at that month end, FF's pool),
+        score split at the 20th
         and 80th percentiles (port_var 1 = low score = underpriced). Breakpoints are
         discrete quantiles (country_breakpoints, QUANTILE_DISC). SMB holds the stocks
         neutral (port_var 2) in both legs with the same size group.
@@ -15764,7 +15766,7 @@ def assign_sy_portfolios(scores: pl.DataFrame, panel: pl.DataFrame) -> pl.DataFr
         [id, excntry, eom, mktcap, leg ("mgmt" | "perf" | "smb"), port_size, port_var]
         (port_var 2 for "smb"; port_size null where the month has no size median).
         Inputs: scores from compute_sy_scores (dated the month before eom); panel [id, eom,
-        sample, mktcap, lag_nyse].
+        sample, mktcap, lag_nyse, lag_size_grp].
     """
     group = ["excntry", "eom", "leg"]
     legs = (
@@ -15773,21 +15775,27 @@ def assign_sy_portfolios(scores: pl.DataFrame, panel: pl.DataFrame) -> pl.DataFr
         .join(
             panel.lazy()
             .filter("sample")
-            .select("id", "eom", "mktcap", nyse=pl.col("lag_nyse").fill_null(False)),
+            .select(
+                "id", "eom", "mktcap", "lag_size_grp", nyse=pl.col("lag_nyse").fill_null(False)
+            ),
             on=["id", "eom"],
         )
         .unpivot(
             ["mispricing_mgmt", "mispricing_perf"],
-            index=["id", "excntry", "eom", "mktcap", "nyse"],
+            index=["id", "excntry", "eom", "mktcap", "nyse", "lag_size_grp"],
             variable_name="leg",
             value_name="score",
         )
         .filter(pl.col("score").is_not_null())
         .with_columns(pl.col("leg").str.strip_prefix("mispricing_"))
     )
-    size_pool = (pl.col("nyse") | (pl.col("excntry") != US_EXCNTRY)) & pl.col(
-        "mktcap"
-    ).is_not_null()
+    size_pool = (
+        pl.when(pl.col("excntry") == US_EXCNTRY)
+        .then(pl.col("nyse"))
+        .otherwise(pl.col("lag_size_grp").is_in(SY_EXUS_SIZE_POOL_GRPS))
+        .fill_null(False)
+        & pl.col("mktcap").is_not_null()
+    )
     breaks = country_breakpoints(
         legs, [("score", SY_SCORE_LOW_Q, "v20"), ("score", SY_SCORE_HIGH_Q, "v80")],
         group_keys=group, pool=pl.lit(True), min_stocks=1,

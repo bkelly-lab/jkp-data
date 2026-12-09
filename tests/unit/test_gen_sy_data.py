@@ -233,6 +233,7 @@ def _scores(rows: list[tuple]) -> tuple[pl.DataFrame, pl.DataFrame]:
             "sample": [r[6] for r in rows],
             "mktcap": [float(r[4]) for r in rows],
             "lag_nyse": [r[5] for r in rows],
+            "lag_size_grp": ["small"] * len(rows),
         }
     )
     return scores, panel
@@ -256,6 +257,16 @@ class TestAssignPortfolios:
         assert smb["port_var"].to_list() == [2] * 4
         assert smb["port_size"].to_list() == [1, 2, 2, 2]
         assert out.columns == ["id", "excntry", "eom", "mktcap", "leg", "port_size", "port_var"]
+
+    def test_exus_size_median_uses_small_large_and_mega_caps(self) -> None:
+        # mktcap 10 * id; ids 1-4 were micro caps, so the pool is mktcap 50..100 and its
+        # median the 3rd smallest, 70: ids 1-6 are small, 7-10 big.
+        scores, panel = _scores([(i, XX, i, i, 10 * i, False, True) for i in range(1, 11)])
+        panel = panel.with_columns(
+            lag_size_grp=pl.when(pl.col("id") <= 4).then(pl.lit("micro")).otherwise(pl.lit("small"))
+        )
+        mgmt = assign_sy_portfolios(scores, panel).filter(pl.col("leg") == "mgmt").sort("id")
+        assert mgmt["port_size"].to_list() == [1] * 6 + [2] * 4
 
     def test_us_size_median_uses_nyse_stocks_only(self) -> None:
         # NYSE mktcaps 100..400: median = 2nd smallest = 200. Non-NYSE stocks are placed

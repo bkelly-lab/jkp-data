@@ -531,6 +531,9 @@ SY_START_FACTOR = date(1963, 1, 1)
 # SY: the US sample excludes stocks priced at $5 or less at t-1. Ours: ex US, nano caps at t-1.
 SY_US_MIN_PRC = 5.0
 SY_EXUS_EXCLUDED_SIZE_GRP = "nano"
+# Ex US, the size median is taken over these size groups at the end of the previous
+# month, as the Fama-French breakpoint pool outside the US (load_ff_universe bp_pool).
+SY_EXUS_SIZE_POOL_GRPS = ["small", "large", "mega"]
 # Ours, as FF: an ex-US daily return may span at most 5 calendar days.
 SY_DAILY_MAX_GAP_DAYS = 5
 # SY: an annual report sorts months SY_LAG_M + 1 to SY_LAG_M + 12 after its period end.
