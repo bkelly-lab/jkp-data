@@ -15397,7 +15397,7 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
     Steps:
         1) US: SY's quarterly rows per security from comp_fundq (standard NA filter), linked
            to the securities that carry its gvkey in world_msf in the month of datadate. One row per fiscal quarter (latest
-           datadate), then per datadate (earliest fiscal quarter). Announcement month: rdq if
+           datadate, then latest rdq, as HXZ), then per datadate (earliest fiscal quarter). Announcement month: rdq if
            after datadate, else datadate plus SY_RDQ_FALLBACK_M months; the value is live
            from the next month until the next quarter's first month, the last quarter until
            the month before the end of the calendar quarter after its first month. A quarter needs a previous one less than
@@ -15443,7 +15443,7 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
             how="left",
         )
         .filter(pl.col("linked"))
-        .sort("id", "fyearq", "fqtr", "datadate")
+        .sort("id", "fyearq", "fqtr", "datadate", "rdq", nulls_last=False)
         .unique(["id", "fyearq", "fqtr"], keep="last", maintain_order=True)
         .sort("id", "datadate", "fyearq", "fqtr")
         .unique(["id", "datadate"], keep="first", maintain_order=True)
