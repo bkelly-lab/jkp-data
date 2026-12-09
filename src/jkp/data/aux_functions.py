@@ -15190,7 +15190,8 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
            report with a value is in force and, for the same period end, the quarterly one; stale
            months dropped. A security takes the report in force for the gvkey on its row
            that month, if it carried that gvkey in the month of the report's period end
-           (as DISTRESS). A US security without a step 1 value whose firm's report in force
+           (as DISTRESS). A US security without CRSP data and without a step 1 value whose
+           firm's report in force
            under this rule is from Compustat Global (the firm files outside North America)
            takes this ROA divided by SY_ROA_QTR_SCALE, to the US quarterly scale, as for
            distress.
@@ -15309,7 +15310,7 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
     )
     return (
         rows.lazy()
-        .select("id", "gvkey", "excntry", "eom")
+        .select("id", "gvkey", "excntry", "source_crsp", "eom")
         .join(us, on=["id", "eom"], how="left")
         .join(exus, on=["id", "eom"], how="left")
         .join(
@@ -15324,7 +15325,9 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
             .then(
                 pl.coalesce(
                     "us_roa",
-                    pl.when(pl.col("files_global")).then(pl.col("roa") / SY_ROA_QTR_SCALE),
+                    pl.when(pl.col("files_global") & (pl.col("source_crsp") == 0)).then(
+                        pl.col("roa") / SY_ROA_QTR_SCALE
+                    ),
                 )
             )
             .otherwise("roa"),

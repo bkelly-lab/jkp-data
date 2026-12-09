@@ -733,6 +733,8 @@ def _roa_inputs(
 
 
 def _roa(paths: DataPaths, rows: pl.DataFrame) -> dict[tuple[int, date], float]:
+    if "source_crsp" not in rows.columns:
+        rows = rows.with_columns(source_crsp=pl.lit(0))
     out = compute_sy_roa(paths, rows).collect()
     assert out.select("id", "eom").is_unique().all(), "duplicate (id, eom)"
     return {(i, e): r for i, e, r in out.iter_rows()}
