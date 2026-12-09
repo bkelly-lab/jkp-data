@@ -2,7 +2,7 @@
 
 Covers the frame-in/frame-out stages: ``build_sy_panel``, ``compute_sy_percentiles``,
 ``compute_sy_scores``, ``assign_sy_portfolios``, ``compute_sy_factor_returns`` and
-``_sy_next_quarter_end``. Inputs are small hand-built frames with hand-checked expected values.
+``compute_sy_market_anomalies``. Inputs are small hand-built frames with hand-checked expected values.
 ``load_sy_universe`` is not covered. The announcement-window, ROA and annual/market/announced
 anomaly stages are tested on small parquet inputs written to the ``test_paths`` directories.
 """
@@ -14,18 +14,16 @@ from datetime import date
 import duckdb
 import polars as pl
 import pytest
-from polars.testing import assert_frame_equal
 
 from jkp.data import aux_functions as af
 from jkp.data.aux_functions import (
     _announcement_windows,
-    _sy_market_anomalies,
-    _sy_next_quarter_end,
     assign_sy_portfolios,
     build_sy_panel,
     compute_sy_announced_anomalies,
     compute_sy_annual_anomalies,
     compute_sy_factor_returns,
+    compute_sy_market_anomalies,
     compute_sy_percentiles,
     compute_sy_roa,
     compute_sy_scores,
@@ -469,29 +467,6 @@ class TestBuildPanel:
         out = build_sy_panel(u).filter(pl.col("eom") == feb).sort("id")
         assert out["sample"].to_list() == [False, True, False, False]
         assert out["lag_size_grp"].to_list() == ["nano", "small", "small", "small"]
-
-
-def test_next_quarter_end() -> None:
-    days = [
-        date(2020, 2, 15),
-        date(2020, 3, 31),
-        date(2020, 4, 1),
-        date(2020, 11, 30),
-        date(2020, 12, 31),
-    ]
-    out = pl.DataFrame({"d": days}).select(q=_sy_next_quarter_end("d"))
-    expected = pl.DataFrame(
-        {
-            "q": [
-                date(2020, 6, 30),
-                date(2020, 6, 30),
-                date(2020, 9, 30),
-                date(2021, 3, 31),
-                date(2021, 3, 31),
-            ]
-        }
-    )
-    assert_frame_equal(out, expected)
 
 
 # ---------------------------------------------------------------------------
@@ -975,10 +950,9 @@ class TestSyMarketAnomalies:
             orient="row",
         ).lazy()
         out = (
-            _sy_market_anomalies(test_paths, universe)
+            compute_sy_market_anomalies(test_paths, universe)
             .filter(pl.col("eom") == D(2000, 12, 31))
             .sort("id")
-            .collect()
         )
         # US CRSP without the full window (id 1): null. Full window (id 2), US Compustat
         # (id 4) and ex US (id 3): JKP's ret_12_1 at t-1.
