@@ -6510,7 +6510,8 @@ def add_profit_scaled_by_lagged_vars(df):
         Profitability scaled by prior-period assets/equity (lag-12).
 
     Steps:
-        1) Compute op_atl1, gp_atl1, ope_bel1, cop_atl1 using safe_div mode 4 (lagged den>0).
+        1) Compute op_atl1, gp_atl1, ope_bel1, cop_atl1, ni_atl1 using safe_div mode 4 (lagged
+           den>0).
 
     Output:
         DataFrame with lag-scaled profitability ratios.
