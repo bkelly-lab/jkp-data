@@ -571,34 +571,11 @@ def _reports(rows: list[tuple]) -> pl.LazyFrame:
 class TestAnnouncementWindows:
     Q1 = D(2000, 3, 31)
 
-    def _first_month(self, paths: DataPaths, reports: list[tuple]) -> date:
+    def _first_month(self, paths: DataPaths, reports: list[tuple], us: bool = False) -> date:
         out = _sy_announcement_windows(paths, _reports(reports), ["val"]).collect()
-        return out["eom"].min()
+        return out.filter(pl.col("us") == us)["eom"].min()
 
-    @pytest.mark.parametrize(
-        ("common", "exch_main", "first_month"),
-        [
-            pytest.param(1, 1, D(2000, 6, 30), id="common_main_is_us"),
-            pytest.param(0, 1, D(2000, 5, 31), id="not_common_is_not_us"),
-            pytest.param(1, 0, D(2000, 5, 31), id="not_main_exchange_is_not_us"),
-        ],
-    )
-    def test_us_firm_needs_a_us_common_share_on_a_main_exchange(
-        self, test_paths: DataPaths, common: int, exch_main: int, first_month: date
-    ) -> None:
-        # Two securities carry G1 in the report month; the non-US one is a common main share.
-        msf = [("G1", self.Q1, XX, 1, 1), ("G1", self.Q1, USA, common, exch_main)]
-        _windows_inputs(
-            test_paths,
-            msf,
-            rdq=[("G1", self.Q1, D(2000, 5, 10))],
-            ann=[("G1", self.Q1, D(2000, 4, 15))],
-        )
-        # US: NA rdq (May) wins over the shared announcement date (April), which a non-US
-        # firm uses.
-        assert self._first_month(test_paths, [("G1", self.Q1, True)]) == first_month
-
-    def test_us_firm_uses_only_na_quarterly_reports_and_na_rdq(self, test_paths: DataPaths) -> None:
+    def test_us_rule_uses_only_na_quarterly_reports_and_na_rdq(self, test_paths: DataPaths) -> None:
         _windows_inputs(
             test_paths,
             [("G1", self.Q1, USA), ("G1", D(2000, 6, 30), USA)],
@@ -612,18 +589,22 @@ class TestAnnouncementWindows:
             ("G1", D(2000, 6, 30), True, "NA"),
         ]
         out = _sy_announcement_windows(test_paths, _reports(reports), ["val"]).collect()
+        out = out.filter(pl.col("us"))
         assert out["datadate"].unique().to_list() == [D(2000, 6, 30)]
         # With the March NA quarterly report present, its NA rdq (May) is the announcement,
         # so it sorts from June (not April, the shared announcement date).
         reports = [("G1", self.Q1, True, "NA"), ("G1", D(2000, 6, 30), True, "NA")]
         out = _sy_announcement_windows(test_paths, _reports(reports), ["val"]).collect()
+        out = out.filter(pl.col("us"))
         assert out.filter(pl.col("datadate") == self.Q1)["eom"].min() == D(2000, 6, 30)
 
     def test_last_report_is_held_until_its_staleness_cap(self, test_paths: DataPaths) -> None:
         _windows_inputs(test_paths, [("G1", self.Q1, XX)])
-        out = _sy_announcement_windows(
-            test_paths, _reports([("G1", self.Q1, True)]), ["val"]
-        ).collect()
+        out = (
+            _sy_announcement_windows(test_paths, _reports([("G1", self.Q1, True)]), ["val"])
+            .filter(~pl.col("us"))
+            .collect()
+        )
         # Fallback announcement (July) starts the window; a quarterly first report is held to
         # datadate + 3 + SY_STALE_EXTRA_M months (September) and not produced after that.
         assert out["eom"].sort().to_list() == _month_ends(
@@ -631,21 +612,32 @@ class TestAnnouncementWindows:
         )
         assert not out["stale"].any()
 
-    def test_firm_before_its_first_world_msf_month_takes_the_first_months_country(
-        self, test_paths: DataPaths
-    ) -> None:
+    def test_both_rules_are_produced_and_differ(self, test_paths: DataPaths) -> None:
         _windows_inputs(
             test_paths,
-            [("G1", D(2000, 6, 30), USA), ("G2", D(2000, 6, 30), XX), ("G2", D(2000, 7, 31), USA)],
+            [("G1", self.Q1, USA)],
             rdq=[("G1", self.Q1, D(2000, 5, 10))],
+            ann=[("G1", self.Q1, D(2000, 4, 15))],
         )
-        # G1: first month is US -> its rdq is used (June), not the fallback (July).
-        assert self._first_month(test_paths, [("G1", self.Q1, True)]) == D(2000, 6, 30)
-        # Annual report: dropped for G1 (US), kept for G2 (first month non-US, later US).
-        out = _sy_announcement_windows(
-            test_paths, _reports([("G1", self.Q1, False), ("G2", self.Q1, False)]), ["val"]
-        ).collect()
-        assert out["gvkey"].unique().to_list() == ["G2"]
+        reports = [
+            ("G1", self.Q1, True, "GLOBAL"),
+            ("G1", self.Q1, False, "NA"),
+            ("G1", D(2000, 6, 30), True, "NA"),
+        ]
+        out = _sy_announcement_windows(test_paths, _reports(reports), ["val"]).collect()
+        assert set(out["us"].to_list()) == {True, False}
+        # US rule: GLOBAL quarterly and annual reports are ignored.
+        us = out.filter(pl.col("us"))
+        assert us["datadate"].unique().to_list() == [D(2000, 6, 30)]
+        # Ex-US rule: the March quarterly (GLOBAL) report is kept, announced April 15.
+        exus = out.filter(~pl.col("us"))
+        assert exus["datadate"].min() == self.Q1
+        assert exus.filter(pl.col("datadate") == self.Q1)["eom"].min() == D(2000, 5, 31)
+        # Same firm and report with an NA quarterly report: NA rdq (May) -> June vs April -> May.
+        reports = [("G1", self.Q1, True, "NA"), ("G1", D(2000, 6, 30), True, "NA")]
+        out = _sy_announcement_windows(test_paths, _reports(reports), ["val"]).collect()
+        first = out.filter(pl.col("datadate") == self.Q1).group_by("us").agg(pl.col("eom").min())
+        assert dict(first.iter_rows()) == {True: D(2000, 6, 30), False: D(2000, 5, 31)}
 
     @pytest.mark.parametrize(
         ("announced", "first_month"),
@@ -669,6 +661,7 @@ class TestAnnouncementWindows:
         # A later report keeps this one from being the last (which is held only to its cap).
         reports = [("G1", self.Q1, True), ("G1", D(2001, 3, 31), True)]
         out = _sy_announcement_windows(test_paths, _reports(reports), ["val"]).collect()
+        out = out.filter(~pl.col("us"))
         assert out.filter(pl.col("datadate") == self.Q1)["eom"].min() == first_month
 
     def test_exus_without_any_date_uses_fallback_months(self, test_paths: DataPaths) -> None:
