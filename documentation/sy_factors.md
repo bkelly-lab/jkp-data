@@ -141,17 +141,20 @@ aux_functions.py:
   previous quarter less than 6 months earlier (`SY_ROA_MAX_QTR_GAP_M`) and
   nonzero total assets in the quarter three months before. Where quarters
   overlap, the one with the latest period end wins.
-- **DISTRESS:** the Campbell, Hilscher and Szilagyi (2008) failure score as
-  JKP's `chs_distress` computes it (S&P 500 market inputs, daily volatility,
-  fills and winsorization within each country and month), with its four
-  accounting inputs (net income, total liabilities and cash over the market
-  value of total assets, and market-to-book) on the announcement timing above.
-  The firm's score reaches a security only if the security carried the firm's
-  gvkey in the period-end month of the report in force, as for ROA and the
-  annual anomalies.
-  The timing rule is the one of the country of the security whose market data
-  the score uses: the US rule (Compustat North America quarterly reports and
-  their rdq) when it is a US listing, the ex-US rule otherwise. The stock needs
+- **DISTRESS:** JKP's published `distress` characteristic, the Campbell,
+  Hilscher and Szilagyi (2008) failure score (S&P 500 market inputs, daily
+  volatility, fills and winsorization within each country and month), whose
+  four accounting inputs (net income, total liabilities and cash over the
+  market value of total assets, and market-to-book) are on the announcement
+  timing above. The market inputs are those of the firm's primary security.
+  Each security takes the score under the rule of its own country: the US rule
+  (Compustat North America quarterly reports and their rdq) for a US listing,
+  the ex-US rule otherwise, so a firm listed in and outside the US has two
+  scores. The country means and winsorization bounds use one row per firm,
+  under the rule of its primary security's country.
+  A security uses the score only if it carried the firm's gvkey in the
+  period-end month of the report in force, as for ROA and the annual
+  anomalies. The stock needs
   12 months of history (`SY_DISTRESS_MIN_SEC_MONTHS`), the months its excess
   returns average over.
   In a month in which the stock is in the universe, the history is the run of
@@ -207,6 +210,15 @@ aux_functions.py:
   gvkey in the month of the report's period end, as for DISTRESS. The factor 4 puts quarterly values on the annual scale.
 - **DISTRESS, ex US:** annual reports fill in where they are fresher than the
   quarterly one or there is no quarterly report.
+- **US securities of Compustat Global filers:** a US security without CRSP data
+  (an ADR or OTC line from Compustat) whose firm files outside North America
+  has no Compustat North America quarterly report, so the US rule gives it no
+  DISTRESS or ROA. Where the US rule gives no value and the firm's report in
+  force under the ex-US rule is from Compustat Global, the security takes the
+  ex-US value: the firm's ex-US-rule DISTRESS, and the ex-US ROA divided by 4
+  (`SY_ROA_QTR_SCALE`) to the US quarterly scale. A US value that exists is
+  never replaced, and CRSP securities always keep the US rule, so the US
+  factors are unaffected.
 - **Stale reports:** a value read through the announcement timing is dropped
   once more than the firm's reporting interval plus 3 months
   (`REPORT_STALE_EXTRA_MONTHS`) have passed since the period end. The reporting interval
