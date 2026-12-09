@@ -194,7 +194,9 @@ aux_functions.py:
   period end.
 - **ROA, ex US:** quarterly `niq_at` times 4 (`SY_ROA_QTR_SCALE`) and annual
   `ni_atl1` share the announcement windows: the most recently announced report
-  is in force, and for the same period end the quarterly one. A report reaches
+  with a value is in force (a report without one, such as a half-year report or
+  a Japanese Q1 to Q3 report with no quarterly net income, leaves the previous
+  value in place), and for the same period end the quarterly one. A report reaches
   the securities that carry its gvkey in the month of its period end; a
   security reached by two firms' reports in one month keeps the later period
   end. The factor 4 puts quarterly values on the annual scale.

@@ -15101,7 +15101,7 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
            months before; of overlapping quarters the latest datadate wins.
         2) Ex US: quarterly niq_at times SY_ROA_QTR_SCALE and annual ni_atl1 on the same
            announcement windows (_sy_announcement_windows), so the most recently announced
-           report is in force and, for the same period end, the quarterly one; stale
+           report with a value is in force and, for the same period end, the quarterly one; stale
            months dropped. A report reaches the securities that carry its gvkey in the
            month of its period end, as in the US; a security reached by two firms' reports
            in one month keeps the later period end.
@@ -15202,7 +15202,7 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
         ]
     )
     exus = (
-        _sy_announcement_windows(paths, reports, ["roa"])
+        _sy_announcement_windows(paths, reports.filter(pl.col("roa").is_not_null()), ["roa"])
         .filter(~pl.col("stale"))
         .join(
             rows.lazy()
