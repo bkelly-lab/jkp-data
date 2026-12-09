@@ -15067,7 +15067,9 @@ def compute_sy_distress(paths: DataPaths, rows: pl.DataFrame) -> pl.DataFrame:
     )
     return (
         _distress_score(
-            _distress_inputs(market.join(acc.drop("stale"), on=["gvkey", "eom"], how="left"), sigma)
+            _distress_inputs(
+                market.join(acc.drop("stale", "datadate"), on=["gvkey", "eom"], how="left"), sigma
+            )
         )
         .join(acc.filter("stale").select("gvkey", "eom"), on=["gvkey", "eom"], how="anti")
         .join(
@@ -15090,8 +15092,7 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
         after the quarter's announcement until the next one.
     Steps:
         1) US: SY's quarterly rows per security from comp_fundq (standard NA filter), linked
-           to the security through its gvkey in world_msf (CRSP securities in the month of
-           datadate, Compustat securities in any month). One row per fiscal quarter (latest
+           to the securities that carry its gvkey in world_msf in the month of datadate. One row per fiscal quarter (latest
            datadate), then per datadate (earliest fiscal quarter). Announcement month: rdq,
            else datadate plus SY_RDQ_FALLBACK_M months; the value is live from the next month
            until the next quarter's first month, the last quarter until the end of the
@@ -15101,7 +15102,8 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
         2) Ex US: quarterly niq_at times SY_ROA_QTR_SCALE and annual ni_atl1 on the same
            announcement windows (_sy_announcement_windows), so the most recently announced
            report is in force and, for the same period end, the quarterly one; stale
-           months dropped.
+           months dropped. A report reaches the securities that carry its gvkey in the
+           month of its period end, as in the US.
     Output:
         LazyFrame [id, eom, ROA].
     """
@@ -15124,14 +15126,14 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
         pl.scan_parquet(paths.raw_tables_dir / "comp_fundq.parquet")
         .filter(_compustat_na_filter() & pl.col("datadate").is_not_null())
         .select(pl.col("gvkey").cast(pl.Utf8), "datadate", "fyearq", "fqtr", "rdq")
-        .join(link.select("id", "gvkey", "source_crsp").unique(), on="gvkey")
+        .join(link.select("id", "gvkey").unique(), on="gvkey")
         .join(
             link.select("id", "gvkey", "eom", linked=pl.lit(True)),
             left_on=["id", "gvkey", pl.col("datadate").dt.month_end()],
             right_on=["id", "gvkey", "eom"],
             how="left",
         )
-        .filter(pl.col("linked") | (pl.col("source_crsp") == 0))
+        .filter(pl.col("linked"))
         .sort("id", "fyearq", "fqtr", "datadate")
         .unique(["id", "fyearq", "fqtr"], keep="last", maintain_order=True)
         .sort("id", "datadate", "fyearq", "fqtr")
@@ -15198,12 +15200,21 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
             ),
         ]
     )
-    exus = _sy_announcement_windows(paths, reports, ["roa"]).filter(~pl.col("stale")).drop("stale")
+    exus = (
+        _sy_announcement_windows(paths, reports, ["roa"])
+        .filter(~pl.col("stale"))
+        .join(
+            rows.lazy().select("id", "gvkey", link_eom="eom"),
+            left_on=["gvkey", pl.col("datadate").dt.month_end()],
+            right_on=["gvkey", "link_eom"],
+        )
+        .select("id", "eom", "roa")
+    )
     return (
         rows.lazy()
         .select("id", "gvkey", "excntry", "eom")
         .join(us, on=["id", "eom"], how="left")
-        .join(exus, on=["gvkey", "eom"], how="left")
+        .join(exus, on=["id", "eom"], how="left")
         .select(
             "id",
             "eom",
@@ -15237,7 +15248,7 @@ def _sy_announcement_windows(
            months after datadate, the interval being the months since the firm's previous
            report, at most 12 (first report: 3 if quarterly, 12 if annual).
     Output:
-        LazyFrame [gvkey, eom, *values, stale].
+        LazyFrame [gvkey, datadate, eom, *values, stale]; datadate is the report in force.
     """
     us_firm = (
         pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
@@ -15295,6 +15306,7 @@ def _sy_announcement_windows(
         .filter(pl.col("last") >= pl.col("start"))
         .select(
             "gvkey",
+            "datadate",
             "cap",
             *values,
             eom=pl.date_ranges(
