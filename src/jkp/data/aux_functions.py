@@ -12455,7 +12455,7 @@ def compute_dhs_issuance_characteristics(
         its report is missing or negative; for IR, that of fy = June year - 1. NS of
         zero is null, as the authors drop it. One pipeline for every country; the
         rules that differ are expressions on crsp (a US CRSP security):
-        - US, as the authors' code: a report links to the securities that carry its
+        - US CRSP securities, as the authors' code: a report links to the securities that carry its
           gvkey at its fiscal year end, one report per security and year (the
           latest), from Compustat fiscal year first_year (DHS_FIRST_YEAR), whose
           report has no NS; book equity is lagged along the security, so it may come
@@ -12464,9 +12464,13 @@ def compute_dhs_issuance_characteristics(
           the authors also require the security's report of fy = June year,
           usually filed the next spring, which drops firms that disappear in
           between (look-ahead).
-        - Elsewhere: a report links to the security that carries its gvkey in the
-          June after its fiscal year, from the June of first_year; book equity is
-          lagged along the gvkey. A report announced after the June
+        - Other securities (outside the US, and US securities without CRSP data,
+          which get signals but are not in the DHS panel), as the Fama-French and
+          HXZ factors: a report links to the security that carries its gvkey in
+          the June after its fiscal year, from the June of first_year; a security
+          with that June row and no report through its June gvkey takes the latest
+          report of the year through the gvkey on its row in the fiscal year-end
+          month. Book equity is lagged along the gvkey. A report announced after the June
           (_report_announcements) is not known at the sort and drops before the
           latest report of the year is picked (drop_late_reports, as the
           Fama-French factors), so an earlier record of the same year that was
@@ -12474,11 +12478,12 @@ def compute_dhs_issuance_characteristics(
           that year. A report without an announcement date counts as known, as the
           June t / fiscal year t - 1 convention assumes.
     Steps:
-        1) The latest report per gvkey and fy: of every report for the US, of
-           those known at the June elsewhere.
-        2) Each report linked to its securities in world_data_prelim (at the
-           fiscal year end in the US, in the June elsewhere), one per security and
-           fy, with the previous year's book equity; NS for June fy + 1.
+        1) The latest report per gvkey and fy: of every report for CRSP
+           securities, of those known at the June for the others.
+        2) Each report linked to its securities in world_data_prelim (CRSP at the
+           fiscal year end; the others in the June, else at the fiscal year end),
+           one per security and fy, with the previous year's book
+           equity; NS for June fy + 1.
         3) IR of each June row, with the book equity of its fy - 1 report.
     Output:
         Eager [id, port_year, ns, ir], one row per security and June (port_year)
@@ -12504,8 +12509,8 @@ def compute_dhs_issuance_characteristics(
         )
 
     reports = latest_per_year(annual)
-    # the US takes every report, as the authors' code; elsewhere only those known at
-    # the June sort
+    # CRSP securities take every report, as the authors' code; the others only those
+    # known at the June sort
     records = pl.concat(
         [
             reports.with_columns(crsp=pl.lit(True)),
@@ -12517,8 +12522,6 @@ def compute_dhs_issuance_characteristics(
     securities = (
         pl.scan_parquet(interim / "world_data_prelim.parquet")
         .with_columns(crsp=pl.col("source_crsp") == 1)
-        # US rows are CRSP's; a US Compustat-only row is in neither sample
-        .filter(crsp | (pl.col("excntry") != US_EXCNTRY))
         .select(
             "crsp",
             "eom",
@@ -12538,13 +12541,29 @@ def compute_dhs_issuance_characteristics(
         .otherwise(pl.date(pl.col("fy") + 1, 6, 30))
     )
     ns = pl.col("csho_gr1").log1p()
-    linked = (
-        records.with_columns(eom=link_eom)
-        .filter(pl.when(crsp).then(fyear >= first_year).otherwise(june_year >= first_year))
+    gvkeys = securities.filter(pl.col("gvkey").is_not_null()).select("crsp", "eom", "gvkey", "id")
+    records = records.filter(
+        pl.when(crsp).then(fyear >= first_year).otherwise(pl.col("fy") + 1 >= first_year)
+    )
+    at_link_eom = records.with_columns(eom=link_eom).join(gvkeys, on=["crsp", "gvkey", "eom"])
+    # elsewhere, as the Fama-French and HXZ factors: a security with a June row and
+    # no report through its June gvkey takes one through the gvkey on its row in the
+    # fiscal year-end month (a link that ended or moved before the June)
+    at_fiscal_end = (
+        records.filter(~crsp)
+        .with_columns(eom=pl.col("datadate").dt.month_end())
+        .join(gvkeys, on=["crsp", "gvkey", "eom"])
         .join(
-            securities.filter(pl.col("gvkey").is_not_null()).select("crsp", "eom", "gvkey", "id"),
-            on=["crsp", "gvkey", "eom"],
+            securities.filter(~crsp & (pl.col("eom").dt.month() == 6)).select(
+                "id", fy=june_year - 1
+            ),
+            on=["id", "fy"],
+            how="semi",
         )
+        .join(at_link_eom, on=["id", "fy"], how="anti")
+    )
+    linked = (
+        pl.concat([at_link_eom, at_fiscal_end])
         .sort("id", "fy", "datadate", "gvkey")
         .unique(["id", "fy"], keep="last", maintain_order=True)
         .with_columns(be_security=_previous_year_be("id"))

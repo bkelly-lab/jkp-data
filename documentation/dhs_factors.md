@@ -190,7 +190,8 @@ announcement's value until that value's age limit.
   breakpoints. The size median is the Fama-French builder's, over the same
   stocks.
 - **Signals outside the US:** NS from the report of fiscal year t-1 of the
-  stock's company (gvkey); IR is `eqnpo_60m` in June without the 60-return
+  stock's company: the gvkey on the stock's June t row, as in the Fama-French
+  and HXZ sorts, else the gvkey on its row in the fiscal year-end month; IR is `eqnpo_60m` in June without the 60-return
   requirement. A report announced after June 30 of year t, the earliest
   Compustat or IBES date for its fiscal period (as for the HXZ Roe outside the
   US and the Fama-French sorts), is not known at the June t sort. An earlier

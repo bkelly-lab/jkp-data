@@ -349,6 +349,51 @@ class TestComputeDhsIssuanceCharacteristics:
         assert out.filter(pl.col("id") == 501)["ns"].is_not_null().item()
         assert out.filter(pl.col("id") == 401)["ns"].item() == pytest.approx(math.log1p(0.3))
 
+    def test_ex_us_falls_back_to_the_fiscal_year_end_gvkey(self, test_paths):
+        """Security 101 has no gvkey on its June 2020 row; it carried gvkey 100 at
+        the December 2019 year end and takes that report. Security 201's June gvkey
+        200 has a report, so its year-end gvkey 300 is not used."""
+        dec = date(2019, 12, 31)
+        _write_issuance_inputs(
+            test_paths,
+            reports=[(g, d, 2.0, ns) for g, ns in (("100", 0.1), ("200", 0.2), ("300", 0.3))
+                     for d in (date(2018, 12, 31), dec)],
+            msf=[],
+            prelim=[{"id": i, "gvkey": g, "eom": m, "excntry": "GBR", "source_crsp": 0}
+                    for i, g, m in ((101, None, _JUN), (101, "100", dec),
+                                    (201, "200", _JUN), (201, "300", dec))],
+        )  # fmt: skip
+
+        out = compute_dhs_issuance_characteristics(test_paths).sort("id")
+
+        assert out.rows() == [
+            (101, 2020, pytest.approx(math.log1p(0.1)), None),
+            (201, 2020, pytest.approx(math.log1p(0.2)), None),
+        ]
+
+    def test_late_report_reaches_only_crsp_securities_of_the_gvkey(self, test_paths):
+        """Gvkey 100 has a CRSP permno (1), a US security without CRSP data (2) and a
+        Canadian listing (3). Its December 2019 report, announced in August 2020,
+        links to the permno, as the authors' code. Securities 2 and 3 don't know it
+        at the June 2020 sort and take the March 2019 report of the same year."""
+        dec18, mar19, dec19 = date(2018, 12, 31), date(2019, 3, 31), date(2019, 12, 31)
+        _write_issuance_inputs(
+            test_paths,
+            reports=[("100", dec18, 2.0, 0.1), ("100", mar19, 2.0, 0.3), ("100", dec19, 2.0, 0.5)],
+            msf=[(1, "100", dec18), (1, "100", dec19)],
+            prelim=[{"id": i, "gvkey": "100", "eom": _JUN, "excntry": c, "source_crsp": 0}
+                    for i, c in ((2, US_EXCNTRY), (3, "CAN"))],
+            announcements=[("100", dec19, date(2020, 8, 3))],
+        )  # fmt: skip
+
+        out = compute_dhs_issuance_characteristics(test_paths).sort("id")
+
+        assert out.rows() == [
+            (1, 2020, pytest.approx(math.log1p(0.5)), None),
+            (2, 2020, pytest.approx(math.log1p(0.3)), None),
+            (3, 2020, pytest.approx(math.log1p(0.3)), None),
+        ]
+
 
 class TestAssignDhsFinPortfolios:
     """assign_dhs_fin_portfolios: the June NS x IR sort, held July to June."""
