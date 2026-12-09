@@ -367,6 +367,23 @@ class TestBalanceSheet:
         # oa_x = 30 + 54 = 84, ol_x = col_x + ncol_x = 30 + 30 = 60 -> noa_x = 24
         _check(row, {"nncoa_x": 24.0, "oa_x": 84.0, "ol_x": 60.0, "noa_x": 24.0})
 
+    def test_noai_x_adds_investments_to_noa_x(self, test_paths: DataPaths) -> None:
+        row = _one(
+            test_paths,
+            at=100.0, act=40.0, che=10.0, ivao=6.0, lct=30.0, lt=80.0, dltt=20.0,
+            ceq=50.0, dlc=0.0,
+        )  # fmt: skip
+        _check(row, {"noa_x": 24.0, "noai_x": 30.0})  # 24 + 6
+
+    def test_noai_x_falls_back_to_financing_side(self, test_paths: DataPaths) -> None:
+        row = _one(test_paths, ceq=50.0, pstk=5.0, mib=2.0, dlc=10.0, dltt=20.0, che=8.0)
+        _check(row, {"noa_x": None, "noai_x": 79.0})  # 50 + 5 + 2 + 10 + 20 - 8
+
+    def test_noai_x_needs_ceq_and_dlc(self, test_paths: DataPaths) -> None:
+        inputs = {"at": 100.0, "act": 40.0, "che": 10.0, "lct": 30.0, "lt": 80.0, "dltt": 20.0}
+        assert _one(test_paths, **inputs, dlc=0.0)["noai_x"] is None
+        assert _one(test_paths, **inputs, ceq=50.0)["noai_x"] is None
+
     def test_ppeinv_x_and_lnoa_x(self, test_paths: DataPaths) -> None:
         row = _one(test_paths, ppegt=10.0, invt=2.0, ppent=6.0, intan=3.0, ao=4.0, lo=1.0, dp=2.0)
         _check(row, {"ppeinv_x": 12.0, "lnoa_x": 14.0})  # 6 + 3 + 4 - 1 + 2
@@ -527,6 +544,15 @@ class TestTwelveMonthDifferences:
                     "cop_x": 40.0,  # ebitda 100 + xrd 0 - 60
                 },
             )
+
+    def test_balance_sheet_accruals_acc_x(self, test_paths: DataPaths) -> None:
+        def inputs(t: int) -> dict[str, float]:
+            return {**_accrual_inputs(t), "txp": 3.0 + t, "dp": 2.0}
+
+        out = _run(test_paths, _series("A", 14, inputs))
+        # dif12(cowc_x) = 24, dif12(txp) = 12, dp = 2
+        assert out["acc_x"][12] == pytest.approx(34.0)
+        assert out["acc_x"].head(12).null_count() == 12
 
     def test_accruals_null_through_count_twelve(self, test_paths: DataPaths) -> None:
         out = _run(test_paths, _series("A", 14, _accrual_inputs))

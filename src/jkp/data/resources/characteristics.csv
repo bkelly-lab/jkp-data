@@ -1,5 +1,6 @@
 characteristic
 abr
+acc_at
 adv_sale
 age
 aliq_at
@@ -74,6 +75,7 @@ corr_1260d
 coskew_21d
 cowc_gr1a
 cowc_gr3a
+csho_c_gr1
 csho_gr1
 dbnetis_at
 dbnetis_gr1a
@@ -98,6 +100,7 @@ debtst_gr1a
 debtst_gr3a
 debtst_mev
 dgp_dsale
+distress
 div12m_me
 div1m_me
 div3m_me
@@ -247,6 +250,7 @@ nfna_gr1a
 nfna_gr3a
 ni_ar1
 ni_at
+ni_atl1
 ni_be
 ni_emp
 ni_gr1a
@@ -270,6 +274,7 @@ nncoa_gr1a
 nncoa_gr3a
 noa_at
 noa_gr1a
+noai_at
 nri_at
 nwc_at
 nwc_gr1a

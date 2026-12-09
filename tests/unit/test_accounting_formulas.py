@@ -10,6 +10,7 @@ Paper Reference: Jensen, Kelly, Pedersen (2023), "Is There a Replication Crisis 
 
 from __future__ import annotations
 
+import math
 from datetime import date
 
 import numpy as np
@@ -346,7 +347,7 @@ class TestOhlsonO:
 
     Formula coefficients:
         -1.32 - 0.407*log(TA) + 6.03*TLTA - 1.43*WCTA + 0.076*CLCA
-        - 1.72*OENEG - 2.37*NITA - 1.83*FUTL + 0.285*INTWO - 0.52*CHIN
+        - 1.72*OENEG - 2.37*NITA - 1.83*FUTL + 0.285*INTWO - 0.521*CHIN
 
     Higher O-score indicates higher probability of bankruptcy.
     """
@@ -393,6 +394,40 @@ class TestOhlsonO:
             f"O-score should be null when count <= 12, "
             f"but found {len(result) - result['o_score'].null_count()} non-null values"
         )
+
+    def test_oscore_hand_computed(self):
+        """Ohlson's definition: LT/AT*, PI*/LT and log(AT*), with -0.521 on the income change."""
+        n = 13
+        df = pl.DataFrame(
+            {
+                "gvkey": ["001"] * n,
+                "curcd": ["USD"] * n,
+                "datadate": _generate_monthly_dates(n),
+                "count": list(range(1, n + 1)),
+                "at_x": [1000.0] * n,
+                "lt": [400.0] * n,
+                "ca_x": [300.0] * n,
+                "cl_x": [150.0] * n,
+                "debt_x": [300.0] * n,
+                "nix_x": [40.0] + [60.0] * (n - 2) + [80.0],
+                "pi_x": [100.0] * n,
+                "dp": [30.0] * n,
+            }
+        )
+        result = ohlson_o(df).sort("datadate")
+        expected = (
+            -1.32
+            - 0.407 * math.log(1000.0)
+            + 6.03 * 400 / 1000
+            - 1.43 * (300 - 150) / 1000
+            + 0.076 * 150 / 300
+            - 1.72 * 0
+            - 2.37 * 80 / 1000
+            - 1.83 * 100 / 400
+            + 0.285 * 0
+            - 0.521 * (80 - 40) / (80 + 40)
+        )
+        assert result["o_score"][-1] == pytest.approx(expected)
 
     def test_oscore_higher_for_distressed_firms(self):
         """Higher leverage and losses should increase O-score."""

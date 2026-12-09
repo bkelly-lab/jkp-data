@@ -107,7 +107,7 @@ COLS_1 = sorted(
     {
         *GROWTH_VARS, *CH_ASSET_VARS,
         "xrd", "spi", "xido_x", "pi_x", "ni", "fi_x", "cop_x", "bev_x", "ppent", "xint",
-        "oacc_x", "tacc_x", "noa_x", "ebit_x", "ebitda_x", "fcf_x", "ocf_x", "gp_x", "ope_x",
+        "oacc_x", "tacc_x", "noa_x", "noai_x", "ebit_x", "ebitda_x", "fcf_x", "ocf_x", "gp_x", "ope_x",
     }
 )  # fmt: skip
 
@@ -120,7 +120,7 @@ RAW_1 = {
     "fincf_x": -8.0, "netis_x": 4.0, "eqnetis_x": 2.0, "eqis_x": 6.0, "dbnetis_x": 2.0,
     "dltnetis_x": 1.0, "dstnetis_x": 1.0, "eqnpo_x": -5.0, "eqbb_x": 7.0, "div_x": 3.0,
     "pstk_x": 10.0, "che": 20.0, "dltt": 30.0, "dlc": 10.0, "oacc_x": -4.0, "tacc_x": -6.0,
-    "noa_x": 54.0,
+    "noa_x": 54.0, "noai_x": 60.0,
 }  # fmt: skip
 # at_x is 100 + 8 = 108 at t=8, the 12-month lag of t=20.
 EXPECTED_1 = {
@@ -139,11 +139,11 @@ EXPECTED_1 = {
     "debtlt_bev": 0.375, "debtst_bev": 0.125,
     "oaccruals_at": -0.04, "taccruals_at": -0.06,
     "oaccruals_ni": -4 / 10, "taccruals_ni": -6 / 10,  # |nix_x| = 10
-    "noa_at": 54 / 108,
+    "noa_at": 54 / 108, "noai_at": 60 / 108,
 }  # fmt: skip
-# Everything above except noa_at divides by the contemporaneous at_x, sale_x, be_x, bev_x,
+# Everything above except noa_at and noai_at divides by the contemporaneous at_x, sale_x, be_x, bev_x,
 # ppent, xint or nix_x.
-RATIOS_1 = [c for c in EXPECTED_1 if c != "noa_at"]
+RATIOS_1 = [c for c in EXPECTED_1 if c not in ("noa_at", "noai_at")]
 
 
 def _run_1(df: pl.DataFrame) -> pl.DataFrame:
@@ -506,9 +506,12 @@ class TestLiqAndEfficiency:
 
 # add_profit_scaled_by_lagged_vars
 
-COLS_LAG = ["at_x", "be_x", "cop_x", "gp_x", "op_x", "ope_x"]
-BASE_LAG = {"at_x": 100.0, "be_x": 50.0, "cop_x": 20.0, "gp_x": 60.0, "op_x": 30.0, "ope_x": 10.0}
-LAG_NAMES = ["op_atl1", "gp_atl1", "ope_bel1", "cop_atl1"]
+COLS_LAG = ["at_x", "be_x", "cop_x", "gp_x", "ni_x", "op_x", "ope_x"]
+BASE_LAG = {
+    "at_x": 100.0, "be_x": 50.0, "cop_x": 20.0, "gp_x": 60.0, "ni_x": 40.0, "op_x": 30.0,
+    "ope_x": 10.0,
+}  # fmt: skip
+LAG_NAMES = ["op_atl1", "gp_atl1", "ope_bel1", "cop_atl1", "ni_atl1"]
 
 
 def _run_lag(df: pl.DataFrame) -> pl.DataFrame:
@@ -522,7 +525,7 @@ def _lag_panel() -> pl.DataFrame:
 class TestProfitScaledByLaggedVars:
     def test_hand_computed(self) -> None:
         out = _run_lag(_lag_panel())
-        # A at t=13: numerators 43, 73, 23, 33; lagged (t=1) at_x = 101, be_x = 51.
+        # A at t=13: numerators 43, 73, 23, 33, 53; lagged (t=1) at_x = 101, be_x = 51.
         _check(
             _row(out, "A", 13),
             {
@@ -530,9 +533,10 @@ class TestProfitScaledByLaggedVars:
                 "gp_atl1": 73 / 101,
                 "ope_bel1": 23 / 51,
                 "cop_atl1": 33 / 101,
+                "ni_atl1": 53 / 101,
             },
         )
-        # B slope 2: op 56, gp 86, ope 36, cop 46; lagged at_x 102, be_x 52.
+        # B slope 2: op 56, gp 86, ope 36, cop 46, ni 66; lagged at_x 102, be_x 52.
         _check(
             _row(out, "B", 13),
             {
@@ -540,6 +544,7 @@ class TestProfitScaledByLaggedVars:
                 "gp_atl1": 86 / 102,
                 "ope_bel1": 36 / 52,
                 "cop_atl1": 46 / 102,
+                "ni_atl1": 66 / 102,
             },
         )
 
@@ -556,7 +561,7 @@ class TestProfitScaledByLaggedVars:
         out = _run_lag(df)
         for t in (13, 14):
             row = _row(out, "A", t)
-            _all_null(row, ["op_atl1", "gp_atl1", "cop_atl1"])
+            _all_null(row, ["op_atl1", "gp_atl1", "cop_atl1", "ni_atl1"])
         assert _row(out, "A", 13)["ope_bel1"] == _approx(23 / 51)
         assert _row(out, "A", 15)["op_atl1"] == _approx(45 / 103)
 

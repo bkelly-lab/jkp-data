@@ -69,7 +69,7 @@ Jensen is at Yale School of Management; \url{www.tijensen.com}. Kelly is at AQR 
 	year = {2023}
 }	
 	\end{verbatim}
-	\item The Global Factor Data includes 407 characteristics and their associated factor portfolios.  This is a superset of the 153 factors analyzed in Jensen, Kelly, and Pedersen (2023).
+	\item The Global Factor Data includes 412 characteristics and their associated factor portfolios.  This is a superset of the 153 factors analyzed in Jensen, Kelly, and Pedersen (2023).
         \item This documentation is grouped into sections covering data downloads, identifier variables, industry identifiers, helper functions, accounting characteristics, market-based characteristics, detailed characteristic construction, FX conversion rate construction, and factor details and citations.
             \begin{itemize}
                 \item Data downloads describe the files available on jkpfactors.com/factor-returns and their columns.
@@ -1447,6 +1447,10 @@ The abbreviation is used to refer to the accounting variable. A suffix of '\mbox
 	
 	Income Before Extraordinary Items & ni\_qtr\mbox{*} & We use \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_incomestatementitems/IB/}{IBQ} \\
 	
+	Net Income Including Extraordinary Items & nix\_qtr\mbox{*} & We use \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_incomestatementitems/NI/}{NIQ}. In the global data, which have no NIQ, we use IBQ+XIQ, with XIQ set to zero if unavailable \\
+	
+	Report Date of Quarterly Earnings & rdq & Compustat item RDQ, the date the quarter's earnings were first announced. Global data have no RDQ, so it is missing there. Quarterly data only \\
+	
 	Net Sales & sale\_qtr\mbox{*} & We use \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_incomestatementitems/SALE/}{SALEQ} \\
 		
 	\hline 
@@ -1609,6 +1613,8 @@ The abbreviation is used to refer to the accounting variable. A suffix of '\mbox
     
     Net Operating Assets & noa\mbox{*} & We use OA\mbox{*}-OL\mbox{*} \\
     
+    Net Operating Assets incl. Investments & noai\mbox{*} & We prefer NOA\mbox{*}+\href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/IVAO/}{IVAO}. If NOA\mbox{*} is unavailable, we use \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/CEQ/}{CEQ}+\href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/PSTK/}{PSTK}+\href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/MIB/}{MIB}+\href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/DLC/}{DLC}+\href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/DLTT/}{DLTT}-\href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/CHE/}{CHE}. If IVAO, PSTK or MIB is missing, it is set to zero. Missing if CEQ or DLC is missing \\
+    
     Long-Term NOA & lnoa\mbox{*} & \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/PPENT/}{PPENT} + \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/INTAN/}{INTAN} + \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/AO/}{AO} - \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/LO/}{LO} + \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_incomestatementitems/DP/}{DP} \\
     
     Liquid Current Assets & caliq\mbox{*} & We prefer to use CA\mbox{*} - \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/INVT/}{INVT}. If this is unavailable, we use \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/CHE/}{CHE} + \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/RECT/}{RECT}  \\
@@ -1634,6 +1640,8 @@ The abbreviation is used to refer to the accounting variable. A suffix of '\mbox
 	Operating Accruals & oacc\mbox{*} & We prefer NI\mbox{*}-\href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_cashflowitems/OANCF/}{OANCF}. If that is unavailable, we use the yearly change in COWC\mbox{*}+the yearly change in NNCOA\mbox{*}\\
 	
 	Total Accruals & tacc\mbox{*} & We use OACC\mbox{*} + the yearly change in NFNA\mbox{*} \\
+	
+	Balance Sheet Accruals & acc\mbox{*} & We use the yearly change in COWC\mbox{*} + the yearly change in \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_balancesheetitems/TXP/}{TXP} - \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_incomestatementitems/DP/}{DP} \\
 	
 	Operating Cash Flow & ocf\mbox{*} & We prefer to use \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_cashflowitems/OANCF/}{OANCF}. If this is unavailable, we use NI\mbox{*}-OACC\mbox{*}. If this is unavailable, we use NI\mbox{*} + \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_na_daily_all_funda_incomestatementitems/DP/}{DP} - \href{https://wrds-www.wharton.upenn.edu/data-dictionary/form_metadata/comp_global_daily_gfunda_dataitemsmz/WCAPT/}{WCAPT}. If WCAPT is missing, we use 0.\\
 	
@@ -1708,6 +1716,8 @@ The abbreviation is used to refer to the accounting variable. A suffix of '\mbox
 	Book Equity Growth 1yr & be\_gr1 & $\frac{BE\mbox{*}_t}{BE\mbox{*}_{t-12}} - 1 $ \\
 	
 	Shares Outstanding Growth 1yr & csho\_gr1 & $\frac{CSHO_t \times AJEX_t}{CSHO_{t-1} \times AJEX_{t-1}} - 1$ from the annual accounting data (CSHOI and AJEXI in the global data), as defined there; there is no quarterly version \\
+	
+	Shares Outstanding Growth 1yr, ADJEX\_C & csho\_c\_gr1 & $\frac{CSHO_t \times ADJEX\_C_t}{CSHO_{t-1} \times ADJEX\_C_{t-1}} - 1$ from the annual accounting data (see csho\_c\_gr1 among the accounting variables), the net stock issues of Stambaugh and Yuan (2017). Annual data only\\
 	
 	Preferred Stock Growth 1yr & pstk\_gr1 & $\frac{PSTK\mbox{*}_t}{PSTK\mbox{*}_{t-12}} - 1$\\
 	
@@ -2057,11 +2067,15 @@ The abbreviation is used to refer to the accounting variable. A suffix of '\mbox
     
 	Percent Operating Accruals & oaccruals\_ni &$\frac{OACC\mbox{*}_t}{|NIX\mbox{*}_t|}$\\
     
+	Balance Sheet Accruals scaled by Average Assets & acc\_at &$\frac{ACC\mbox{*}_t}{(AT\mbox{*}_t+AT\mbox{*}_{t-12})/2}$\\
+    
 	Total Accruals & taccruals\_at &$ \frac{TACC\mbox{*}_t}{AT\mbox{*}_t}$ \\	
     
 	Percent Total Accruals & taccruals\_ni &$\frac{TACC\mbox{*}_t}{|NIX\mbox{*}_t|}$\\	
     
-	Net Operating Asset to Total Assets & noa\_at &$\frac{NOA\mbox{*}_t}{AT\mbox{*}_t}$ \\	
+	Net Operating Asset to Total Assets & noa\_at &$\frac{NOA\mbox{*}_t}{AT\mbox{*}_{t-12}}$ \\	
+	
+	Net Operating Assets incl. Investments to Lagged Total Assets & noai\_at &$\frac{NOAI\mbox{*}_t}{AT\mbox{*}_{t-12}}$ \\
 		
     \hline 
 	\multicolumn{3}{|c|}{\textbf{Capitalization/Leverage Ratios}} \\
@@ -2390,6 +2404,8 @@ The abbreviation is used to refer to the accounting variable. A suffix of '\mbox
     
     Cash Based Operating Profitability scaled by lagged Assets & cop\_atl1 &$\frac{COP\mbox{*}_t}{AT\mbox{*}_{t-12}}$\\
     
+    Net Income scaled by lagged Assets & ni\_atl1 &$\frac{NI\mbox{*}_t}{AT\mbox{*}_{t-12}}$\\
+    
     Book Leverage & at\_be & $\frac{AT\mbox{*}_t}{BE\mbox{*}_t}$\\
     
     Operating Cash Flow to Sales Quarterly Volatility & ocfq\_saleq\_std & $\sigma_{16Q}\left(\frac{OCF\_QTR\mbox{*}_t}{SALE\_QTR\mbox{*}_t})\right)$ \\
@@ -2407,6 +2423,8 @@ The abbreviation is used to refer to the accounting variable. A suffix of '\mbox
     \hypertarget{ohl2}{Ohlson O-Score} & o\_score & Outlined in detail \hyperlink{ohl}{here} \\
     
     \hypertarget{alt2}{Altman Z-Score} & z\_score & Outlined in detail \hyperlink{alt}{here} \\
+    
+    \hypertarget{chs2}{Campbell-Hilscher-Szilagyi Distress Score} & distress & Outlined in detail \hyperlink{chs}{here} \\
     
     \hypertarget{kap2}{Kaplan-Zingales Index} & kz\_index & Outlined in detail \hyperlink{kap}{here} \\
     
@@ -3029,11 +3047,11 @@ These stock-level columns are also used as the daily return leg when constructin
                 \item Create helper variables:
                 \begin{align*}
                     \_o\_lat_t &= log\left(AT\mbox{*}_t\right) \\
-                    \_o\_lev_t &= \frac{DEBT\mbox{*}_t}{AT\mbox{*}_t} \\
+                    \_o\_lev_t &= \frac{LT_t}{AT\mbox{*}_t} \\
                     \_o\_wc_t &= \frac{CA\mbox{*}_t - CL\mbox{*}_t}{AT\mbox{*}_t}  \\
                     \_o\_roe_t &= \frac{NIX\mbox{*}_t}{AT\mbox{*}_t} \\
                     \_o\_cacl_t &= \frac{CL\mbox{*}_t}{CA\mbox{*}_t} \\
-                    \_o\_ffo_t &= \frac{PI\mbox{*}_t + DP_t}{LT_t} \\
+                    \_o\_ffo_t &= \frac{PI\mbox{*}_t}{LT_t} \\
                     \_o\_neg\_eq_t &= 1 \text{ if } LT_t > AT\mbox{*}_t, \text{ otherwise } 0 \\
                     \_o\_neg\_earn &= 1 \text{ if } NIX\mbox{*}_t < 0 \text{ and } NIX\mbox{*}_{t-12} < 0 \\
                     \_o\_nich_t &= \frac{NIX\mbox{*}_t - NIX\mbox{*}_{t-12}}{|NIX\mbox{*}_t| +  |NIX\mbox{*}_{t-12}|} 
@@ -3045,7 +3063,7 @@ These stock-level columns are also used as the daily return leg when constructin
             
                 \item Characteristic:
                 \begin{align*}
-                    o\_score_t =& -1.32 - 0.407 \times \_o\_lat_t + 6.03 \times \_o\_lev_t - 1.43 \times \_o\_wc_t + \\ &0.076 \times \_o\_cacl_t - 1.72 \times \_o\_neg\_eq_t - 2.37 \times \_o\_roe_t - \\ &1.83 \times \_o\_ffo_t + 0.285 \times \_o\_neg\_earn_t - 0.52 \times \_o\_nich_t
+                    o\_score_t =& -1.32 - 0.407 \times \_o\_lat_t + 6.03 \times \_o\_lev_t - 1.43 \times \_o\_wc_t + \\ &0.076 \times \_o\_cacl_t - 1.72 \times \_o\_neg\_eq_t - 2.37 \times \_o\_roe_t - \\ &1.83 \times \_o\_ffo_t + 0.285 \times \_o\_neg\_earn_t - 0.521 \times \_o\_nich_t
                 \end{align*}
             \end{itemize}
             
@@ -3068,6 +3086,34 @@ These stock-level columns are also used as the daily return leg when constructin
                     \begin{equation*}
                         z\_score_t = 1.2 \times \_z\_wc_t + 1.4 \times \_z\_re_t + 3.3 \times \_z\_eb_t + 0.6 \times \_z\_me_t + 1.0 \times \_z\_sa_t
                     \end{equation*}
+            \end{itemize}
+
+        \item \hyperlink{chs2}{\hypertarget{chs}{Campbell-Hilscher-Szilagyi Distress Score}}, computed as in the code of \citeA{stambaugh2017}
+            \begin{itemize}
+                \item Accounting inputs, per report, with $MTA_t = LT_t + ME\_FISCAL_t$:
+                    \begin{align*}
+                        BE_t &= SEQ\_X_t + TXDITC\_X_t \text{ (fiscal periods ending before 1993 only)} - PSTK\_X_t \text{ (\texttt{be\_x} before its positive-only screen; missing TXDITC, PSTK as 0)} \\
+                        ABE_t &= BE_t + 0.1 \times (ME\_FISCAL_t - BE_t), \text{ set to } 0.001 \text{ if negative} \\
+                        NIMTA_t &= \frac{NI_t}{MTA_t}, \quad TLMTA_t = \frac{LT_t}{MTA_t}, \quad CASHMTA_t = \frac{CHE_t}{MTA_t}, \quad MB_t = \frac{ME\_FISCAL_t}{ABE_t}
+                    \end{align*}
+                    $NI_t$ is the quarter's net income including extraordinary items (NIX\_QTR\mbox{*}) in quarterly data and NIX\mbox{*}$_t / 4$ in annual data. The inputs follow the public date of their report. In the United States they come from quarterly reports only; elsewhere the quarterly value is used when the annual one is missing or the quarterly report is later.
+                \item Market inputs, per month, from the firm's primary security in the main universe, all in USD and taken from the previous month:
+                    \begin{align*}
+                        EXRET_t &= \log(1 + RET_t) - \log(1 + SPRTRN_t) \\
+                        RSIZE_t &= \log\left(\frac{ME_t}{TOTVAL_t}\right) \\
+                        PRICE_t &= \log(\min(PRC_t, 15))
+                    \end{align*}
+                    $SPRTRN_t$ and $TOTVAL_t$ are the return and total market value of the S\&P 500 (CRSP), in every country. $SIGMA_t = \sqrt{252 / N \times \sum r_d^2}$ over the $N$ daily returns $r_d$ of the three calendar months before month $t$.
+                \item Averages, with $\phi = 2^{-1/3}$, each requiring every term and consecutive months:
+                    \begin{align*}
+                        NIMTAAVG_t &= \frac{1 - \phi^3}{1 - \phi^{12}} \left(NIMTA_t + \phi NIMTA_{t-3} + \phi^2 NIMTA_{t-6} + \phi^3 NIMTA_{t-9}\right) \\
+                        EXRETAVG_t &= \frac{1 - \phi}{1 - \phi^{12}} \sum_{j=0}^{11} \phi^j EXRET_{t-j}
+                    \end{align*}
+                \item Missing $NIMTA$, $EXRET$ and $SIGMA$ (the latter only for stocks with daily data in the month) are set to their country-month mean. $MB$, $TLMTA$ and $CASHMTA$ take the previous month's value, missing after a gap of 6 months or more. Every input except $PRICE$ is winsorized at the 5th and 95th percentiles of its country-month. A mean or a percentile needs at least 10 stocks; otherwise the score is missing.
+                \item Characteristic:
+                    \begin{align*}
+                        distress_t =& -9.164 - 20.264 \times NIMTAAVG_t + 1.416 \times TLMTA_t - 7.129 \times EXRETAVG_t + 1.411 \times SIGMA_t - \\ &0.045 \times RSIZE_t - 2.132 \times CASHMTA_t + 0.075 \times MB_t - 0.058 \times PRICE_t
+                    \end{align*}
             \end{itemize}
 
         \item \hyperlink{kap2}{\hypertarget{kap}{Kaplan-Zingales Index}}
@@ -3404,6 +3450,11 @@ Current Liabilities Growth 1yr & cl\_gr1 & & & & \\
 Non-Current Liabilities Growth 1yr & ncl\_gr1 & & & & \\
 Book Equity Growth 1yr & be\_gr1 & & & & \\
 Shares Outstanding Growth 1yr & csho\_gr1 & & & & \\
+Shares Outstanding Growth 1yr, ADJEX\_C & csho\_c\_gr1 & & & & \\
+Net Operating Assets incl. Investments to Lagged Total Assets & noai\_at & & & & \\
+Balance Sheet Accruals scaled by Average Assets & acc\_at & & & & \\
+Net Income scaled by lagged Assets & ni\_atl1 & & & & \\
+Campbell-Hilscher-Szilagyi Distress Score & distress & & & & \\
 Preferred Stock Growth 1 yr & pstk\_gr1 & & & & \\
 Total Debt Growth 1yr & debt\_gr1 & & & & \\
 Cost of Goods Sold Growth 1yr & cogs\_gr1 & & & & \\
