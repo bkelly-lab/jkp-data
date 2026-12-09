@@ -86,6 +86,15 @@ Fama-French builder (documentation/ff_factors.md).
   while its quarter end is at most six months before the sort, so up to 7
   months after the quarter end (`HXZ_US_ROE_MAX_LAG_MONTHS`). The most recent
   usable quarter wins.
+- **Which rule a firm follows:** a report follows the US Roe rule when the firm
+  is US-listed in the month of the report's period end: one of its securities is
+  common stock on NYSE, AMEX or NASDAQ (JKP's `common` and `exch_main` on a US
+  row; ADRs and over-the-counter lines do not count). A cross-listed firm, such as
+  a Canadian firm with shares on NYSE, then follows the US rule on its home
+  listing too. US quarterly Roe is multiplied by 4 (`HXZ_ROE_QTR_SCALE`), as ex-US
+  quarterly Roe is, so a cross-listed firm is on the scale of the stocks it is
+  sorted with; within the US every stock is scaled alike, so the sorts do not
+  change.
 - **Roe, most recent report:** each month uses the most recently announced
   report. A report without a Roe still replaces the previous one, so the stock
   has no Roe until the next report, as in JKP's accounting data.
@@ -160,7 +169,7 @@ Fama-French builder (documentation/ff_factors.md).
   Stambaugh and Yuan (2017) time them in the SY builder. Quarterly Roe is the US
   formula (quarterly income before extraordinary items over book equity 3 months
   earlier, from Compustat Global or North America) times 4
-  (`HXZ_ROW_ROE_QTR_SCALE`), so it is on the annual scale of the reports it is
+  (`HXZ_ROE_QTR_SCALE`), so it is on the annual scale of the reports it is
   sorted with. A firm that reports semi-annually or annually has no book equity
   3 months before its period end, so it has no quarterly Roe and uses its annual
   reports. Annual Roe is net income over book equity 12 months earlier,

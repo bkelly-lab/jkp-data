@@ -61,8 +61,8 @@ from .config import (
     FF_UMD_MONTHLY_SKIP,
     FF_US_BP_EXCLUDE_NAICS,
     FF_US_BP_EXCLUDE_SIC,
+    HXZ_ROE_QTR_SCALE,
     HXZ_ROW_ROE_FALLBACK_LAG_MONTHS,
-    HXZ_ROW_ROE_QTR_SCALE,
     HXZ_ROW_ROE_STALE_EXTRA_MONTHS,
     HXZ_ROW_START,
     HXZ_US_ROE_MAX_LAG_MONTHS,
@@ -11783,18 +11783,24 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
         HXZ Roe for every security and every month it applies to, keyed by the
         month end (eom). The monthly Roe sorts read this table. Each report is
         usable over a window of months, set per report, so the US and ex-US rules
-        differ only in the reports and their windows.
+        differ only in the reports and their windows. A report follows the US rule
+        when its firm is US-listed in the month of its period end: some security
+        with its gvkey is common stock on a US main exchange (world_msf excntry USA,
+        common and exch_main; no ADRs, nothing over the counter), or, before the
+        firm's first world_msf month, in that first month. A firm with a US listing
+        takes the US rule on all its listings, home listing included.
     Steps:
-        1) US: quarterly Roe (compute_hxz_us_quarterly_roe), usable from the month
-           after the announcement (rdq, after the quarter end) to
-           HXZ_US_ROE_MAX_LAG_MONTHS after the quarter end.
-        2) Elsewhere: annual and quarterly reports, on one set of windows. Annual
+        1) US rule: quarterly Roe (compute_hxz_us_quarterly_roe) times
+           HXZ_ROE_QTR_SCALE, the annual scale of the ex-US reports it may be sorted
+           with, usable from the month after the announcement (rdq, after the
+           quarter end) to HXZ_US_ROE_MAX_LAG_MONTHS after the quarter end.
+        2) Ex-US rule: annual and quarterly reports, on one set of windows. Annual
            Roe is jkp's: ni_x over the be_x of 12 months earlier on acc_std_ann's
            monthly grid (Hou, Xue and Zhang's (2020) 1-year-lagged book equity),
            safe_div mode 4, null without a report exactly 12 months earlier, e.g.
            after a gap year or a fiscal year-end change. Quarterly Roe is the US
            formula on acc_std_qtr (Compustat North America or Global) times
-           HXZ_ROW_ROE_QTR_SCALE, to the annual scale; a quarter without one (no
+           HXZ_ROE_QTR_SCALE, to the annual scale; a quarter without one (no
            report 3 months earlier: a semi-annual or annual reporter) is not a
            quarterly report. Both are in USD, each record at the FX rate of its own
            datadate. Of an annual and a quarterly report with the same period end,
@@ -11811,10 +11817,11 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
            quarterly, else 12) plus HXZ_ROW_ROE_STALE_EXTRA_MONTHS after the period
            end has no Roe. This is Stambaugh and Yuan's timing (_sy_announcement_windows
            on the SY builder).
-        3) US: each quarter over its window; per (gvkey, month) the latest fiscal
-           quarter wins, even with a null Roe.
+        3) US rule: each quarter over its window; per (gvkey, month) the latest
+           fiscal quarter wins, even with a null Roe. A firm whose status changes
+           between reports: per month the latest fiscal period of either rule.
         4) Each security-month takes the Roe of the gvkey on its world_msf row (for a
-           CRSP security, JKP's CCM link), the US table in the US; a
+           CRSP security, JKP's CCM link); a
            CRSP class without one takes its permco's Roe (_hxz_us_class_fill). Null
            Roe rows are dropped last, so a class whose own report has no Roe does
            not take another class's.
@@ -11840,16 +11847,36 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
         .select(
             "gvkey",
             pl.col("datadate").cast(pl.Date),
-            pl.col("roe") * HXZ_ROW_ROE_QTR_SCALE,
+            pl.col("roe") * HXZ_ROE_QTR_SCALE,
             quarterly=pl.lit(True),
         )
     )
     interval = year_month("datadate") - year_month("datadate").shift(1).over("gvkey")
     first_interval = pl.when("quarterly").then(3).otherwise(12)
     stale_after = pl.coalesce(interval.clip(upper_bound=12), first_interval)
+    # A report follows the US rule when any security with its gvkey is a US listing of
+    # common stock on a main exchange (JKP's common and exch_main: no ADRs, nothing
+    # over the counter) in the month of its period end (before the firm's first
+    # world_msf month, that first month's).
+    us_firm = (
+        pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
+        .filter(pl.col("gvkey").is_not_null())
+        .group_by(pl.col("gvkey").cast(pl.Utf8), "eom")
+        .agg(
+            us_firm=(
+                (pl.col("excntry") == US_EXCNTRY)
+                & (pl.col("common") == 1)
+                & (pl.col("exch_main") == 1)
+            ).any()
+        )
+        .sort("eom")
+    )
     row = (
         pl.concat([annual, quarterly])
-        .with_columns(pl.col("gvkey").cast(pl.Utf8))
+        .with_columns(pl.col("gvkey").cast(pl.Utf8), fye=fye)
+        .sort("fye")
+        .join_asof(us_firm, left_on="fye", right_on="eom", by="gvkey", strategy="forward")
+        .filter(~pl.col("us_firm").fill_null(False))
         # Same period end: the quarterly report; roe only fixes the row order.
         .sort(
             ["gvkey", "datadate", "quarterly", "roe"],
@@ -11858,7 +11885,6 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
         )
         .unique(["gvkey", "datadate"], keep="first", maintain_order=True)
         .with_columns(
-            fye=fye,
             cap=fye.dt.offset_by(
                 pl.format("{}mo", stale_after + HXZ_ROW_ROE_STALE_EXTRA_MONTHS)
             ).dt.month_end(),
@@ -11883,24 +11909,28 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
         .filter(pl.col("last") >= pl.col("first"))
         .select(
             "gvkey",
+            "datadate",
             "roe",
-            us=pl.lit(False),
             eom=pl.date_ranges(
                 pl.col("first").dt.month_start(), pl.col("last").dt.month_start(), "1mo"
             ),
         )
         .explode("eom")
-        .select("gvkey", pl.col("eom").dt.month_end(), "us", "roe")
+        .select("gvkey", "datadate", pl.col("eom").dt.month_end(), "roe")
     )
     us = (
         us_quarters.lazy()
         # A US quarter without an rdq after its quarter end is not used; unlike ex US,
         # there is no fallback date.
         .filter(pl.col("rdq") > pl.col("datadate"))
+        .with_columns(pl.col("gvkey").cast(pl.Utf8), fye=fye)
+        .sort("fye")
+        .join_asof(us_firm, left_on="fye", right_on="eom", by="gvkey", strategy="forward")
+        .filter(pl.col("us_firm").fill_null(False))
         .select(
             "gvkey",
             "datadate",
-            "roe",
+            pl.col("roe") * HXZ_ROE_QTR_SCALE,
             first=pl.col("rdq").dt.month_end().dt.offset_by("1mo"),
             last=fye.dt.offset_by(f"{HXZ_US_ROE_MAX_LAG_MONTHS}mo"),
         )
@@ -11915,9 +11945,16 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
         # A gvkey has one quarter per datadate, so roe only fixes the row order.
         .sort(["gvkey", "eom", "datadate", "roe"], descending=[False, False, False, True])
         .unique(subset=["gvkey", "eom"], keep="last", maintain_order=True)
-        .select("gvkey", pl.col("eom").dt.month_end(), us=pl.lit(True), roe="roe")
+        .select("gvkey", pl.col("datadate").cast(pl.Date), pl.col("eom").dt.month_end(), "roe")
     )
-    by_gvkey = pl.concat([us, row], how="vertical_relaxed").collect()
+    # A firm whose status changes between reports: per month the latest fiscal period.
+    by_gvkey = (
+        pl.concat([us, row], how="vertical_relaxed")
+        .sort(["gvkey", "eom", "datadate", "roe"], descending=[False, False, False, True])
+        .unique(["gvkey", "eom"], keep="last", maintain_order=True)
+        .select("gvkey", "eom", "roe")
+        .collect()
+    )
     months = (
         pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
         .select(
@@ -11925,12 +11962,11 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
             "eom",
             gvkey=pl.col("gvkey").cast(pl.Utf8),
             firm=pl.when(pl.col("source_crsp") == 1).then(pl.col("permco")).cast(pl.Int64),
-            us=pl.col("excntry") == US_EXCNTRY,
         )
         .collect()
     )
     return (
-        months.join(by_gvkey, on=["gvkey", "eom", "us"])
+        months.join(by_gvkey, on=["gvkey", "eom"])
         .select("id", "eom", "roe")
         .pipe(
             _hxz_us_class_fill,

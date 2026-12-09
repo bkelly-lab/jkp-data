@@ -149,6 +149,8 @@ def _write_msf(test_paths, rows: list[tuple[str, int, str | None, int, int | Non
                 gvkey=pl.lit(gvkey, dtype=pl.Utf8),
                 source_crsp=pl.lit(src, dtype=pl.Int64),
                 permco=pl.lit(permco, dtype=pl.Int64),
+                common=pl.lit(1, dtype=pl.Int64),
+                exch_main=pl.lit(1, dtype=pl.Int64),
             )
         )
     pl.concat(frames).write_parquet(test_paths.interim_dir / "world_msf.parquet")
@@ -181,7 +183,7 @@ def _write_accounting(test_paths, rows: list[tuple[str, date, float, float]], at
 
 def _write_characteristic_inputs(test_paths) -> pl.DataFrame:
     """world_msf and annual accounting for five securities: a GBR Compustat security
-    (id 10), a US Compustat security (id 200001), a US CRSP permno that JKP links to
+    (id 10), a US CRSP security, its permco's only class (id 200001), a US CRSP permno that JKP links to
     g30 in world_msf (id 30), a second share class of the same permco without a gvkey
     (id 31), and a CRSP permno with 1960s quarters (id 40). Returns their US
     quarterly Roe rows (compute_hxz_us_quarterly_roe's output)."""
@@ -190,7 +192,7 @@ def _write_characteristic_inputs(test_paths) -> pl.DataFrame:
         test_paths,
         [
             ("GBR", 10, "g10", 0, None, lo, hi),
-            ("USA", 200001, "g20", 0, None, lo, hi),
+            ("USA", 200001, "g20", 1, 20, lo, hi),
             ("USA", 30, "g30", 1, 30, lo, hi),
             ("USA", 31, None, 1, 30, lo, hi),
             ("USA", 40, "g40", 1, 40, date(1965, 12, 1), date(1966, 12, 1)),
@@ -544,19 +546,20 @@ class TestComputeHxzRoeByMonth:
         # 2020), until the next report is usable
         assert [at(10, 2019, m) for m in (3, 4)] == [[], [0.2]]
         assert [at(10, 2020, m) for m in (3, 4)] == [[0.2], [0.3]]
-        # US Compustat: month after rdq to seven months after the quarter end
-        assert [at(200001, 2019, m) for m in (10, 11)] == [[], [0.1]]
-        assert [at(200001, 2020, m) for m in (4, 5)] == [[0.1], []]
+        # US (g20): month after rdq to seven months after the quarter end; the
+        # quarterly Roe times 4, the annual scale
+        assert [at(200001, 2019, m) for m in (10, 11)] == [[], [0.4]]
+        assert [at(200001, 2020, m) for m in (4, 5)] == [[0.4], []]
         # US CRSP: the world_msf gvkey of the month (g30); class 31, without one,
         # takes its permco's Roe
-        assert at(30, 2019, 11) == [0.2]
+        assert at(30, 2019, 11) == [0.8]
         assert (
             roe.filter(pl.col("id") == 31)
             .drop("id")
             .equals(roe.filter(pl.col("id") == 30).drop("id"))
         )
         # No sample start: a 1966 Roe exists; a quarter without rdq is never used
-        assert [at(40, 1966, m) for m in (2, 3, 7, 8)] == [[], [0.1], [0.1], []]
+        assert [at(40, 1966, m) for m in (2, 3, 7, 8)] == [[], [0.4], [0.4], []]
 
     def test_us_null_roe_quarter_replaces_the_previous_one(self, test_paths):
         """g20's Q4 2019, announced in January 2020, has no Roe; from February it
@@ -695,6 +698,53 @@ class TestComputeHxzRoeByMonth:
         )
         tenth = [pytest.approx(0.1)]
         assert got == [[], tenth, [], [], [], tenth, [], [], tenth]
+
+    def test_cross_listed_firm_takes_the_us_rule(self, test_paths):
+        """g60 has a Canadian listing (id 60) and, from July 2019, common stock on a US
+        main exchange (id 61):
+        its reports from then on follow the US rule on both listings (the US
+        quarter, from the month after its rdq), and its earlier annual report the
+        ex-US rule. g62, Canadian only, keeps its annual report."""
+        lo, hi = date(2018, 12, 1), date(2020, 6, 1)
+        _write_msf(
+            test_paths,
+            [
+                ("CAN", 60, "g60", 0, None, lo, hi),
+                ("USA", 61, "g60", 1, 61, date(2019, 7, 1), hi),
+                ("CAN", 62, "g62", 0, None, lo, hi),
+            ],
+        )
+        d18, d19 = date(2018, 12, 31), date(2019, 12, 31)
+        _write_accounting(
+            test_paths,
+            [(g, d, 100.0, ni) for g in ("g60", "g62") for d, ni in ((d18, 0.0), (d19, 20.0))]
+            + [("g60", date(2017, 12, 31), 100.0, 0.0)],
+            [],
+        )
+        us_quarters = pl.DataFrame(
+            {
+                "gvkey": ["g60"],
+                "datadate": [date(2019, 9, 30)],
+                "rdq": [date(2019, 10, 20)],
+                "roe": [0.05],
+            }
+        )
+
+        roe = compute_hxz_roe_by_month(test_paths, us_quarters)
+
+        def at(i: int, y: int, m: int) -> list[float]:
+            eom = pl.lit(date(y, m, 1)).dt.month_end()
+            return roe.filter((pl.col("id") == i) & (pl.col("eom") == eom))["roe"].to_list()
+
+        # FY2018 (Dec 2018, before the US listing): ex-US rule, from April 2019
+        assert at(60, 2019, 4) == [0.0]
+        # The US quarter, x4, from November 2019 on both listings; FY2019 is a US
+        # firm's annual report, which the US rule does not use
+        assert at(60, 2019, 11) == [pytest.approx(0.2)]
+        assert at(61, 2019, 11) == [pytest.approx(0.2)]
+        # to seven months after the quarter end (April 2020)
+        assert [at(60, 2020, m) for m in (4, 5)] == [[pytest.approx(0.2)], []]
+        assert at(62, 2020, 5) == [pytest.approx(0.2)]
 
     def test_row_quarterly_and_annual_reports(self, test_paths):
         """g50 reports quarterly: each quarter's Roe (ni_qtr over the be_x of 3 months
