@@ -14599,21 +14599,19 @@ def load_sy_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
     """
     Description:
         Every security-month (daily: security-day) of the world files with the returns
-        and flags SY's sample and portfolios use. In the US (excntry USA) returns, ME and
-        price are CRSP's own CIZ values, not JKP's, which add delisting returns: monthly
-        mthret, mthcap/1000 (millions, as world_msf) and |mthprc|; daily dlyret. A US row
-        is in the universe when its CIZ row passes _sy_crsp_universe and, monthly, has a
-        positive cap and non-null price and return. Elsewhere the values are JKP's, a
-        return spanning a gap is null (monthly ret_lag_dif != 1, daily > 5 days), and a
-        row is in the universe from 1963 when it is in JKP's main sample (common, primary
+        and flags SY's sample and portfolios use. Returns, ME and price are JKP's in every
+        country (in the US, CRSP's with delisting returns, prepare_crsp_sf); a return
+        spanning a gap is null (monthly ret_lag_dif != 1, daily more than
+        SY_DAILY_MAX_GAP_DAYS days). A US row is in the universe when its CRSP CIZ row
+        passes _sy_crsp_universe and, monthly, it has a price, a return and positive ME;
+        elsewhere, from SY_EXUS_START when it is in JKP's main sample (common, primary
         security, main observation, main exchange).
     Steps:
-        1) World rows, the CRSP rows of the period joined on (permno, date).
-        2) ret, me, prc and sy_univ per row from is_us; nyse is a US NYSE listing; in_main,
-           JKP's main sample; scored, a row that can carry anomaly values and scores (US:
-           price, return and positive ME, CRSP's for CRSP securities, world_msf's for the
-           others; elsewhere from SY_EXUS_START, with a country).
-        3) Daily: only rows with a usable return.
+        1) World rows, the CIZ screen of the period joined on (permno, date).
+        2) sy_univ per row from is_us; nyse is a US NYSE listing; in_main, JKP's main
+           sample; scored, a row that can carry anomaly values and scores (US: price,
+           return and positive ME; elsewhere from SY_EXUS_START, with a country).
+        3) Daily: only rows with a usable return (US: in the CIZ screen).
     Output:
         Monthly: lazy [id, gvkey, excntry, eom, ret, me, prc, size_grp, source_crsp, sy_univ,
         in_main, scored, nyse].
@@ -14627,45 +14625,21 @@ def load_sy_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
         )
         raw = (
             pl.scan_parquet(paths.raw_tables_dir / "crsp_msf_v2.parquet")
+            .filter(pl.col("mthcaldt").is_between(SY_US_START, END_DATE))
             .select(
                 "permno",
-                "mthcaldt",
                 "primaryexch",
+                date=pl.col("mthcaldt").cast(pl.Date).dt.month_end(),
                 crsp_univ=_sy_crsp_universe().fill_null(False),
-                crsp_ret=pl.col("mthret").cast(pl.Float64, strict=False),
-                crsp_cap=pl.col("mthcap").cast(pl.Float64, strict=False),
-                crsp_prc=pl.col("mthprc").cast(pl.Float64, strict=False),
             )
-            .with_columns(date=pl.col("mthcaldt").cast(pl.Date).dt.month_end())
-            .filter(pl.col("mthcaldt").is_between(SY_US_START, END_DATE))
         )
         gap_ok = pl.col("ret_lag_dif") == 1
-        crsp_ok_values = (
-            pl.col("crsp_prc").is_not_null()
-            & (pl.col("crsp_cap") > 0)
-            & pl.col("crsp_ret").is_not_null()
-        )
-        msf_ok_values = (
-            pl.col("prc").is_not_null() & (pl.col("me") > 0) & pl.col("ret").is_not_null()
-        )
-        crsp_ok = (pl.col("crsp_univ") & crsp_ok_values).fill_null(False)
-        main_sample = (
-            (pl.col("common") == 1)
-            & (pl.col("primary_sec") == 1)
-            & (pl.col("obs_main") == 1)
-            & (pl.col("exch_main") == 1)
-        ).fill_null(False)
-        exus_univ = main_sample & (pl.col("eom") >= SY_EXUS_START)
     else:
         world = pl.scan_parquet(paths.interim_dir / "world_dsf.parquet")
         raw = (
             pl.scan_parquet(paths.raw_tables_dir / "crsp_dsf_v2.parquet")
             .filter(_sy_crsp_universe() & pl.col("dlycaldt").is_between(SY_US_START, END_DATE))
-            .select(
-                "permno",
-                date=pl.col("dlycaldt").cast(pl.Date),
-                crsp_ret=pl.col("dlyret").cast(pl.Float64, strict=False),
-            )
+            .select("permno", date=pl.col("dlycaldt").cast(pl.Date), crsp_univ=pl.lit(True))
         )
         gap_ok = pl.col("ret_lag_dif") <= SY_DAILY_MAX_GAP_DAYS
     lf = world.with_columns(pl.col("id").cast(pl.Int64)).join(
@@ -14674,25 +14648,40 @@ def load_sy_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
         right_on=["permno", "date"],
         how="left",
     )
-    ret = pl.when(is_us).then(pl.col("crsp_ret")).when(gap_ok).then(pl.col("ret"))
+    crsp_univ = pl.col("crsp_univ").fill_null(False)
+    ret = pl.when(gap_ok).then(pl.col("ret")).cast(pl.Float64)
     if not monthly:
-        return lf.select("id", "excntry", "date", "eom", ret.cast(pl.Float64).alias("ret")).filter(
-            pl.col("ret").is_not_null()
-        )
+        return lf.select(
+            "id",
+            "excntry",
+            "date",
+            "eom",
+            ret=pl.when(pl.when(is_us).then(crsp_univ).otherwise(True)).then(ret),
+        ).filter(pl.col("ret").is_not_null())
+    usable = pl.col("prc").is_not_null() & (pl.col("me") > 0) & pl.col("ret").is_not_null()
+    main_sample = (
+        (pl.col("common") == 1)
+        & (pl.col("primary_sec") == 1)
+        & (pl.col("obs_main") == 1)
+        & (pl.col("exch_main") == 1)
+    ).fill_null(False)
     return lf.select(
         "id",
         pl.col("gvkey").cast(pl.Utf8),
         "excntry",
         "eom",
-        ret.cast(pl.Float64).alias("ret"),
-        me=pl.when(is_us).then(pl.col("crsp_cap") / 1000).otherwise(pl.col("me")).cast(pl.Float64),
-        prc=pl.when(is_us).then(pl.col("crsp_prc")).otherwise(pl.col("prc")).cast(pl.Float64).abs(),
+        ret=ret,
+        me=pl.col("me").cast(pl.Float64),
+        prc=pl.col("prc").cast(pl.Float64).abs(),
         size_grp="size_grp",
         source_crsp="source_crsp",
-        sy_univ=pl.when(is_us).then(crsp_ok).otherwise(exus_univ),
+        sy_univ=pl.when(is_us)
+        .then(crsp_univ & usable)
+        .otherwise(main_sample & (pl.col("eom") >= SY_EXUS_START))
+        .fill_null(False),
         in_main=main_sample,
         scored=pl.when(is_us)
-        .then(pl.when(pl.col("source_crsp") == 1).then(crsp_ok_values).otherwise(msf_ok_values))
+        .then(usable)
         .otherwise((pl.col("eom") >= SY_EXUS_START) & pl.col("excntry").is_not_null())
         .fill_null(False),
         nyse=(is_us & (pl.col("primaryexch") == "N")).fill_null(False),
@@ -14906,8 +14895,8 @@ def compute_sy_annual_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
         5) Join with the market anomalies on the universe rows.
     Output:
         DataFrame [id, eom, ACCRUAL_ADJ, ASSET_GROWTH, COMPOSITE_ISSUE, GP_ADJ, INVASSET,
-        MOMENTUM, NOA, OSCORE, STOCK_ISSUE], one row per universe security-month with at least
-        one value.
+        MOMENTUM, NOA, OSCORE, STOCK_ISSUE], one row per security-month of the universe frame (in or
+        out of SY's universe) with at least one value.
     """
     annual = list(SY_ANNUAL_JKP_CHAR)
     link = (
@@ -15396,7 +15385,7 @@ def compute_sy_percentiles(panel: pl.DataFrame, anomalies: pl.DataFrame) -> pl.D
         4) pct = 1 + min(99, 100 * c // n) where n >= SY_MIN_STKS_US (US) or
            SY_MIN_STKS_EXUS (ex US); null otherwise.
     Output:
-        [id, excntry, eom, anomaly, pct] (pct Int64, nulls dropped).
+        [id, excntry, eom, anomaly, pct] (pct an integer, nulls dropped).
         Inputs: panel [id, eom, sample]; anomalies [id, excntry, eom, *SY_ANOMALIES].
     """
     group = ["excntry", "eom", "anomaly"]
@@ -15645,7 +15634,8 @@ def gen_sy_data(
         2) Anomalies (compute_sy_anomalies) and scores (compute_sy_scores).
         3) 2x3 portfolios (assign_sy_portfolios).
         4) Factor returns (compute_sy_factor_returns), monthly on the panel's sample
-           returns and daily on the daily universe.
+           returns and daily on the daily returns of the stocks each month's sort holds,
+           weighted by the ME at the end of the previous month throughout the month.
     Output:
         scores_path [id, eom, mispricing_mgmt, mispricing_perf]; monthly_factors_path
         [excntry, eom, smb_sy, mgmt_sy, perf_sy]; daily_factors_path the same by date.

@@ -2830,34 +2830,11 @@ These stock-level columns are also used as the daily return leg when constructin
 	
 	60 Month CAPM Beta & beta\_60m & $\frac{COVAR\_60M(RET\mbox{*}_t, MKTRF\mbox{*}_t)}{VARC\_60M(MKTRF\mbox{*}_t)}$ \\
 	
-	Performance Based Mispricing & mispricing\_perf\footnote{A rank characteristic has the value of that characteristics rank with respect to other companies' same characteristic of the same month and country scaled [0, 1]. This is identified with a ``r01" superscript.} &
-		
-	$
-	\begin{aligned}
-		\frac{1}{4}\big(&O\_SCORE^{r01}_t + RET\_12\_1^{r01}_t + \\ &GP\_AT^{r01}_t + NIQ\_AT^{r01}_t\big)
-		\\ &
-	\end{aligned} 
-		$ 
-		%\begin{multline*}
-		%       \frac{1}{4}(O\_SCORE^{r01}_t + RET\_12\_1^{r01}_t + \\ GP\_AT^{r01}_t + NIQ\_AT^{r01}_t)
-		%\end{multline*} 
-	\\
+	Performance Based Mispricing & mispricing\_perf &
+	Mean of the stock's percentiles in the five anomalies of the performance leg of \citeA{stambaugh2017}: Ohlson's O-score, the Campbell-Hilscher-Szilagyi distress score, momentum ($RET\_12\_1$), gross profitability ($GP\_AT$) and return on assets. A percentile runs from 1 to 100, is taken within the country and month from the 99 percentile breakpoints of the stocks that have a return and a market equity and, in the US, a price above \$5 (outside the US, that were not nano caps) at the end of the previous month, and is high when the stock looks overpriced. Momentum, gross profitability and return on assets are ranked on their negated values. Missing if fewer than 3 of the 5 percentiles exist. \\
 	
-	Management Based Mispricing & mispricing\_mgmt & 
-	$
-	\begin{aligned}
-		\frac{1}{6}\big(&CHCSHO\_12M^{r01}_t + EQNPO\_12M^{r01}_t + \\ 
-		&OACCRUALS\_AT^{r01}_t +  NOA\_AT^{r01}_t + \\
-		&AT\_GR1^{r01}_t +  PPEINV\_GR1A^{r01}_t\big)
-	\end{aligned} 
-	$
-		
-		%\begin{multline*}
-		%    \frac{1}{6}(CHCSHO\_12M^{r01}_t + EQNPO\_12M^{r01}_t + \\ 
-		%    OACCRUALS\_AT^{r01}_t +  NOA\_AT^{r01}_t + \\
-		%    AT\_GR1^{r01}_t +  PPEINV\_GR1A^{r01}_t)
-		%\end{multline*} 
-	\\
+	Management Based Mispricing & mispricing\_mgmt &
+	Mean of the stock's percentiles in the six anomalies of the management leg of \citeA{stambaugh2017}: net stock issues, composite equity issuance ($-EQNPO\_12M$), accruals, net operating assets, asset growth and investment in property, plant, equipment and inventory, ranked as for $mispricing\_perf$. Missing if fewer than 3 of the 6 percentiles exist. The anomalies follow the rules of \citeA{stambaugh2017} in the US and the same rules in every other country. \\
 	
 	Residual Momentum - 6 Month & resff3\_6\_1 & $ -1 + \prod_{n = 1}^6 1 + e_{t-n}$ \\
 	
