@@ -205,6 +205,11 @@ announcement's value until that value's age limit.
   months after its period end and an annual one's until 15
   (`ABR_MAX_AGE_MONTHS`), so that the value stays available until the next
   report is due.
+- **US securities without CRSP data:** not in the DHS panel, so never sorted,
+  but they get signals under the US rules. Where a US rule gives a signal no
+  value and the firm's report under the rules outside the US is from Compustat
+  Global (a firm filing outside North America), the security takes the signal
+  under the rules outside the US. CRSP securities take only the US rules.
 - **Announcement dates, every country:** a date more than 12 months after the
   period end (`ANNOUNCEMENT_MAX_LAG_MONTHS`) counts as no date, in `abr` and in
   the FIN rule above, as in the Fama-French and HXZ factors. Such dates come

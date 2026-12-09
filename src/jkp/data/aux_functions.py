@@ -11582,8 +11582,12 @@ def announcement_return(paths: DataPaths) -> None:
            Sun's CCM link) or in the announcement month (IBES). A date in or before
            the month of the period end, or more than ANNOUNCEMENT_MAX_LAG_MONTHS
            after it, counts as no date. A
-           security keeps one announcement per fiscal period end, the earliest (on
-           the same day, the shortest periodicity).
+           security keeps one announcement per fiscal period end and rule, the
+           earliest (on the same day, the shortest periodicity). A US security
+           without CRSP data has both rules: it keeps its US-rule (Compustat) abr,
+           and where that is missing and the announcement in force under the ex-US
+           rule (IBES) is of a Compustat Global report (acc_std_ann or acc_std_qtr),
+           takes the ex-US-rule abr.
         2) abr of an announcement: the sum of ret - mkt_vw (market_returns_daily) over the
            days ABR_WINDOW around it on its country's calendar (_abr_calendar; an
            announcement on a day off takes the day before), from world_dsf returns at most
@@ -11609,6 +11613,22 @@ def announcement_return(paths: DataPaths) -> None:
     first, last = ABR_WINDOW
     periodicity = (
         pl.when(pl.col("source") == "comp_na").then(pl.lit("QTR")).otherwise("periodicity")
+    )
+    # fiscal periods (gvkey, period-end month) with a Compustat Global report
+    global_periods = (
+        pl.concat(
+            [
+                pl.scan_parquet(interim / f"{f}.parquet").select("gvkey", "datadate", "source")
+                for f in ("acc_std_ann", "acc_std_qtr")
+            ]
+        )
+        .filter(pl.col("source") == "GLOBAL")
+        .select(
+            pl.col("gvkey").cast(pl.Utf8),
+            period_end=pl.col("datadate").dt.month_end(),
+            global_filer=pl.lit(True),
+        )
+        .unique(["gvkey", "period_end"])
     )
     announcements = (
         pl.scan_parquet(interim / "announcement_dates.parquet")
@@ -11640,15 +11660,39 @@ def announcement_return(paths: DataPaths) -> None:
         )
         .join(
             pl.scan_parquet(interim / "world_msf.parquet").select(
-                "id", link_eom="eom", excntry="excntry", gvkey=pl.col("gvkey").cast(pl.Utf8)
+                "id",
+                "excntry",
+                link_eom="eom",
+                gvkey=pl.col("gvkey").cast(pl.Utf8),
+                crsp=pl.col("source_crsp") == 1,
             ),
             on=["gvkey", "link_eom"],
         )
-        # US securities take Compustat's dates, the others IBES's
-        .filter((pl.col("excntry") == US_EXCNTRY) == (pl.col("source") == "comp_na"))
-        .sort("id", "datadate", "rdq", "max_age")
-        .unique(["id", "datadate"], keep="first", maintain_order=True)
-        .select("id", "excntry", "eom", "datadate", "rdq", "max_age")
+        .with_columns(us_rule=pl.col("source") == "comp_na", us=pl.col("excntry") == US_EXCNTRY)
+        # the US rule takes Compustat's dates, for every US security; the ex-US rule
+        # IBES's, for every security without CRSP data (US ones as a fallback)
+        .filter(
+            pl.when("us").then(pl.col("us_rule") | ~pl.col("crsp")).otherwise(~pl.col("us_rule"))
+        )
+        .join(
+            global_periods,
+            left_on=["gvkey", pl.col("datadate").dt.month_end()],
+            right_on=["gvkey", "period_end"],
+            how="left",
+        )
+        .sort("id", "us_rule", "datadate", "rdq", "max_age")
+        .unique(["id", "us_rule", "datadate"], keep="first", maintain_order=True)
+        .select(
+            "id",
+            "excntry",
+            "us",
+            "us_rule",
+            "eom",
+            "datadate",
+            "rdq",
+            "max_age",
+            global_filer=pl.col("global_filer").fill_null(False),
+        )
     )
     calendar = _abr_calendar(paths).sort("date")
     window_days = (
@@ -11685,31 +11729,57 @@ def announcement_return(paths: DataPaths) -> None:
         .filter(pl.col("n_days") >= ABR_MIN_DAYS)
     )
     # Each month's announcement of the latest fiscal period so far carries forward to
-    # the months without one
+    # the months without one, per security and rule
     month = pl.col("eom").dt.year() * 12 + pl.col("eom").dt.month()
     period = pl.col("datadate").dt.year() * 12 + pl.col("datadate").dt.month()
-    (
-        pl.scan_parquet(interim / "world_msf.parquet")
-        .select("id", "eom")
+    unit = ["id", "us_rule"]
+    carried = ["datadate", "max_age", "abr", "global_filer"]
+    months = pl.scan_parquet(interim / "world_msf.parquet").select(
+        "id", "eom", us=pl.col("excntry") == US_EXCNTRY, crsp=pl.col("source_crsp") == 1
+    )
+    in_force = (
+        pl.concat(
+            [
+                months.filter("us").with_columns(us_rule=pl.lit(True)),
+                months.filter(~pl.col("crsp")).with_columns(us_rule=pl.lit(False)),
+            ]
+        )
+        .select(*unit, "us", "eom")
         .join(
             announcements.join(abr, on=["id", "rdq"])
-            .sort("id", "eom", "datadate", "rdq")
-            .group_by("id", "eom", maintain_order=True)
-            .agg(pl.col("datadate", "max_age", "abr").last())
+            .sort(*unit, "eom", "datadate", "rdq")
+            .group_by(*unit, "eom", maintain_order=True)
+            .agg(pl.col(carried).last())
             # a later announcement of an earlier fiscal period does not replace one
             .filter(
-                (pl.col("datadate") > pl.col("datadate").cum_max().shift(1).over("id")).fill_null(
+                (pl.col("datadate") > pl.col("datadate").cum_max().shift(1).over(unit)).fill_null(
                     True
                 )
             ),
-            on=["id", "eom"],
+            on=[*unit, "eom"],
             how="left",
         )
-        .sort("id", "eom")
-        .with_columns(pl.col("datadate", "max_age", "abr").forward_fill().over("id"))
+        .sort(*unit, "eom")
+        .with_columns(pl.col(carried).forward_fill().over(unit))
         # none once the next month is too long after the period end
         .filter(month + 1 - period <= pl.col("max_age"))
+    )
+    # a US security without CRSP data keeps its US-rule abr; where that is missing and
+    # the announcement in force under the ex-US rule is of a Compustat Global report
+    # (a firm filing outside North America), it takes the ex-US-rule abr. CRSP
+    # securities take only the US rule
+    ex_us = in_force.filter(~pl.col("us_rule") & (~pl.col("us") | pl.col("global_filer")))
+    (
+        in_force.filter("us_rule")
         .select("id", "eom", "abr")
+        .join(
+            ex_us.select("id", "eom", abr_ex_us="abr"),
+            on=["id", "eom"],
+            how="full",
+            coalesce=True,
+        )
+        .select("id", "eom", abr=pl.coalesce("abr", "abr_ex_us"))
+        .sort("id", "eom")
         .sink_parquet(interim / "announcement_return.parquet")
     )
 
@@ -12433,7 +12503,7 @@ def build_dhs_panel(paths: DataPaths, first_year: int = DHS_FIRST_YEAR) -> pl.Da
     )
 
 
-def _previous_year_be(unit: str) -> pl.Expr:
+def _previous_year_be(*unit: str) -> pl.Expr:
     """be_x of the unit's report for the previous fiscal year (fy - 1); null when the
     unit has none. Rows must be unique per (unit, fy) and sorted by them."""
     consecutive = pl.col("fy") - pl.col("fy").shift(1).over(unit) == 1
@@ -12454,49 +12524,55 @@ def compute_dhs_issuance_characteristics(
         (fy). A signal is null when the book equity (be_x) of the fiscal year before
         its report is missing or negative; for IR, that of fy = June year - 1. NS of
         zero is null, as the authors drop it. One pipeline for every country; the
-        rules that differ are expressions on crsp (a US CRSP security):
-        - US CRSP securities, as the authors' code: a report links to the securities that carry its
-          gvkey at its fiscal year end, one report per security and year (the
-          latest), from Compustat fiscal year first_year (DHS_FIRST_YEAR), whose
-          report has no NS; book equity is lagged along the security, so it may come
-          from the security's previous gvkey. IR needs a return in each of the 60
-          calendar months up to the June, counting from first_year. One departure:
-          the authors also require the security's report of fy = June year,
-          usually filed the next spring, which drops firms that disappear in
-          between (look-ahead).
-        - Other securities (outside the US, and US securities without CRSP data,
-          which get signals but are not in the DHS panel), as the Fama-French and
-          HXZ factors: a report links to the security that carries its gvkey in
-          the June after its fiscal year, from the June of first_year; a security
-          with that June row and no report through its June gvkey takes the latest
+        rules that differ are expressions on us_rule:
+        - US rule, every US security, as the authors' code: a report links to the
+          securities that carry its gvkey at its fiscal year end, one report per
+          security and year (the latest), from Compustat fiscal year first_year
+          (DHS_FIRST_YEAR), whose report has no NS; book equity is lagged along the
+          security, so for a CRSP permno it may come from its previous gvkey. IR
+          needs a return in each of the 60 calendar months up to the June, counting
+          from first_year. One departure: the authors also require the security's
+          report of fy = June year, usually filed the next spring, which drops firms
+          that disappear in between (look-ahead).
+        - Ex-US rule, every security without CRSP data, as the Fama-French and HXZ
+          factors: a report links to the security that carries its gvkey in the
+          June after its fiscal year, from the June of first_year; a security with
+          that June row and no report through its June gvkey takes the latest
           report of the year through the gvkey on its row in the fiscal year-end
-          month. Book equity is lagged along the gvkey. A report announced after the June
-          (_report_announcements) is not known at the sort and drops before the
-          latest report of the year is picked (drop_late_reports, as the
-          Fama-French factors), so an earlier record of the same year that was
-          public by June takes its place; without one, the stock has neither signal
-          that year. A report without an announcement date counts as known, as the
-          June t / fiscal year t - 1 convention assumes.
+          month. Book equity is lagged along the gvkey. A report announced after
+          the June (_report_announcements) is not known at the sort and drops
+          before the latest report of the year is picked (drop_late_reports), so
+          an earlier record of the same year that was public by June takes its
+          place; without one, the stock has neither signal that year. A report
+          without an announcement date counts as known, as the June t / fiscal
+          year t - 1 convention assumes.
+        A security outside the US takes the ex-US rule; a CRSP security the US
+        rule. A US security without CRSP data takes the US rule, and where that
+        gives a signal no value and its firm's report under the ex-US rule is from
+        Compustat Global (a firm filing outside North America), the ex-US-rule
+        signal; the DHS panel does not sort these securities.
     Steps:
-        1) The latest report per gvkey and fy: of every report for CRSP
-           securities, of those known at the June for the others.
-        2) Each report linked to its securities in world_data_prelim (CRSP at the
-           fiscal year end; the others in the June, else at the fiscal year end),
-           one per security and fy, with the previous year's book
+        1) The latest report per gvkey and fy: every report for the US rule, those
+           known at the June for the ex-US rule.
+        2) Each report linked to its securities in world_data_prelim (US rule at
+           the fiscal year end; ex-US rule in the June, else at the fiscal year
+           end), one per security, rule and fy, with the previous year's book
            equity; NS for June fy + 1.
         3) IR of each June row, with the book equity of its fy - 1 report.
+        4) Per security and June, the rule's signals; the Compustat Global
+           fallback for US securities without CRSP data.
     Output:
         Eager [id, port_year, ns, ir], one row per security and June (port_year)
         with either signal.
     """
     interim = paths.interim_dir
-    crsp = pl.col("crsp")
     annual = (
         pl.scan_parquet(interim / "acc_std_ann.parquet")
         .filter(pl.col("gvkey").is_not_null() & pl.col("source").is_not_null())
         .select(
             pl.col("gvkey").cast(pl.Utf8),
             "datadate",
+            "source",
             "be_x",
             "csho_gr1",
             fy=pl.col("datadate").dt.year().cast(pl.Int32),
@@ -12509,74 +12585,83 @@ def compute_dhs_issuance_characteristics(
         )
 
     reports = latest_per_year(annual)
-    # CRSP securities take every report, as the authors' code; the others only those
+    # the US rule takes every report, as the authors' code; the ex-US rule only those
     # known at the June sort
     records = pl.concat(
         [
-            reports.with_columns(crsp=pl.lit(True)),
+            reports.with_columns(us_rule=pl.lit(True)),
             latest_per_year(
                 drop_late_reports(annual.collect(), _report_announcements(paths)).lazy()
-            ).with_columns(crsp=pl.lit(False)),
+            ).with_columns(us_rule=pl.lit(False)),
         ]
     )
-    securities = (
-        pl.scan_parquet(interim / "world_data_prelim.parquet")
-        .with_columns(crsp=pl.col("source_crsp") == 1)
-        .select(
-            "crsp",
-            "eom",
-            "ret",
-            "ret_lag_dif",
-            pl.col("id").cast(pl.Int64),
-            gvkey=pl.col("gvkey").cast(pl.Utf8),
-            ir=-pl.col("eqnpo_60m"),
-        )
+    rows = pl.scan_parquet(interim / "world_data_prelim.parquet").select(
+        "eom",
+        "ret",
+        "ret_lag_dif",
+        pl.col("id").cast(pl.Int64),
+        gvkey=pl.col("gvkey").cast(pl.Utf8),
+        ir=-pl.col("eqnpo_60m"),
+        us=pl.col("excntry") == US_EXCNTRY,
+        crsp=pl.col("source_crsp") == 1,
     )
+    # a US security takes the US rule, any other the ex-US rule; a US security without
+    # CRSP data takes both, and the choice is made at the end
+    securities = pl.concat(
+        [
+            rows.filter("us").with_columns(us_rule=pl.lit(True)),
+            rows.filter(~pl.col("crsp")).with_columns(us_rule=pl.lit(False)),
+        ]
+    ).drop("crsp")
+    us_rule = pl.col("us_rule")
+    unit = ["id", "us_rule"]
     june_year = pl.col("eom").dt.year().cast(pl.Int32)
     # Compustat's fiscal year: one ending in January to May belongs to the year before
     fyear = pl.col("datadate").dt.year() - (pl.col("datadate").dt.month() <= 5).cast(pl.Int32)
     link_eom = (
-        pl.when(crsp)
+        pl.when(us_rule)
         .then(pl.col("datadate").dt.month_end())
         .otherwise(pl.date(pl.col("fy") + 1, 6, 30))
     )
     ns = pl.col("csho_gr1").log1p()
-    gvkeys = securities.filter(pl.col("gvkey").is_not_null()).select("crsp", "eom", "gvkey", "id")
-    records = records.filter(
-        pl.when(crsp).then(fyear >= first_year).otherwise(pl.col("fy") + 1 >= first_year)
+    gvkeys = securities.filter(pl.col("gvkey").is_not_null()).select(
+        "us_rule", "eom", "gvkey", "id", "us"
     )
-    at_link_eom = records.with_columns(eom=link_eom).join(gvkeys, on=["crsp", "gvkey", "eom"])
-    # elsewhere, as the Fama-French and HXZ factors: a security with a June row and
+    records = records.filter(
+        pl.when(us_rule).then(fyear >= first_year).otherwise(pl.col("fy") + 1 >= first_year)
+    )
+    at_link_eom = records.with_columns(eom=link_eom).join(gvkeys, on=["us_rule", "gvkey", "eom"])
+    # ex-US rule, as the Fama-French and HXZ factors: a security with a June row and
     # no report through its June gvkey takes one through the gvkey on its row in the
     # fiscal year-end month (a link that ended or moved before the June)
     at_fiscal_end = (
-        records.filter(~crsp)
+        records.filter(~us_rule)
         .with_columns(eom=pl.col("datadate").dt.month_end())
-        .join(gvkeys, on=["crsp", "gvkey", "eom"])
+        .join(gvkeys, on=["us_rule", "gvkey", "eom"])
         .join(
-            securities.filter(~crsp & (pl.col("eom").dt.month() == 6)).select(
+            securities.filter(~us_rule & (pl.col("eom").dt.month() == 6)).select(
                 "id", fy=june_year - 1
             ),
             on=["id", "fy"],
             how="semi",
         )
-        .join(at_link_eom, on=["id", "fy"], how="anti")
+        .join(at_link_eom.filter(~us_rule), on=["id", "fy"], how="anti")
     )
     linked = (
         pl.concat([at_link_eom, at_fiscal_end])
-        .sort("id", "fy", "datadate", "gvkey")
-        .unique(["id", "fy"], keep="last", maintain_order=True)
-        .with_columns(be_security=_previous_year_be("id"))
+        .sort(*unit, "fy", "datadate", "gvkey")
+        .unique([*unit, "fy"], keep="last", maintain_order=True)
+        .with_columns(be_security=_previous_year_be(*unit))
         .join(
             reports.select("gvkey", be_company="be_x", fy=pl.col("fy") + 1),
             on=["gvkey", "fy"],
             how="left",
         )
         .with_columns(
-            ns=pl.when(~crsp | (fyear > first_year)).then(ns),
-            # the book equity of the previous report: in the US the security's,
-            # elsewhere the company's
-            be_prev=pl.when(crsp).then("be_security").otherwise("be_company"),
+            ns=pl.when(~us_rule | (fyear > first_year)).then(ns),
+            # the book equity of the previous report: under the US rule the
+            # security's, under the ex-US rule the company's
+            be_prev=pl.when(us_rule).then("be_security").otherwise("be_company"),
         )
     )
     full_window = (
@@ -12584,30 +12669,55 @@ def compute_dhs_issuance_characteristics(
         & (pl.col("ret_lag_dif") == 1)
         & (pl.col("eom").dt.year() >= first_year)
     )
-    # US: 60 returns in the 60 calendar months up to the June
+    # US rule: 60 returns in the 60 calendar months up to the June
     has_60_returns = (pl.col("n_valid") == 60) & (
         pl.col("first_eom") == pl.col("eom").dt.offset_by("-59mo").dt.month_end()
     )
     ir = (
-        securities.sort("id", "eom")
+        securities.sort(*unit, "eom")
         .with_columns(
-            n_valid=full_window.cast(pl.Int32).rolling_sum(60, min_samples=60).over("id"),
-            first_eom=pl.col("eom").shift(59).over("id"),
+            n_valid=full_window.cast(pl.Int32).rolling_sum(60, min_samples=60).over(unit),
+            first_eom=pl.col("eom").shift(59).over(unit),
         )
         .filter((pl.col("eom").dt.month() == 6) & (june_year >= first_year))
-        .select(
-            "id",
-            port_year=june_year,
-            ir=pl.when(~crsp | has_60_returns).then(pl.col("ir")),
-        )
+        .select(*unit, "us", port_year=june_year, ir=pl.when(~us_rule | has_60_returns).then("ir"))
         # the IR of June t needs only the report known by then, of fy t - 1
-        .join(linked.select("id", "be_x", port_year=pl.col("fy") + 1), on=["id", "port_year"])
-        .select("id", "port_year", ir=pl.when(pl.col("be_x") >= 0).then(pl.col("ir")))
+        .join(linked.select(*unit, "be_x", port_year=pl.col("fy") + 1), on=[*unit, "port_year"])
+        .select(*unit, "us", "port_year", ir=pl.when(pl.col("be_x") >= 0).then(pl.col("ir")))
     )
     valid_ns = (pl.col("be_prev") >= 0) & (pl.col("ns") != 0)
+    signals = (
+        linked.select(
+            *unit,
+            "us",
+            port_year=pl.col("fy") + 1,
+            ns=pl.when(valid_ns).then(pl.col("ns")),
+            global_filer=pl.col("source") == "GLOBAL",
+        )
+        .join(ir, on=[*unit, "port_year"], how="full", coalesce=True)
+        .with_columns(us=pl.coalesce("us", "us_right"))
+    )
+    # a US security without CRSP data keeps its US-rule signal; where that is missing
+    # and its report of fy t - 1 under the ex-US rule is from Compustat Global (a
+    # firm filing outside North America), it takes the ex-US-rule signal. CRSP
+    # securities take only the US rule
+    ex_us = signals.filter(~us_rule & (~pl.col("us") | pl.col("global_filer").fill_null(False)))
     return (
-        linked.select("id", port_year=pl.col("fy") + 1, ns=pl.when(valid_ns).then(pl.col("ns")))
-        .join(ir, on=["id", "port_year"], how="full", coalesce=True)
+        signals.filter(us_rule)
+        .select("id", "port_year", "ns", "ir")
+        .join(
+            ex_us.select("id", "port_year", "ns", "ir"),
+            on=["id", "port_year"],
+            how="full",
+            coalesce=True,
+            suffix="_ex_us",
+        )
+        .select(
+            "id",
+            "port_year",
+            ns=pl.coalesce("ns", "ns_ex_us"),
+            ir=pl.coalesce("ir", "ir_ex_us"),
+        )
         .filter(pl.col("ns").is_not_null() | pl.col("ir").is_not_null())
         .collect()
     )
