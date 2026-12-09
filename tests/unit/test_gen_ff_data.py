@@ -54,11 +54,11 @@ from jkp.data.config import (
 def _apply_eligible(df: pl.DataFrame, sort: str) -> pl.Series:
     """Evaluate the sort's eligibility (ff_sort_definitions) on df, returning the boolean Series.
 
-    Frames without dec_me get a positive December ME so the gates test their
-    other conditions.
+    Frames without dec_universe are in the December universe so the gates test
+    their other conditions.
     """
-    if "dec_me" not in df.columns:
-        df = df.with_columns(dec_me=pl.lit(1.0))
+    if "dec_universe" not in df.columns:
+        df = df.with_columns(dec_universe=pl.lit(True))
     return df.select(ff_sort_definitions()[sort][2].alias("elig"))["elig"]
 
 
@@ -108,6 +108,15 @@ class TestFFBmEligible:
         df = pl.DataFrame({"beme": [1.0], "me": [-1.0]})
         result = _apply_eligible(df, "bm")
         assert result[0] is False
+
+    @pytest.mark.parametrize("dec_universe", [None, False])
+    def test_not_in_december_universe_fails(self, dec_universe):
+        """A beme from December ME outside the FF universe does not sort."""
+        df = pl.DataFrame(
+            {"beme": [1.0], "me": [1.0], "dec_universe": [dec_universe]},
+            schema_overrides={"dec_universe": pl.Boolean},
+        )
+        assert _apply_eligible(df, "bm")[0] is False
 
     def test_vectorised_mixed(self):
         """Null beme propagates as null; False inputs produce False."""
@@ -181,12 +190,13 @@ class TestFFOpEligible:
         assert result.to_list() == [True, False, False, False]
 
     @pytest.mark.parametrize("excntry", [US_EXCNTRY, "GBR"])
-    @pytest.mark.parametrize("dec_me", [None, 0.0])
-    def test_no_dec_me_fails(self, excntry, dec_me):
-        """French: RMW needs Dec(t-1) ME as well as June ME, in every country."""
+    @pytest.mark.parametrize("dec_universe", [None, False])
+    def test_not_in_december_universe_fails(self, excntry, dec_universe):
+        """French: RMW needs Dec(t-1) ME in the universe as well as June ME, in every
+        country."""
         df = pl.DataFrame(
-            {"me": [1.0], "dec_me": [dec_me], "be": [1.0], "op": [0.5]},
-            schema_overrides={"dec_me": pl.Float64},
+            {"me": [1.0], "dec_universe": [dec_universe], "be": [1.0], "op": [0.5]},
+            schema_overrides={"dec_universe": pl.Boolean},
         ).with_columns(excntry=pl.lit(excntry))
         assert _apply_eligible(df, "op")[0] is False
 
@@ -232,12 +242,13 @@ class TestFFInvEligible:
         assert _apply_eligible(df, "inv")[0] is True
 
     @pytest.mark.parametrize("excntry", [US_EXCNTRY, "GBR"])
-    @pytest.mark.parametrize("dec_me", [None, 0.0])
-    def test_no_dec_me_fails(self, excntry, dec_me):
-        """French: CMA needs Dec(t-1) ME as well as June ME, in every country."""
+    @pytest.mark.parametrize("dec_universe", [None, False])
+    def test_not_in_december_universe_fails(self, excntry, dec_universe):
+        """French: CMA needs Dec(t-1) ME in the universe as well as June ME, in every
+        country."""
         df = pl.DataFrame(
-            {"me": [1.0], "dec_me": [dec_me], "inv": [0.1]},
-            schema_overrides={"dec_me": pl.Float64},
+            {"me": [1.0], "dec_universe": [dec_universe], "inv": [0.1]},
+            schema_overrides={"dec_universe": pl.Boolean},
         ).with_columns(excntry=pl.lit(excntry))
         assert _apply_eligible(df, "inv")[0] is False
 
@@ -324,6 +335,7 @@ def _june(
             "id": list(range(n)),
             "beme": vals,
             "me": me or [1.0] * n,
+            "dec_universe": [True] * n,
             "bp_pool": [bp_pool] * n,
         },
         schema_overrides={"beme": pl.Float64},
@@ -379,6 +391,7 @@ class TestFFBreakpoints:
                 "id": pl.Int64,
                 "beme": pl.Float64,
                 "me": pl.Float64,
+                "dec_universe": pl.Boolean,
                 "bp_pool": pl.Boolean,
             }
         )
@@ -398,7 +411,7 @@ class TestFFBreakpoints:
                 "id": list(range(20)),
                 "op": [float(i) * 0.1 for i in range(1, 21)],
                 "me": [1.0] * 20,
-                "dec_me": [1.0] * 20,
+                "dec_universe": [True] * 20,
                 "be": [1.0] * 20,
                 "bp_pool": [True] * 20,
             }
@@ -416,7 +429,7 @@ class TestFFBreakpoints:
                 "id": list(range(20)),
                 "inv": [float(i) * 0.05 for i in range(1, 21)],
                 "me": [1.0] * 20,
-                "dec_me": [1.0] * 20,
+                "dec_universe": [True] * 20,
                 "bp_pool": [True] * 20,
             }
         )
@@ -427,7 +440,7 @@ class TestFFBreakpoints:
         """A country-date with the size median forms each sort that has its own
         breakpoints: no B/M breakpoints leaves bm null but still forms INV."""
         june = _june(10, [None] * 10).with_columns(
-            inv=pl.Series([float(i) for i in range(1, 11)]), dec_me=pl.lit(1.0)
+            inv=pl.Series([float(i) for i in range(1, 11)]), dec_universe=pl.lit(True)
         )
         bp = _ff_breakpoints(june, ["bm", "inv"], 1)
         assert bp.height == 1
@@ -451,6 +464,7 @@ class TestFFBreakpoints:
                 "id": list(range(8)),
                 "beme": [1.0, 2.0, 3.0, None, None, None, None, 4.0],
                 "me": [10.0, 20.0, 30.0, 40.0, 50.0, 0.0, 0.0, 1.0],
+                "dec_universe": [True] * 8,
                 "bp_pool": [True] * 7 + [False],
             }
         )
@@ -613,10 +627,16 @@ def _dec_panel(rows: list[tuple[str, int, float | None]]) -> pl.DataFrame:
 
 
 def _annual_signals(
-    test_paths, monkeypatch, records: pl.DataFrame, panel: pl.DataFrame, permcos: dict[int, int]
+    test_paths,
+    monkeypatch,
+    records: pl.DataFrame,
+    panel: pl.DataFrame,
+    permcos: dict[int, int],
+    december: list[dict] | None = None,
 ) -> dict[int, dict]:
     """compute_ff_annual_characteristics with the accounting records fed in directly. world_msf lists
-    every record's security: a CRSP security with its permco (permcos), else Compustat."""
+    every record's security in June 2020: a CRSP security with its permco (permcos), else
+    Compustat; `december` adds world_msf rows at December 2019."""
     _write_world_msf(
         test_paths,
         [
@@ -627,7 +647,8 @@ def _annual_signals(
                 "permco": permcos.get(i),
             }
             for i in records["id"].unique().to_list()
-        ],
+        ]
+        + (december or []),
     )
     monkeypatch.setattr(af, "load_jkp_annual_accounting", lambda paths: None)
     monkeypatch.setattr(af, "select_ff_fiscal_records", lambda acc: None)
@@ -644,7 +665,8 @@ def _annual_signals(
 
 class TestComputeFFAnnualCharacteristics:
     """compute_ff_annual_characteristics: one row per unit with the accounting of fiscal y-1 and
-    the panel's December y-1 ME; a unit not in the panel that December has no ME."""
+    December y-1 ME, the panel's for a unit in the universe that December (dec_universe),
+    else world_msf's."""
 
     @staticmethod
     def _run(test_paths, monkeypatch) -> dict[int, dict]:
@@ -659,8 +681,9 @@ class TestComputeFFAnnualCharacteristics:
                 ("g32", 32, 30.0, 0.2, None, fy),
             ]
         )
-        # 11 has ME 0, 12 is outside the universe that December, 13 has no December
-        # row (halted); 31 has December ME but no accounting
+        # 11 has ME 0, 12 is outside the universe that December (world_msf ME 45),
+        # 13 has no December row (halted); 31 has December ME but no accounting; 32 is
+        # a US company outside the universe that December, with company ME 90
         panel = _dec_panel(
             [
                 ("GBR", 10, 50.0),
@@ -669,11 +692,18 @@ class TestComputeFFAnnualCharacteristics:
                 (US_EXCNTRY, 31, 70.0),
             ]
         )
-        return _annual_signals(test_paths, monkeypatch, records, panel, {30: 30, 32: 32})
+        dec = date(2019, 12, 31)
+        december = [
+            {"id": 10, "eom": dec, "source_crsp": 0, "excntry": "GBR", "me": 51.0},
+            {"id": 12, "eom": dec, "source_crsp": 0, "excntry": "GBR", "me": 45.0},
+            {"id": 32, "eom": dec, "me": 30.0, "me_company": 90.0},
+        ]
+        return _annual_signals(test_paths, monkeypatch, records, panel, {30: 30, 32: 32}, december)
 
     def test_row_dec_me_and_beme(self, test_paths, monkeypatch):
+        """In the universe that December: the panel's ME, not world_msf's."""
         r = self._run(test_paths, monkeypatch)[10]
-        assert r["dec_me"] == 50.0
+        assert r["dec_me"] == 50.0 and r["dec_universe"]
         assert r["beme"] == pytest.approx(25.0 / 50.0)
 
     def test_zero_dec_me_nulls_beme_only(self, test_paths, monkeypatch):
@@ -688,22 +718,22 @@ class TestComputeFFAnnualCharacteristics:
         assert r["dec_me"] is None and r["beme"] is None
         assert r["op"] == pytest.approx(0.1)
 
-    def test_unit_outside_universe_in_december_has_no_dec_me(self, test_paths, monkeypatch):
-        """A unit absent from the panel in December (e.g. a secondary line) keeps
-        its accounting but has no December ME, so no beme."""
+    def test_unit_outside_universe_in_december_uses_world_msf(self, test_paths, monkeypatch):
+        """A unit absent from the panel in December (e.g. a secondary line) takes its
+        world_msf December ME, so it has a beme, and is not in the December universe."""
         r = self._run(test_paths, monkeypatch)[12]
-        assert r["dec_me"] is None and r["beme"] is None
-        assert r["be"] == 25.0
+        assert (r["be"], r["dec_me"], r["dec_universe"]) == (25.0, 45.0, False)
+        assert r["beme"] == pytest.approx(25.0 / 45.0)
 
     def test_us_crsp_uses_linked_accounting_and_panel_me(self, test_paths, monkeypatch):
         r = self._run(test_paths, monkeypatch)[30]
         assert (r["be"], r["dec_me"]) == (40.0, 60.0)
         assert r["beme"] == pytest.approx(40.0 / 60.0)
 
-    def test_us_dec_me_needs_december(self, test_paths, monkeypatch):
+    def test_us_outside_universe_uses_company_me(self, test_paths, monkeypatch):
+        """A US company outside the universe that December takes me_company."""
         r = self._run(test_paths, monkeypatch)[32]
-        assert r["dec_me"] is None and r["beme"] is None
-        assert r["be"] == 30.0
+        assert (r["be"], r["dec_me"], r["dec_universe"]) == (30.0, 90.0, False)
 
     def test_dec_me_without_accounting_kept(self, test_paths, monkeypatch):
         r = self._run(test_paths, monkeypatch)[31]
@@ -1636,6 +1666,7 @@ def _june_with_bp(
             "id": list(range(n)),
             "beme": beme_vals,
             "me": me_vals,
+            "dec_universe": [True] * n,
         }
     )
     breaks = pl.DataFrame(
@@ -1698,7 +1729,9 @@ class TestAssignFFPortfolios:
     def test_two_sorts(self):
         """Each sort gets its own column: OP labels W/N/R after the size letter."""
         june, breaks = _june_with_bp([1.0, 1.0], [1.0, 3.0], 2.0, 0.5, 1.5)
-        june = june.with_columns(dec_me=pl.lit(1.0), be=pl.lit(1.0), op=pl.Series([0.1, 0.9]))
+        june = june.with_columns(
+            dec_universe=pl.lit(True), be=pl.lit(1.0), op=pl.Series([0.1, 0.9])
+        )
         breaks = breaks.with_columns(op_lo=pl.lit(0.3), op_hi=pl.lit(0.6))
         result = assign_ff_portfolios(june, breaks, ["bm", "op"])
         assert result["bm_port"].to_list() == ["SM", "BM"]

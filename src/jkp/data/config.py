@@ -330,15 +330,16 @@ HXZ_ROW_START = date(1967, 1, 1)
 # so a quarter ending in month m serves holding months up to m + 7.
 HXZ_US_ROE_MAX_LAG_MONTHS = 7
 
-# Ex-US annual Roe is usable from the month after its announcement (announcement_dates)
-# to MAX months after the announcement (an announcement more than
-# ANNOUNCEMENT_MAX_LAG_MONTHS after the fiscal year end counts as no date). A report
-# without an announcement date counts as
-# announced the month before FALLBACK months after the fiscal year end, so it is usable
-# from FALLBACK months on: our choice, by which about 90% of the dated reports have
-# been announced.
-HXZ_ROW_ROE_FALLBACK_LAG_MONTHS = 6
-HXZ_ROW_ROE_MAX_LAG_MONTHS = 18
+# Ex-US Roe, from annual and quarterly reports (Stambaugh and Yuan's timing, as the
+# SY builder): a report without an announcement date (announcement_dates; one more
+# than ANNOUNCEMENT_MAX_LAG_MONTHS after the period end counts as none) counts as
+# announced at the end of the FALLBACK-th month after its period end, so it is usable
+# from the month after. A month more than the firm's reporting interval (at most 12
+# months) plus STALE_EXTRA months after the period end has no Roe. Quarterly Roe is
+# multiplied by QTR_SCALE, to the annual scale of the annual reports it is sorted with.
+HXZ_ROW_ROE_FALLBACK_LAG_MONTHS = 3
+HXZ_ROW_ROE_STALE_EXTRA_MONTHS = 3
+HXZ_ROW_ROE_QTR_SCALE = 4
 
 # Earnings announcement return (abr): the stock's return minus its country's market
 # return over the days from ABR_WINDOW[0] to ABR_WINDOW[1] around the announcement on

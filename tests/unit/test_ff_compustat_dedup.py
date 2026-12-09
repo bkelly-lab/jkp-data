@@ -227,18 +227,29 @@ def test_drop_late_reports(test_paths: DataPaths) -> None:
 
 
 def test_ff_link_accounting_ex_us_securities_use_ex_us_comp(test_paths: DataPaths) -> None:
-    # A US CRSP security links to comp, a security not from CRSP to ex_us_comp.
+    # A US security, from CRSP or not (an ADR or over-the-counter line), links to
+    # comp, French's timing; a security outside the US links to ex_us_comp.
+    june = date(2020, 6, 30)
     pl.DataFrame(
-        [(10001, date(2020, 6, 30), "001", 1), (20001, date(2020, 6, 30), "002", 0)],
-        schema={"id": pl.Int64, "eom": pl.Date, "gvkey": pl.String, "source_crsp": pl.Int64},
+        [
+            (10001, june, "001", 1, "USA"),
+            (20002, june, "002", 0, "GBR"),
+            (20004, june, "004", 0, "USA"),
+        ],
+        schema={
+            "id": pl.Int64,
+            "eom": pl.Date,
+            "gvkey": pl.String,
+            "source_crsp": pl.Int64,
+            "excntry": pl.String,
+        },
         orient="row",
-    ).with_columns(excntry=pl.lit("GBR")).write_parquet(
-        test_paths.interim_dir / "world_msf.parquet"
-    )
-    comp = _comp([("001", 2019, 50.0, None, None), ("002", 2019, 50.0, None, None)])
-    ex_us_comp = _comp([("001", 2019, 70.0, None, None), ("002", 2019, 70.0, None, None)])
+    ).write_parquet(test_paths.interim_dir / "world_msf.parquet")
+    gvkeys = ["001", "002", "004"]
+    comp = _comp([(g, 2019, 50.0, None, None) for g in gvkeys])
+    ex_us_comp = _comp([(g, 2019, 70.0, None, None) for g in gvkeys])
     out = link_accounting_to_securities(test_paths, comp, ex_us_comp=ex_us_comp)
-    assert sorted(out.select("id", "be").rows()) == [(10001, 50.0), (20001, 70.0)]
+    assert sorted(out.select("id", "be").rows()) == [(10001, 50.0), (20002, 70.0), (20004, 50.0)]
 
 
 def test_compute_ff_annual_characteristics_late_report_gives_way(test_paths: DataPaths) -> None:
@@ -256,6 +267,8 @@ def test_compute_ff_annual_characteristics_late_report_gives_way(test_paths: Dat
         excntry=pl.lit("GBR"),
         source_crsp=pl.lit(0),
         permco=pl.lit(None, dtype=pl.Int64),
+        me=pl.lit(None, dtype=pl.Float64),
+        me_company=pl.lit(None, dtype=pl.Float64),
     ).write_parquet(test_paths.interim_dir / "world_msf.parquet")
     march, december = date(2019, 3, 31), date(2019, 12, 31)
     pl.DataFrame(
