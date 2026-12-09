@@ -523,8 +523,7 @@ SY_MGMT_ANOMALIES = [
     "ASSET_GROWTH",
     "STOCK_ISSUE",
 ]
-# SY's CRSP sample starts in 1920; ours: ex US from 1963, SY's first factor year.
-SY_US_START = date(1920, 1, 1)
+# Ours: ex US from 1963, SY's first factor year.
 SY_EXUS_START = date(1963, 1, 1)
 # SY: the first factor month.
 SY_START_FACTOR = date(1963, 1, 1)

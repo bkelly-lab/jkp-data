@@ -112,7 +112,6 @@ from .config import (
     SY_SIZE_Q,
     SY_START_FACTOR,
     SY_US_MIN_PRC,
-    SY_US_START,
     US_EXCNTRY,
 )
 from .output_writer import write_dataframe
@@ -14953,34 +14952,20 @@ def _write_split_by_key(
     )
 
 
-def _sy_crsp_universe() -> pl.Expr:
-    """CIZ rows of SY's US universe: ordinary common shares of US-incorporated corporations
-    on NYSE, AMEX or NASDAQ, regular-way and actively trading (the legacy SHRCD 10/11,
-    EXCHCD 1/2/3 screen)."""
-    return (
-        (pl.col("sharetype") == "NS")
-        & (pl.col("securitytype") == "EQTY")
-        & (pl.col("securitysubtype") == "COM")
-        & (pl.col("usincflg") == "Y")
-        & pl.col("issuertype").is_in(["ACOR", "CORP"])
-        & pl.col("primaryexch").is_in(["N", "A", "Q"])
-        & (pl.col("conditionaltype") == "RW")
-        & (pl.col("tradingstatusflg") == "A")
-    )
-
-
 def load_sy_universe(paths: DataPaths) -> pl.LazyFrame:
     """
     Description:
         Every security-month of world_msf with the returns and flags SY's sample and
         portfolios use. Returns, ME and price are JKP's in every country (in the US,
         CRSP's with delisting returns, prepare_crsp_sf); a return spanning a gap
-        (ret_lag_dif != 1) is null. A US row is in the universe when its CRSP CIZ row
-        passes _sy_crsp_universe and it has a price, a return and positive ME;
-        elsewhere, from SY_EXUS_START when it is in JKP's main sample (common, primary
-        security, main observation, main exchange).
+        (ret_lag_dif != 1) is null. The universe (sy_univ) is the Fama-French one
+        (load_ff_universe): the listing conditions hold at the start or the end of the
+        month, so a stock that delists mid-month keeps its last return. A US row also
+        needs CIZ's active, regular-way status at the month end (active_rw), SY's
+        remaining screen, and a price, a return and positive ME; elsewhere the row is
+        from SY_EXUS_START.
     Steps:
-        1) World rows, the CIZ screen of the month joined on (permno, eom).
+        1) World rows, the load_ff_universe rows of the month joined on (sec, eom).
         2) sy_univ per row from is_us; nyse is a US NYSE listing; in_main, JKP's main
            sample; scored, a row that can carry anomaly values and scores (US: price,
            return and positive ME; elsewhere from SY_EXUS_START, with a country).
@@ -14989,21 +14974,15 @@ def load_sy_universe(paths: DataPaths) -> pl.LazyFrame:
         in_main, scored, nyse].
     """
     is_us = pl.col("excntry") == US_EXCNTRY
-    raw = (
-        pl.scan_parquet(paths.raw_tables_dir / "crsp_msf_v2.parquet")
-        .filter(pl.col("mthcaldt").is_between(SY_US_START, END_DATE))
-        .select(
-            pl.col("permno").cast(pl.Int64),
-            eom=pl.col("mthcaldt").cast(pl.Date).dt.month_end(),
-            crsp_univ=_sy_crsp_universe().fill_null(False),
-        )
+    ff = load_ff_universe(paths, "monthly").select(
+        "active_rw", id="sec", eom="date", in_ff=pl.lit(True)
     )
     lf = (
         pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
         .with_columns(pl.col("id").cast(pl.Int64))
-        .join(raw, left_on=["id", "eom"], right_on=["permno", "eom"], how="left")
+        .join(ff, on=["id", "eom"], how="left")
     )
-    crsp_univ = pl.col("crsp_univ").fill_null(False)
+    in_ff = pl.col("in_ff").fill_null(False)
     ret = pl.when(pl.col("ret_lag_dif") == 1).then(pl.col("ret")).cast(pl.Float64)
     usable = pl.col("prc").is_not_null() & (pl.col("me") > 0) & pl.col("ret").is_not_null()
     main_sample = (
@@ -15022,10 +15001,12 @@ def load_sy_universe(paths: DataPaths) -> pl.LazyFrame:
         prc=pl.col("prc").cast(pl.Float64).abs(),
         size_grp="size_grp",
         source_crsp="source_crsp",
-        sy_univ=pl.when(is_us)
-        .then(crsp_univ & usable)
-        .otherwise(main_sample & (pl.col("eom") >= SY_EXUS_START))
-        .fill_null(False),
+        sy_univ=(
+            in_ff
+            & pl.when(is_us)
+            .then(pl.col("active_rw") & usable)
+            .otherwise(pl.col("eom") >= SY_EXUS_START)
+        ).fill_null(False),
         in_main=main_sample,
         scored=pl.when(is_us)
         .then(usable)

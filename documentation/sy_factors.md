@@ -173,8 +173,14 @@ aux_functions.py:
 - **Universe, US:** ordinary common shares of US-incorporated corporations on
   NYSE, AMEX or NASDAQ, regular way and actively trading, from CRSP's CIZ
   files; this is the legacy share code 10 and 11 and exchange code 1, 2 and 3
-  screen. The sample starts in 1920, CRSP's first year. A month needs a
-  positive ME, a price and a return.
+  screen. The sample starts with CRSP. A month needs a positive ME, a price and
+  a return.
+- **Listing timing:** the universe is the Fama-French factors' one
+  (`load_ff_universe`): a stock-month is kept when the listing conditions (US:
+  common share, US-incorporated, NYSE, AMEX or NASDAQ; ex US: JKP's main
+  sample) hold at the start or the end of the month, so a stock that delists
+  mid-month keeps that month's return. In the US, active and regular-way
+  trading is required at the month end, as CIZ reports it there.
 
 ## Choices for countries outside the US and for this data set
 
@@ -263,7 +269,6 @@ we chose it.
 
 | Constant | Value | Source | Meaning |
 |---|---|---|---|
-| `SY_US_START` | 1920-01-01 | SY | First month of the US sample |
 | `SY_EXUS_START` | 1963-01-01 | Ours | First month ex US, SY's first factor year |
 | `SY_START_FACTOR` | 1963-01-01 | SY | First factor month |
 | `SY_US_MIN_PRC` | 5.0 | SY | US stocks priced at $5 or less at t-1 are not in the ranking sample |
