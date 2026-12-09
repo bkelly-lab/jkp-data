@@ -38,6 +38,7 @@ RAW_FILES: tuple[str, ...] = (
     "ibes_actu_epsint.parquet",
     "comp_security.parquet",
     "comp_g_security.parquet",
+    "crsp_a_indexes_msp500.parquet",
 )
 INTERIM_FILES: tuple[str, ...] = (
     "world_msf.parquet",
@@ -45,6 +46,8 @@ INTERIM_FILES: tuple[str, ...] = (
     "acc_std_ann.parquet",
     "achars_world.parquet",
     "acc_std_qtr.parquet",
+    "qchars_world.parquet",
+    "market_chars_m.parquet",
     "market_returns_daily.parquet",
     "world_data_prelim.parquet",
 )

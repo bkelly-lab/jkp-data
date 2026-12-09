@@ -1236,6 +1236,102 @@ def write_synthetic_wrds(out_dir: Path, seed: int = SEED) -> None:
     _write(acc_std_ann, out_dir, "acc_std_ann")
     _write(gen_world_data_prelim(world_msf, drng), out_dir, "world_data_prelim")
 
+    # SY inputs, from their own stream so the inputs above do not depend on them.
+    write_sy_inputs(out_dir, np.random.default_rng(seed + 4))
+
+
+def write_sy_inputs(out_dir: Path, rng: np.random.Generator) -> None:
+    """Add the inputs of ``gen_sy_data`` the other builders do not read.
+
+    Extra balance-sheet items on ``acc_std_ann``; ``at`` and ``rdq`` on ``acc_std_qtr``; the
+    annual characteristics ``achars_world`` lacks (SY's anomalies and the distress inputs);
+    ``qchars_world`` (quarterly niq_at and distress inputs, on each ``comp_fundq`` quarter);
+    ``market_chars_m`` (ret_12_1, eqnpo_12m); and a monthly S&P 500 table. Existing columns keep their values.
+    """
+
+    def uniform(n: int, lo: float, hi: float) -> pl.Series:
+        return pl.Series(rng.uniform(lo, hi, n))
+
+    def normal(n: int, mean: float, sd: float) -> pl.Series:
+        return pl.Series(rng.normal(mean, sd, n))
+
+    def sparse(c: str, n: int) -> pl.Expr:
+        return pl.when(pl.Series(rng.random(n) < 0.01)).then(None).otherwise(pl.col(c)).alias(c)
+
+    ann = pl.read_parquet(out_dir / "acc_std_ann.parquet")
+    reported = pl.col("source").is_not_null()
+    ann = ann.with_columns(
+        at=pl.col("at_x"),
+        **{
+            c: pl.when(reported).then(pl.col("at_x") * uniform(ann.height, lo, hi))
+            for c, lo, hi in [
+                ("act", 0.2, 0.5),
+                ("che", 0.02, 0.2),
+                ("lct", 0.1, 0.4),
+                ("dlc", 0.0, 0.2),
+                ("txp", 0.0, 0.02),
+                ("dp", 0.01, 0.05),
+            ]
+        },
+    ).with_columns(sparse(c, ann.height) for c in ["act", "che", "lct", "dlc", "txp", "dp"])
+    ann.write_parquet(out_dir / "acc_std_ann.parquet")
+
+    fundq = pl.read_parquet(out_dir / "comp_fundq.parquet").select(
+        "gvkey", "datadate", "rdq", at=pl.col("atq").cast(pl.Float64)
+    )
+    qtr = pl.read_parquet(out_dir / "acc_std_qtr.parquet")
+    qtr.join(
+        fundq.with_columns(pl.col("datadate").dt.month_end()).unique(["gvkey", "datadate"]),
+        on=["gvkey", "datadate"],
+        how="left",
+    ).write_parquet(out_dir / "acc_std_qtr.parquet")
+
+    achars = pl.read_parquet(out_dir / "achars_world.parquet")
+    n = achars.height
+    achars.with_columns(
+        acc_at=normal(n, 0.0, 0.05),
+        gp_at=uniform(n, 0.05, 0.6),
+        ppeinv_gr1a=normal(n, 0.05, 0.1),
+        noai_at=uniform(n, 0.2, 1.0),
+        o_score=normal(n, 0.0, 1.0),
+        csho_c_gr1=normal(n, 0.02, 0.1),
+        ni_atl1=normal(n, 0.03, 0.05),
+        chs_nimta=normal(n, 0.0, 0.02),
+        chs_tlmta=uniform(n, 0.1, 0.9),
+        chs_cashmta=uniform(n, 0.01, 0.3),
+        chs_mb=uniform(n, 0.5, 5.0),
+    ).write_parquet(out_dir / "achars_world.parquet")
+
+    q = fundq.select(
+        "gvkey",
+        "datadate",
+        public_date=pl.coalesce("rdq", pl.col("datadate").dt.offset_by("3mo"))
+        .dt.offset_by("1mo")
+        .dt.month_end(),
+    )
+    n = q.height
+    q.with_columns(
+        niq_at_qitem=normal(n, 0.01, 0.02),
+        chs_nimta_qitem=normal(n, 0.0, 0.02),
+        chs_tlmta_qitem=uniform(n, 0.1, 0.9),
+        chs_cashmta_qitem=uniform(n, 0.01, 0.3),
+        chs_mb_qitem=uniform(n, 0.5, 5.0),
+    ).write_parquet(out_dir / "qchars_world.parquet")
+
+    mchars = pl.read_parquet(out_dir / "world_msf.parquet", columns=["id", "eom"])
+    mchars.with_columns(
+        ret_12_1=normal(mchars.height, 0.1, 0.4), eqnpo_12m=normal(mchars.height, 0.0, 0.1)
+    ).write_parquet(out_dir / "market_chars_m.parquet")
+
+    months = _month_ends(DATE_START, DATE_END)
+    pl.DataFrame(
+        {
+            "caldt": months,
+            "sprtrn": rng.normal(0.006, 0.04, len(months)),
+            "totval": np.cumsum(rng.uniform(0.0, 5e7, len(months))) + 5e9,
+        }
+    ).write_parquet(out_dir / "crsp_a_indexes_msp500.parquet")
+
 
 def write_empty_ibes_inputs(out_dir: Path) -> None:
     """Zero-row ibes_actu_epsint, comp_security and comp_g_security with the columns

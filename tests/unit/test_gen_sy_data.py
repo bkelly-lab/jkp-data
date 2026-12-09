@@ -3,8 +3,8 @@
 Covers the frame-in/frame-out stages: ``build_sy_panel``, ``compute_sy_percentiles``,
 ``compute_sy_scores``, ``assign_sy_portfolios``, ``compute_sy_factor_returns`` and
 ``_sy_next_quarter_end``. Inputs are small hand-built frames with hand-checked expected values.
-The file-reading stages (``load_sy_universe`` and the anomaly stages) need CRSP, world and
-Compustat inputs and are not covered here.
+``load_sy_universe`` is not covered. The announcement-window, ROA and annual/market/announced
+anomaly stages are tested on small parquet inputs written to the ``test_paths`` directories.
 """
 
 from __future__ import annotations
@@ -16,15 +16,22 @@ import polars as pl
 import pytest
 from polars.testing import assert_frame_equal
 
+from jkp.data import aux_functions as af
 from jkp.data.aux_functions import (
+    _sy_announcement_windows,
+    _sy_market_anomalies,
     _sy_next_quarter_end,
     assign_sy_portfolios,
     build_sy_panel,
+    compute_sy_announced_anomalies,
+    compute_sy_annual_anomalies,
     compute_sy_factor_returns,
     compute_sy_percentiles,
+    compute_sy_roa,
     compute_sy_scores,
 )
 from jkp.data.config import (
+    SY_ANNUAL_JKP_CHAR,
     SY_ANOMALIES,
     SY_MGMT_ANOMALIES,
     SY_MIN_OBS_EXUS,
@@ -32,7 +39,9 @@ from jkp.data.config import (
     SY_MIN_STKS_EXUS,
     SY_MIN_STKS_US,
     SY_POSITIVE_ANOMALIES,
+    SY_ROA_QTR_SCALE,
 )
+from jkp.data.paths import DataPaths
 
 EOM = date(2000, 1, 31)
 XX = "XXX"  # a non-US country
@@ -482,3 +491,474 @@ def test_next_quarter_end() -> None:
         }
     )
     assert_frame_equal(out, expected)
+
+
+# ---------------------------------------------------------------------------
+# File-reading anomaly stages. Timing below assumes SY_RDQ_FALLBACK_M == 3 and
+# ANNOUNCEMENT_MAX_LAG_MONTHS == 12: a report for the quarter ending 2000-03-31 with no
+# announcement date is first used in July 2000.
+# ---------------------------------------------------------------------------
+
+USA = "USA"
+D = date
+T = pl.Date
+
+
+def _month_ends(first: date, last: date) -> list[date]:
+    """Month-end dates from the month of ``first`` to the month of ``last``."""
+    out, y, m = [], first.year, first.month
+    while (y, m) <= (last.year, last.month):
+        nxt = date(y + (m == 12), m % 12 + 1, 1)
+        out.append(date.fromordinal(nxt.toordinal() - 1))
+        y, m = nxt.year, nxt.month
+    return out
+
+
+def _write(paths: DataPaths, name: str, df: pl.DataFrame, raw: bool = False) -> None:
+    df.write_parquet((paths.raw_tables_dir if raw else paths.interim_dir) / name)
+
+
+def _link_msf(rows: list[tuple]) -> pl.DataFrame:
+    """world_msf link rows (gvkey, eom, excntry)."""
+    return pl.DataFrame(rows, schema={"gvkey": pl.Utf8, "eom": T, "excntry": pl.Utf8}, orient="row")
+
+
+def _windows_inputs(
+    paths: DataPaths, msf: list[tuple], rdq: list[tuple] = (), ann: list[tuple] = ()
+) -> None:
+    """Files _sy_announcement_windows reads. rdq: (gvkey, datadate, rdq) for acc_std_qtr;
+    ann: (gvkey, datadate, rdq) for announcement_dates."""
+    _write(paths, "world_msf.parquet", _link_msf(msf))
+    sch = {"gvkey": pl.Utf8, "datadate": T, "rdq": T}
+    _write(
+        paths,
+        "acc_std_qtr.parquet",
+        pl.DataFrame(list(rdq), schema=sch, orient="row").with_columns(
+            source=pl.lit("c"), at=pl.lit(1.0)
+        ),
+    )
+    _write(paths, "announcement_dates.parquet", pl.DataFrame(list(ann), schema=sch, orient="row"))
+
+
+def _reports(rows: list[tuple]) -> pl.LazyFrame:
+    """Reports (gvkey, datadate, quarterly) with value 1.0."""
+    return pl.DataFrame(
+        [(g, d, d, q, 1.0) for g, d, q in rows],
+        schema={
+            "gvkey": pl.Utf8,
+            "datadate": T,
+            "public_date": T,
+            "quarterly": pl.Boolean,
+            "val": pl.Float64,
+        },
+        orient="row",
+    ).lazy()
+
+
+class TestAnnouncementWindows:
+    Q1 = D(2000, 3, 31)
+
+    def _first_month(self, paths: DataPaths, reports: list[tuple]) -> date:
+        out = _sy_announcement_windows(paths, _reports(reports), ["val"]).collect()
+        return out["eom"].min()
+
+    def test_us_firm_if_any_security_is_us_not_only_primary(self, test_paths: DataPaths) -> None:
+        # Two securities carry G1 in the report month; only the non-primary one is in the US.
+        msf = [("G1", self.Q1, XX), ("G1", self.Q1, USA)]
+        _windows_inputs(
+            test_paths,
+            msf,
+            rdq=[("G1", self.Q1, D(2000, 5, 10))],
+            ann=[("G1", self.Q1, D(2000, 4, 15))],
+        )
+        # US: Compustat rdq (May) wins over the shared announcement date (April).
+        assert self._first_month(test_paths, [("G1", self.Q1, True)]) == D(2000, 6, 30)
+
+    def test_firm_before_its_first_world_msf_month_takes_the_first_months_country(
+        self, test_paths: DataPaths
+    ) -> None:
+        _windows_inputs(
+            test_paths,
+            [("G1", D(2000, 6, 30), USA), ("G2", D(2000, 6, 30), XX), ("G2", D(2000, 7, 31), USA)],
+            rdq=[("G1", self.Q1, D(2000, 5, 10))],
+        )
+        # G1: first month is US -> its rdq is used (June), not the fallback (July).
+        assert self._first_month(test_paths, [("G1", self.Q1, True)]) == D(2000, 6, 30)
+        # Annual report: dropped for G1 (US), kept for G2 (first month non-US, later US).
+        out = _sy_announcement_windows(
+            test_paths, _reports([("G1", self.Q1, False), ("G2", self.Q1, False)]), ["val"]
+        ).collect()
+        assert out["gvkey"].unique().to_list() == ["G2"]
+
+    @pytest.mark.parametrize(
+        ("announced", "first_month"),
+        [
+            pytest.param(D(2000, 4, 15), D(2000, 5, 31), id="after_period_end_used"),
+            pytest.param(D(2000, 3, 15), D(2000, 7, 31), id="before_period_end_falls_back"),
+            pytest.param(D(2001, 3, 15), D(2001, 4, 30), id="at_the_12_month_cap_used"),
+            pytest.param(D(2001, 4, 15), D(2000, 7, 31), id="beyond_the_cap_falls_back"),
+        ],
+    )
+    def test_exus_announcement_date_window_and_fallback(
+        self, test_paths: DataPaths, announced: date, first_month: date
+    ) -> None:
+        # The date comes from announcement_dates; acc_std_qtr's rdq (May) is not used ex US.
+        _windows_inputs(
+            test_paths,
+            [("G1", self.Q1, XX)],
+            rdq=[("G1", self.Q1, D(2000, 5, 10))],
+            ann=[("G1", self.Q1, announced)],
+        )
+        assert self._first_month(test_paths, [("G1", self.Q1, True)]) == first_month
+
+    def test_exus_without_any_date_uses_fallback_months(self, test_paths: DataPaths) -> None:
+        _windows_inputs(test_paths, [("G1", self.Q1, XX)])
+        assert self._first_month(test_paths, [("G1", self.Q1, True)]) == D(2000, 7, 31)
+
+
+_ROA_SCH_Q = {"gvkey": pl.Utf8, "datadate": T, "public_date": T, "niq_at_qitem": pl.Float64}
+_ROA_SCH_A = {"gvkey": pl.Utf8, "datadate": T, "public_date": T, "ni_atl1": pl.Float64}
+
+
+def _rows(spec: list[tuple]) -> pl.DataFrame:
+    """Security-month rows from (id, gvkey, excntry, first_eom, last_eom)."""
+    out = [
+        (i, g, c, e) for i, g, c, a, b in spec for e in _month_ends(a, b)
+    ]  # fmt: skip
+    return pl.DataFrame(
+        out, schema={"id": pl.Int64, "gvkey": pl.Utf8, "excntry": pl.Utf8, "eom": T}, orient="row"
+    )
+
+
+def _roa_inputs(
+    paths: DataPaths, rows: pl.DataFrame, quarterly: list[tuple] = (), annual: list[tuple] = ()
+) -> None:
+    """quarterly: (gvkey, datadate, niq_at_qitem); annual: (gvkey, datadate, ni_atl1)."""
+    _windows_inputs(paths, [(g, e, c) for _, g, c, e in rows.iter_rows() if g is not None])
+    _write(
+        paths,
+        "qchars_world.parquet",
+        pl.DataFrame([(g, d, d, v) for g, d, v in quarterly], schema=_ROA_SCH_Q, orient="row"),
+    )
+    _write(
+        paths,
+        "achars_world.parquet",
+        pl.DataFrame([(g, d, d, v) for g, d, v in annual], schema=_ROA_SCH_A, orient="row"),
+    )
+    _write(
+        paths,
+        "comp_fundq.parquet",
+        pl.DataFrame(
+            schema={
+                "gvkey": pl.Utf8,
+                "datadate": T,
+                "fyearq": pl.Int64,
+                "fqtr": pl.Int64,
+                "rdq": T,
+                "indfmt": pl.Utf8,
+                "datafmt": pl.Utf8,
+                "popsrc": pl.Utf8,
+                "consol": pl.Utf8,
+            }
+        ),
+        raw=True,
+    )
+
+
+def _roa(paths: DataPaths, rows: pl.DataFrame) -> dict[tuple[int, date], float]:
+    out = compute_sy_roa(paths, rows).collect()
+    assert out.select("id", "eom").is_unique().all(), "duplicate (id, eom)"
+    return {(i, e): r for i, e, r in out.iter_rows()}
+
+
+class TestComputeSyRoaExUs:
+    Q1 = D(2000, 3, 31)
+
+    def test_quarterly_scaled_and_annual_share_windows_latest_announced_in_force(
+        self, test_paths: DataPaths
+    ) -> None:
+        rows = _rows([(1, "G1", XX, D(1999, 12, 31), D(2000, 12, 31))])
+        _roa_inputs(
+            test_paths,
+            rows,
+            quarterly=[("G1", self.Q1, 0.02)],
+            annual=[("G1", D(1999, 12, 31), 0.10)],
+        )
+        out = _roa(test_paths, rows)
+        quarterly = 0.02 * SY_ROA_QTR_SCALE
+        # Annual (Dec 1999, fallback -> April) until the quarter (fallback -> July) takes over;
+        # the quarterly value is dropped once stale (Oct onward).
+        assert {e.month: v for (_, e), v in out.items()} == {
+            4: 0.10,
+            5: 0.10,
+            6: 0.10,
+            7: quarterly,
+            8: quarterly,
+            9: quarterly,
+        }
+
+    def test_same_datadate_quarterly_beats_annual(self, test_paths: DataPaths) -> None:
+        rows = _rows([(1, "G1", XX, D(2000, 3, 31), D(2000, 12, 31))])
+        _roa_inputs(
+            test_paths, rows, quarterly=[("G1", self.Q1, 0.02)], annual=[("G1", self.Q1, 0.10)]
+        )
+        assert _roa(test_paths, rows)[(1, D(2000, 7, 31))] == 0.02 * SY_ROA_QTR_SCALE
+
+    def test_null_report_is_skipped_so_previous_value_stays_in_force(
+        self, test_paths: DataPaths
+    ) -> None:
+        rows = _rows([(1, "G1", XX, D(1999, 12, 31), D(2000, 12, 31))])
+        _roa_inputs(
+            test_paths,
+            rows,
+            quarterly=[("G1", self.Q1, None)],
+            annual=[("G1", D(1999, 12, 31), 0.10)],
+        )
+        out = _roa(test_paths, rows)
+        # July is inside the null quarter's window; the annual value is still in force.
+        assert out[(1, D(2000, 7, 31))] == 0.10
+
+    def test_report_reaches_only_securities_carrying_the_gvkey_at_its_datadate(
+        self, test_paths: DataPaths
+    ) -> None:
+        rows = _rows(
+            [
+                (1, "G1", XX, D(2000, 3, 31), D(2000, 12, 31)),
+                (2, "G1", XX, D(2000, 6, 30), D(2000, 12, 31)),  # joins G1 after datadate
+            ]
+        )
+        _roa_inputs(test_paths, rows, quarterly=[("G1", self.Q1, 0.02)])
+        out = _roa(test_paths, rows)
+        assert (1, D(2000, 7, 31)) in out
+        assert not any(i == 2 for i, _ in out)
+
+    def test_two_firms_reaching_one_security_keep_the_later_datadate(
+        self, test_paths: DataPaths
+    ) -> None:
+        # Security 1 carries G2 in Feb and G1 from March; both reports reach it.
+        rows = pl.concat(
+            [
+                _rows([(1, "G2", XX, D(2000, 2, 29), D(2000, 2, 29))]),
+                _rows([(1, "G1", XX, D(2000, 3, 31), D(2000, 12, 31))]),
+            ]
+        )
+        _roa_inputs(
+            test_paths,
+            rows,
+            quarterly=[("G2", D(2000, 2, 29), 0.01), ("G1", self.Q1, 0.02)],
+        )
+        out = _roa(test_paths, rows)  # also asserts (id, eom) is unique
+        # G2 (Feb) is first used in June; from July G1 (March) is in force too and wins.
+        assert out[(1, D(2000, 6, 30))] == 0.01 * SY_ROA_QTR_SCALE
+        for m in (D(2000, 7, 31), D(2000, 8, 31), D(2000, 9, 30)):
+            assert out[(1, m)] == 0.02 * SY_ROA_QTR_SCALE
+
+    def test_us_rows_never_take_the_exus_value(self, test_paths: DataPaths) -> None:
+        # G1 is carried by a non-US and a US security; the US one has no comp_fundq rows.
+        rows = _rows(
+            [
+                (1, "G1", XX, D(2000, 3, 31), D(2000, 12, 31)),
+                (4, "G1", USA, D(2000, 3, 31), D(2000, 12, 31)),
+            ]
+        )
+        _roa_inputs(test_paths, rows, quarterly=[("G1", self.Q1, 0.02)])
+        out = _roa(test_paths, rows)
+        assert (1, D(2000, 7, 31)) in out
+        assert not any(i == 4 for i, _ in out)
+
+
+def _annual_inputs(paths: DataPaths) -> None:
+    """Four firms with one annual report (FYE 1999-12-31, NOA 0.5, GP_ADJ 0.3) each:
+    G1 US CRSP (id 1), G2 US Compustat (id 2), G3 ex US (id 3), G4 US CRSP with SY's
+    linked screen met (id 4: linked acc_std_ann reports at FYE and 12 months earlier)."""
+    msf = []
+    for i, c, src in [(1, USA, 1), (2, USA, 0), (3, XX, 0), (4, USA, 1)]:
+        for e in (D(1998, 12, 31), D(1999, 12, 31), D(2000, 6, 30)):
+            msf.append((i, f"G{i}", e, c, src, 0.01, 1))
+    _write(
+        paths,
+        "world_msf.parquet",
+        pl.DataFrame(
+            msf,
+            schema={
+                "id": pl.Int64,
+                "gvkey": pl.Utf8,
+                "eom": T,
+                "excntry": pl.Utf8,
+                "source_crsp": pl.Int64,
+                "ret": pl.Float64,
+                "ret_lag_dif": pl.Int64,
+            },
+            orient="row",
+        ),
+    )
+    ach = {
+        "gvkey": [f"G{i}" for i in (1, 2, 3, 4)],
+        "datadate": [D(1999, 12, 31)] * 4,
+        **{c: [None] * 4 for c in SY_ANNUAL_JKP_CHAR.values()},
+    }
+    ach["noai_at"] = [0.5] * 4
+    ach["gp_at"] = [0.3] * 4
+    _write(
+        paths,
+        "achars_world.parquet",
+        pl.DataFrame(
+            ach,
+            schema={"gvkey": pl.Utf8, "datadate": T}
+            | dict.fromkeys(SY_ANNUAL_JKP_CHAR.values(), pl.Float64),
+        ),
+    )
+    items = dict.fromkeys(["act", "che", "lct", "dlc", "txp", "dp", "at"], 1.0)
+    _write(
+        paths,
+        "acc_std_ann.parquet",
+        pl.DataFrame(
+            [
+                {"gvkey": "G4", "curcd": "USD", "datadate": d, "source": "c", **items}
+                for d in (D(1998, 12, 31), D(1999, 12, 31))
+            ]
+        ),
+    )
+    _write(
+        paths,
+        "market_chars_m.parquet",
+        pl.DataFrame(
+            {"id": [1], "eom": [D(2000, 6, 30)], "ret_12_1": [None], "eqnpo_12m": [None]},
+            schema={"id": pl.Int64, "eom": T, "ret_12_1": pl.Float64, "eqnpo_12m": pl.Float64},
+        ),
+    )
+
+
+class TestComputeSyAnnualAnomalies:
+    def test_report_screens_null_values_only_for_us_crsp_securities(
+        self, test_paths: DataPaths
+    ) -> None:
+        _annual_inputs(test_paths)
+        universe = pl.DataFrame(
+            {
+                "id": [1, 2, 3, 4],
+                "eom": [D(2000, 6, 30)] * 4,
+                "excntry": [USA, USA, XX, USA],
+                "source_crsp": [1, 0, 0, 1],
+            }
+        ).lazy()
+        out = compute_sy_annual_anomalies(test_paths, universe).sort("id")
+        # id 1 (US CRSP, linked screen fails): NOA nulled, GP_ADJ (no screen) kept.
+        # id 2 (US Compustat), id 3 (ex US): JKP's NOA kept. id 4 (US CRSP, screen met): kept.
+        assert out["id"].to_list() == [1, 2, 3, 4]
+        assert out["NOA"].to_list() == [None, 0.5, 0.5, 0.5]
+        assert out["GP_ADJ"].to_list() == [0.3] * 4
+
+    def test_report_links_to_securities_carrying_the_gvkey_at_fiscal_year_end(
+        self, test_paths: DataPaths
+    ) -> None:
+        _annual_inputs(test_paths)
+        # id 5 carries G3 in June 2000 only, not in the fiscal year-end month (Dec 1999).
+        msf = pl.read_parquet(test_paths.interim_dir / "world_msf.parquet")
+        late = msf.filter(pl.col("id") == 3, pl.col("eom") == D(2000, 6, 30)).with_columns(
+            id=pl.lit(5, pl.Int64)
+        )
+        _write(test_paths, "world_msf.parquet", pl.concat([msf, late]))
+        universe = pl.DataFrame(
+            {"id": [3, 5], "eom": [D(2000, 6, 30)] * 2, "excntry": [XX] * 2, "source_crsp": [0] * 2}
+        ).lazy()
+        out = compute_sy_annual_anomalies(test_paths, universe)
+        assert out["id"].to_list() == [3]
+
+
+class TestSyMarketAnomalies:
+    def test_momentum_needs_full_window_only_for_us_crsp(self, test_paths: DataPaths) -> None:
+        # Source month Nov 2000 needs a return in each of the 11 months before it. Every
+        # security lacks one (Feb 2000) except id 2.
+        months = _month_ends(D(1999, 12, 31), D(2000, 12, 31))
+        spec = [(1, USA, 1), (2, USA, 1), (3, XX, 0), (4, USA, 0)]
+        msf = [
+            (i, e, 0.01, 2 if (e == D(2000, 2, 29) and i != 2) else 1)
+            for i, _, _ in spec
+            for e in months
+        ]
+        _write(
+            test_paths,
+            "world_msf.parquet",
+            pl.DataFrame(
+                msf,
+                schema={"id": pl.Int64, "eom": T, "ret": pl.Float64, "ret_lag_dif": pl.Int64},
+                orient="row",
+            ),
+        )
+        _write(
+            test_paths,
+            "market_chars_m.parquet",
+            pl.DataFrame(
+                [(i, e, 0.1 * i, 0.0) for i, _, _ in spec for e in months],
+                schema={
+                    "id": pl.Int64,
+                    "eom": T,
+                    "ret_12_1": pl.Float64,
+                    "eqnpo_12m": pl.Float64,
+                },
+                orient="row",
+            ),
+        )
+        universe = pl.DataFrame(
+            [(i, e, c, s) for i, c, s in spec for e in months],
+            schema={"id": pl.Int64, "eom": T, "excntry": pl.Utf8, "source_crsp": pl.Int64},
+            orient="row",
+        ).lazy()
+        out = (
+            _sy_market_anomalies(test_paths, universe)
+            .filter(pl.col("eom") == D(2000, 12, 31))
+            .sort("id")
+            .collect()
+        )
+        # US CRSP without the full window (id 1): null. Full window (id 2), US Compustat
+        # (id 4) and ex US (id 3): JKP's ret_12_1 at t-1.
+        assert out["MOMENTUM"].to_list() == [
+            None,
+            pytest.approx(0.2),
+            pytest.approx(0.3),
+            pytest.approx(0.4),
+        ]
+
+
+class TestComputeSyAnnouncedAnomalies:
+    def test_distress_reaches_only_securities_carrying_the_gvkey_at_the_report_period_end(
+        self, test_paths: DataPaths, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        jun = D(2000, 6, 30)
+        monkeypatch.setattr(
+            af,
+            "compute_sy_distress",
+            lambda paths, rows: pl.DataFrame(
+                {
+                    "gvkey": ["G1"],
+                    "eom": [jun],
+                    "distress": [1.5],
+                    "sec_months": [20],
+                    "datadate": [D(2000, 3, 31)],
+                }
+            ),
+        )
+        monkeypatch.setattr(
+            af,
+            "compute_sy_roa",
+            lambda paths, rows: pl.LazyFrame(schema={"id": pl.Int64, "eom": T, "ROA": pl.Float64}),
+        )
+        # Both securities carry G1 in June; only id 1 carried it in the period-end month.
+        spec = [(1, D(2000, 3, 31), True), (1, jun, True), (2, jun, True)]
+        universe = pl.DataFrame(
+            [(i, "G1", XX, e, 0, s, False, True) for i, e, s in spec],
+            schema={
+                "id": pl.Int64,
+                "gvkey": pl.Utf8,
+                "excntry": pl.Utf8,
+                "eom": T,
+                "source_crsp": pl.Int64,
+                "scored": pl.Boolean,
+                "sy_univ": pl.Boolean,
+                "in_main": pl.Boolean,
+            },
+            orient="row",
+        ).lazy()
+        out = compute_sy_announced_anomalies(test_paths, universe)
+        assert out.filter(pl.col("DISTRESS").is_not_null()).select("id", "eom").rows() == [(1, jun)]
