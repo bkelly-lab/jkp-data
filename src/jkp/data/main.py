@@ -139,15 +139,6 @@ def run_pipeline(
         acc_chars_list(),
         "_qitem",
     )
-    chs_distress(
-        paths,
-        interim / "achars_world.parquet",
-        interim / "qchars_world.parquet",
-        "_qitem",
-        interim / "world_msf.parquet",
-        interim / "world_dsf.parquet",
-        paths.raw_tables_dir / "crsp_a_indexes_msp500.parquet",
-    )
     market_chars_monthly(paths, interim / "world_msf.parquet", interim / "market_returns.parquet")
     create_world_data_prelim(
         paths,
@@ -157,6 +148,7 @@ def run_pipeline(
         interim / "world_data_prelim.parquet",
     )
     announcement_dates(paths)
+    chs_distress(paths)
     gen_ff_data(
         paths,
         interim / "ff_factors_monthly.parquet",

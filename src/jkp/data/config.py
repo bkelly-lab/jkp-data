@@ -487,6 +487,10 @@ DISTRESS_MIN_STOCKS = 10
 DISTRESS_MIN_ADJ_BE = 0.001
 # MB, TLMTA and CASHMTA carry the previous month's value unless the gap is this many months or more.
 DISTRESS_LAG_MAX_GAP_MONTHS = 6
-# Countries whose distress inputs come from quarterly reports only, as in Stambaugh and Yuan;
-# elsewhere annual reports fill in where they are fresher or there is no quarterly report.
-DISTRESS_QUARTERLY_ONLY_COUNTRIES = ["USA"]
+# Announcement timing of reports (_announcement_windows, as Stambaugh and Yuan and HXZ's Roe):
+# a report without a valid announcement date counts as announced at the end of this many
+# months after its period end.
+REPORT_FALLBACK_MONTHS = 3
+# A report is stale this many months after its period end plus the firm's reporting interval
+# (at most 12 months).
+REPORT_STALE_EXTRA_MONTHS = 3
