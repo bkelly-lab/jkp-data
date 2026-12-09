@@ -15708,8 +15708,10 @@ def assign_sy_portfolios(scores: pl.DataFrame, panel: pl.DataFrame) -> pl.DataFr
         is measured; ex US: of the small, large and mega caps at that month end, FF's pool),
         score split at the 20th
         and 80th percentiles (port_var 1 = low score = underpriced). Breakpoints are
-        discrete quantiles (country_breakpoints, QUANTILE_DISC). SMB holds the stocks
-        neutral (port_var 2) in both legs with the same size group.
+        discrete quantiles (country_breakpoints, QUANTILE_DISC). A value equal to a
+        breakpoint goes to the upper group (strict <), as in SY's code, where FF and HXZ
+        use the lower. SMB holds the stocks neutral (port_var 2) in both legs with the
+        same size group.
     Steps:
         1) Scores dated one month earlier on the panel's sample rows, one per
            (security-month, leg) with a score.
