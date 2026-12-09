@@ -175,7 +175,7 @@ def _prelim_columns() -> set[str]:
 
 
 def _right_side_columns() -> dict[str, set[str]]:
-    """Non-key columns of the seven merge_world_data_prelim right-side inputs.
+    """Non-key columns of the eight merge_world_data_prelim right-side inputs.
 
     Read from the producers' golden fixtures where one exists. sy_scores and
     market_chars_d have no fixture yet and are listed by hand (#304).
@@ -188,11 +188,12 @@ def _right_side_columns() -> dict[str, set[str]]:
         "market_chars_d": daily_chars_columns(),
         "firm_age": _golden_non_key_columns("firm_age/firm_age.parquet"),
         "announcement_return": {"abr"},
+        "distress": {"distress"},
     }
 
 
 class TestMergeWorldDataPrelim:
-    """Seven left joins onto world_data_prelim on (id, eom)."""
+    """Eight left joins onto world_data_prelim on (id, eom)."""
 
     @staticmethod
     def _write(paths: DataPaths, prelim: pl.DataFrame, **extra: pl.DataFrame) -> pl.DataFrame:
@@ -206,6 +207,7 @@ class TestMergeWorldDataPrelim:
             "market_chars_d": keys.with_columns(bidaskhl_21d=pl.lit(7)),
             "firm_age": keys.with_columns(age=pl.lit(8), age_extra=pl.lit(9)),
             "announcement_return": keys.with_columns(abr=pl.lit(10)),
+            "distress": keys.with_columns(distress=pl.lit(11)),
         }
         inputs.update(extra)
         for name, df in inputs.items():
@@ -233,6 +235,7 @@ class TestMergeWorldDataPrelim:
             bidaskhl_21d=pl.lit(7),
             age=pl.lit(8),
             abr=pl.lit(10),
+            distress=pl.lit(11),
         )
         assert_frame_equal(out.sort("id", "eom"), expected, check_exact=True)
 

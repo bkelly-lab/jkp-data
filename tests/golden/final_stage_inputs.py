@@ -229,6 +229,7 @@ def write_merge_inputs(paths: DataPaths, seed: int = 42) -> None:
     build_factor(msf, "mp_factor", 6, {7}).write_parquet(d / "sy_scores.parquet")
     build_factor(msf, "rvol_x", 7, {1}).write_parquet(d / "market_chars_d.parquet")
     build_firm_age(msf).write_parquet(d / "firm_age.parquet")
+    build_factor(msf, "distress", 11, {3}).write_parquet(d / "distress.parquet")
     build_factor(msf, "abr", 10, {8}).write_parquet(d / "announcement_return.parquet")
     build_qmj(msf).write_parquet(d / "qmj.parquet")
 
