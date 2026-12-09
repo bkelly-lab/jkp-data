@@ -15036,6 +15036,7 @@ def compute_sy_distress(paths: DataPaths, rows: pl.DataFrame) -> pl.DataFrame:
                 pl.col("gvkey").cast(pl.Utf8),
                 "datadate",
                 "public_date",
+                "source",
                 quarterly=pl.lit(quarterly),
                 **{n: pl.col(f"{i}{suffix}") for i, n in names.items()},
             )
@@ -15122,7 +15123,7 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
     link = rows.lazy().filter((pl.col("excntry") == US_EXCNTRY) & pl.col("gvkey").is_not_null())
     niq = (
         pl.scan_parquet(paths.interim_dir / "qchars_world.parquet")
-        .select(pl.col("gvkey").cast(pl.Utf8), "datadate", "public_date", "niq_at_qitem")
+        .select(pl.col("gvkey").cast(pl.Utf8), "datadate", "public_date", "source", "niq_at_qitem")
         .sort("gvkey", "datadate", "public_date")
     )
     at_reported = (
@@ -15202,6 +15203,7 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
                 "gvkey",
                 "datadate",
                 "public_date",
+                "source",
                 quarterly=pl.lit(True),
                 roa=pl.col("niq_at_qitem") * SY_ROA_QTR_SCALE,
             ),
@@ -15209,13 +15211,14 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
                 pl.col("gvkey").cast(pl.Utf8),
                 "datadate",
                 "public_date",
+                "source",
                 quarterly=pl.lit(False),
                 roa=pl.col("ni_atl1"),
             ),
         ]
     )
     exus = (
-        _sy_announcement_windows(paths, reports.filter(pl.col("roa").is_not_null()), ["roa"])
+        _sy_announcement_windows(paths, reports, ["roa"])
         .filter(~pl.col("stale"))
         .join(
             rows.lazy()
@@ -15247,22 +15250,22 @@ def _sy_announcement_windows(
 ) -> pl.LazyFrame:
     """
     Description:
-        Stambaugh and Yuan's announcement timing for reports [gvkey, datadate, public_date,
-        quarterly, *values]: the months each report sorts, with a flag for months past its
-        staleness cap. eom is the month whose return the report sorts.
+        Announcement timing for reports [gvkey, datadate, public_date, source, quarterly,
+        *values] (the rule HXZ's Roe uses): the months each report sorts, with a flag for
+        months past its staleness cap. eom is the month whose return the report sorts.
     Steps:
-        1) Per (gvkey, datadate, quarterly) the first public_date's values. A firm with a
-           US security in world_msf at datadate (or, before the firm's first row, in its
-           first month) is a US firm and uses quarterly reports only. Of
-           reports with the same datadate, one with values wins, then the quarterly one.
-        2) Announcement date: for a US firm the earliest Compustat rdq (acc_std_qtr),
+        1) Reports with at least one value; per (gvkey, datadate, quarterly) the first
+           public_date's. A firm with a US common share on a main exchange in world_msf at
+           datadate (later months decide when it has no row then; none: not US) is a US
+           firm and uses its Compustat North America quarterly reports only. Of reports
+           with the same datadate, the quarterly one.
+        2) Announcement date: for a US firm the earliest Compustat NA rdq (acc_std_qtr),
            elsewhere the shared announcement date (_report_announcements: any source, at
            most ANNOUNCEMENT_MAX_LAG_MONTHS after the period end). Missing, or not after
            datadate: the end of the SY_RDQ_FALLBACK_M-th month after datadate (SY).
         3) Window: from the month after the announcement month until the month before the
-           firm's next report becomes usable; the firm's last report until the end of the
-           calendar quarter after its first month (SY). Of reports first usable in the same
-           month, the latest datadate is kept.
+           firm's next report becomes usable; the firm's last report until it is stale. Of
+           reports first usable in the same month, the latest datadate is kept.
         4) stale: the month is more than the firm's reporting interval plus SY_STALE_EXTRA_M
            months after datadate, the interval being the months since the firm's previous
            report, at most 12 (first report: 3 if quarterly, 12 if annual).
@@ -15273,12 +15276,18 @@ def _sy_announcement_windows(
         pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
         .filter(pl.col("gvkey").is_not_null())
         .group_by(pl.col("gvkey").cast(pl.Utf8), "eom")
-        .agg(us=(pl.col("excntry") == US_EXCNTRY).any())
+        .agg(
+            us=(
+                (pl.col("excntry") == US_EXCNTRY)
+                & (pl.col("common") == 1)
+                & (pl.col("exch_main") == 1)
+            ).any()
+        )
         .sort("gvkey", "eom")
     )
     rdq = (
         pl.scan_parquet(paths.interim_dir / "acc_std_qtr.parquet")
-        .filter(pl.col("source").is_not_null() & pl.col("rdq").is_not_null())
+        .filter((pl.col("source") == "NA") & pl.col("rdq").is_not_null())
         .group_by(pl.col("gvkey").cast(pl.Utf8), "datadate")
         .agg(pl.col("rdq").min())
     )
@@ -15288,16 +15297,15 @@ def _sy_announcement_windows(
         interval.clip(upper_bound=12), pl.when("quarterly").then(3).otherwise(12)
     )
     return (
-        reports.sort("gvkey", "datadate", "quarterly", "public_date")
+        reports.filter(pl.any_horizontal(pl.col(values).is_not_null()))
+        .sort("gvkey", "datadate", "quarterly", "public_date")
         .unique(["gvkey", "datadate", "quarterly"], keep="first", maintain_order=True)
-        .with_columns(
-            eom=pl.col("datadate").dt.month_end(),
-            has_data=pl.any_horizontal(pl.col(values).is_not_null()),
-        )
+        .with_columns(eom=pl.col("datadate").dt.month_end())
         .sort("gvkey", "eom")
         .join_asof(us_firm, on="eom", by="gvkey", strategy="forward")
-        .filter(pl.col("quarterly") | ~pl.col("us").fill_null(False))
-        .sort("gvkey", "datadate", "has_data", "quarterly", descending=[False, False, True, True])
+        .with_columns(pl.col("us").fill_null(False))
+        .filter(~pl.col("us") | (pl.col("quarterly") & (pl.col("source") == "NA")))
+        .sort("gvkey", "datadate", "quarterly", descending=[False, False, True])
         .unique(["gvkey", "datadate"], keep="first", maintain_order=True)
         .join(rdq, on=["gvkey", "datadate"], how="left", maintain_order="left")
         .join(
@@ -15319,9 +15327,10 @@ def _sy_announcement_windows(
         .sort("gvkey", "start", "datadate")
         .unique(["gvkey", "start"], keep="last", maintain_order=True)
         .with_columns(
-            last=pl.coalesce(pl.col("start").shift(-1).over("gvkey"), _sy_next_quarter_end("start"))
-            .dt.offset_by("-1mo")
-            .dt.month_end()
+            last=pl.coalesce(
+                pl.col("start").shift(-1).over("gvkey").dt.offset_by("-1mo").dt.month_end(),
+                "cap",
+            )
         )
         .filter(pl.col("last") >= pl.col("start"))
         .select(
