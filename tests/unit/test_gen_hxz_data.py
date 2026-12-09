@@ -979,6 +979,7 @@ class TestAssignHxzPortfolios:
                 "me": [100.0] * n,
                 "me_lag1": [90.0] * n,
                 "is_fin": [is_fin] * n,
+                "fin_lag1": [is_fin] * n,
                 "bp_pool": [True] * n,
                 "pool_lag1": [True] * n,
                 "size_pool_any_be": [True] * n,
@@ -1026,15 +1027,27 @@ class TestAssignHxzPortfolios:
             "inv": 0.1,
             "roe": 0.1,
             "is_fin": False,
+            "fin_lag1": None,
             "bp_pool": True,
             "pool_lag1": None,
         }
         df = pl.DataFrame([{**base, **r} for r in rows]).with_columns(
             pl.col("me", "be_a", "inv", "roe").cast(pl.Float64),
             pool_lag1=pl.coalesce(pl.col("pool_lag1").cast(pl.Boolean), "bp_pool"),
+            fin_lag1=pl.coalesce(pl.col("fin_lag1").cast(pl.Boolean), "is_fin"),
             size_pool_any_be=pl.col("excntry") == US_EXCNTRY,
         )
-        cols = ["excntry", "id", "date", "me", "is_fin", "bp_pool", "pool_lag1", "size_pool_any_be"]
+        cols = [
+            "excntry",
+            "id",
+            "date",
+            "me",
+            "is_fin",
+            "fin_lag1",
+            "bp_pool",
+            "pool_lag1",
+            "size_pool_any_be",
+        ]
         panel = pl.concat(
             df.with_columns(date=pl.lit(d)).select(cols)
             for d in (date(2020, 6, 30), date(2020, 7, 31))
@@ -1095,6 +1108,17 @@ class TestAssignHxzPortfolios:
         rows += [{"id": 11, "roe": -5.0, "is_fin": True}, {"id": 12, "roe": None}]
         out = self._sort_july(rows)
         assert out["roeport"].to_list() == [1, 1, 1, 2, 2, 2, 2, 3, 3, 3, None, None]
+
+    def test_roe_sort_reads_financial_at_formation(self):
+        """The Roe sort is formed at the end of the previous month: a stock financial
+        only now (id 11) is sorted; one financial only then (id 12) is not."""
+        rows = [{"id": i, "roe": i / 10} for i in range(1, 11)]
+        rows += [
+            {"id": 11, "roe": 5.0, "is_fin": True, "fin_lag1": False},
+            {"id": 12, "roe": 5.0, "fin_lag1": True},
+        ]
+        out = self._sort_july(rows)
+        assert out["roeport"].to_list()[10:] == [3, None]
 
     def test_outside_pool_sorted_on_pool_breakpoints(self):
         """Non-pool stocks (roe -1 and 5) don't move the breakpoints but are sorted."""

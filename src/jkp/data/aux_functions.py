@@ -11608,11 +11608,13 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
            universe sets fin_sic_only (the US), is_fin is SIC 6000-6999; elsewhere
            the first classification present: NAICS sector 52 or 53, else SIC
            6000-6999, else GICS sector 40 or 60. With no code, non-financial.
+           fin_lag1 is is_fin in the previous calendar month, when the Roe sort is
+           formed; the security's own month when it has no row there.
            size_pool_any_be (the size median counts stocks with any BE;
            size_breakpoints, "hxz") and hxz_start come from the universe.
     Output:
         Eager [excntry, id, date, ret, me, me_lag1, bp_pool, pool_lag1, is_fin,
-        size_pool_any_be, hxz_start].
+        fin_lag1, size_pool_any_be, hxz_start].
     """
     previous_month = pl.col("date").dt.offset_by("-1mo").dt.month_end()
     lag_ok = pl.col("date").shift(1).over("sec") == previous_month
@@ -11666,6 +11668,12 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
         "size_pool_any_be",
         "hxz_start",
         is_fin=is_fin,
+        fin_lag1=pl.coalesce(
+            pl.when(pl.col("date").shift(1).over("id", order_by="date") == previous_month).then(
+                is_fin.shift(1).over("id", order_by="date")
+            ),
+            is_fin,
+        ),
     ).collect()
 
 
@@ -12071,7 +12079,8 @@ def build_hxz_roe_assignments(
     Steps:
         1) Every month of the monthly panel joined to the Roe table
            (compute_hxz_roe_by_month) on (id, month end); eligible when not
-           financial with a Roe.
+           financial at the end of the previous month, when the sort is formed
+           (fin_lag1), with a Roe.
         2) Roe 30th and 70th percentiles over the eligible stocks that were in the
            breakpoint pool at the end of the previous month, when the sort is formed
            (pool_lag1; country_breakpoints), each with min_stocks_bp stocks.
@@ -12081,9 +12090,9 @@ def build_hxz_roe_assignments(
     """
     keys = ["excntry", "date"]
     roe_m = (
-        monthly_panel.select("excntry", "id", "date", "is_fin", "pool_lag1")
+        monthly_panel.select("excntry", "id", "date", "fin_lag1", "pool_lag1")
         .join(roe, left_on=["id", "date"], right_on=["id", "eom"], how="left")
-        .with_columns(roe_elig=~pl.col("is_fin") & pl.col("roe").is_not_null())
+        .with_columns(roe_elig=~pl.col("fin_lag1") & pl.col("roe").is_not_null())
     )
     roe_breaks = country_breakpoints(
         roe_m,
