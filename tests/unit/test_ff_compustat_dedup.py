@@ -47,6 +47,7 @@ def test_select_ff_fiscal_records_latest_record_per_year():
                 date(2020, 12, 31),
                 date(2020, 12, 31),
             ],
+            "source": ["GLOBAL"] * 8,
             "be_x": [1.0, 2.0, 3.0, 4.0, 5.0, None, None, None],
             "op": [None] * 7 + [0.2],
             "at_gr1": [None] * 8,
@@ -227,18 +228,43 @@ def test_drop_late_reports(test_paths: DataPaths) -> None:
 
 
 def test_ff_link_accounting_ex_us_securities_use_ex_us_comp(test_paths: DataPaths) -> None:
-    # A US CRSP security links to comp, a security not from CRSP to ex_us_comp.
+    # A US security (CRSP or not) links to comp, French's timing, unless its firm's
+    # record in force under the ex-US rule is from Compustat Global (global_filers):
+    # then it links to ex_us_comp, as its home listing does. A security outside the
+    # US links to ex_us_comp. Firms 001 and 004 file in North America, 003 and 005
+    # in Compustat Global.
+    june = date(2020, 6, 30)
     pl.DataFrame(
-        [(10001, date(2020, 6, 30), "001", 1), (20001, date(2020, 6, 30), "002", 0)],
-        schema={"id": pl.Int64, "eom": pl.Date, "gvkey": pl.String, "source_crsp": pl.Int64},
+        [
+            (10001, june, "001", 1, "USA"),
+            (10003, june, "003", 1, "USA"),
+            (20002, june, "002", 0, "GBR"),
+            (20004, june, "004", 0, "USA"),
+            (20005, june, "005", 0, "USA"),
+        ],
+        schema={
+            "id": pl.Int64,
+            "eom": pl.Date,
+            "gvkey": pl.String,
+            "source_crsp": pl.Int64,
+            "excntry": pl.String,
+        },
         orient="row",
-    ).with_columns(excntry=pl.lit("GBR")).write_parquet(
-        test_paths.interim_dir / "world_msf.parquet"
+    ).write_parquet(test_paths.interim_dir / "world_msf.parquet")
+    gvkeys = ["001", "002", "003", "004", "005"]
+    comp = _comp([(g, 2019, 50.0, None, None) for g in gvkeys])
+    ex_us_comp = _comp([(g, 2019, 70.0, None, None) for g in gvkeys])
+    global_filers = pl.DataFrame({"gvkey": ["003", "005"], "year": [2019, 2019]})
+    out = link_accounting_to_securities(
+        test_paths, comp, ex_us_comp=ex_us_comp, global_filers=global_filers
     )
-    comp = _comp([("001", 2019, 50.0, None, None), ("002", 2019, 50.0, None, None)])
-    ex_us_comp = _comp([("001", 2019, 70.0, None, None), ("002", 2019, 70.0, None, None)])
-    out = link_accounting_to_securities(test_paths, comp, ex_us_comp=ex_us_comp)
-    assert sorted(out.select("id", "be").rows()) == [(10001, 50.0), (20001, 70.0)]
+    assert sorted(out.select("id", "be").rows()) == [
+        (10001, 50.0),
+        (10003, 70.0),
+        (20002, 70.0),
+        (20004, 50.0),
+        (20005, 70.0),
+    ]
 
 
 def test_compute_ff_annual_characteristics_late_report_gives_way(test_paths: DataPaths) -> None:
