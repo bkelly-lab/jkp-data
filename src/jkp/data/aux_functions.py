@@ -10732,7 +10732,8 @@ def compute_ff_annual_characteristics(paths: DataPaths, panel: pl.DataFrame) -> 
            mapped to the unit (the permco for a CRSP security, else the security; a
            security not in world_msf has no unit and drops). A unit-year with several
            records keeps the Compustat record (one with BE, then the latest fiscal
-           year-end, then gvkey, then security), whose BE already includes its own permno's DFF BE
+           year-end, then the class with the larger June y ME, then gvkey, then
+           security), whose BE already includes its own permno's DFF BE
            (add_dff_book_equity); a DFF record on another class fills BE only when the
            Compustat BE is missing.
         2) December y-1 ME, kept when > 0: the panel's for a unit in the FF universe
@@ -10753,6 +10754,9 @@ def compute_ff_annual_characteristics(paths: DataPaths, panel: pl.DataFrame) -> 
         id=pl.when(is_us).then(pl.col("permco")).otherwise(pl.col("id")).cast(pl.Int64),
     )
     unit = world_msf.select("security", "id").drop_nulls().unique()
+    june_me = world_msf.filter(pl.col("eom").dt.month() == 6).select(
+        "security", year=(pl.col("eom").dt.year() - 1).cast(pl.Int32), june_me="me"
+    )
     records = (
         link_accounting_to_securities(
             paths,
@@ -10766,14 +10770,17 @@ def compute_ff_annual_characteristics(paths: DataPaths, panel: pl.DataFrame) -> 
     )
     compustat = (
         records.filter(pl.col("gvkey").is_not_null())
+        .join(june_me, on=["security", "year"], how="left")
         .sort(
             "id",
             "year",
             pl.col("be").is_null(),
             "datadate",
+            "june_me",
             "gvkey",
             "security",
-            descending=[False, False, False, True, False, False],
+            descending=[False, False, False, True, True, False, False],
+            nulls_last=True,
         )
         .unique(["id", "year"], keep="first", maintain_order=True)
     )

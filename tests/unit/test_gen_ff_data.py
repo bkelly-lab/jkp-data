@@ -633,10 +633,12 @@ def _annual_signals(
     panel: pl.DataFrame,
     permcos: dict[int, int],
     december: list[dict] | None = None,
+    june_me: dict[int, float] | None = None,
 ) -> dict[int, dict]:
     """compute_ff_annual_characteristics with the accounting records fed in directly. world_msf lists
     every record's security in June 2020: a CRSP security with its permco (permcos), else
-    Compustat; `december` adds world_msf rows at December 2019."""
+    Compustat, with ME from `june_me` (default 8); `december` adds world_msf rows at
+    December 2019."""
     _write_world_msf(
         test_paths,
         [
@@ -645,6 +647,7 @@ def _annual_signals(
                 "eom": date(2020, 6, 30),
                 "source_crsp": int(i in permcos),
                 "permco": permcos.get(i),
+                "me": (june_me or {}).get(i, 8.0),
             }
             for i in records["id"].unique().to_list()
         ]
@@ -817,6 +820,22 @@ class TestComputeFFAnnualCharacteristicsFirms:
         panel = _dec_panel([(US_EXCNTRY, 80, 60.0)])
         r = _annual_signals(test_paths, monkeypatch, records, panel, {80: 80, 81: 80})[80]
         assert (r["be"], r["op"], r["beme"]) == (30.0, 0.2, 0.5)
+
+    def test_same_fiscal_year_end_larger_june_me_class_wins(self, test_paths, monkeypatch):
+        """Classes 90 and 91 of one company link to two gvkeys with the same fiscal
+        year-end: the record of class 91, the larger in June, is kept over the lower gvkey."""
+        fy = date(2019, 12, 31)
+        records = _records(
+            [
+                ("g90", 90, 30.0, 0.2, 0.1, fy),
+                ("g91", 91, 40.0, 0.3, 0.05, fy),
+            ]
+        )
+        panel = _dec_panel([(US_EXCNTRY, 90, 80.0)])
+        r = _annual_signals(
+            test_paths, monkeypatch, records, panel, {90: 90, 91: 90}, june_me={90: 10.0, 91: 50.0}
+        )[90]
+        assert (r["be"], r["op"], r["beme"]) == (40.0, 0.3, 0.5)
 
 
 # =============================================================================
