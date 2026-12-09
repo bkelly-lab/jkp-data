@@ -98,8 +98,11 @@ aux_functions.py:
 - **Start:** January 1963, SY's first factor month.
 - **Annual anomalies:** a fiscal year's report sorts the 12 months from the 5th
   to the 16th after its fiscal year end (`SY_LAG_M` = 4 months of lag). The
-  latest report wins, and ties go to the lowest gvkey. Each anomaly is read
-  from one JKP annual characteristic:
+  latest report wins, and ties go to the lowest gvkey. A report reaches the
+  securities that carry its gvkey on their `world_msf` row of the fiscal
+  year-end month, as SY link reports at the report date; a security listed
+  after that month gets the firm's next report. Each anomaly is read from one
+  JKP annual characteristic:
 
   | Anomaly | JKP characteristic | Leg |
   |---|---|---|
@@ -122,7 +125,7 @@ aux_functions.py:
     gvkey in the fiscal year-end month has a linked report 12 months earlier.
   - OSCORE: act and lct reported, and the link rule above.
   - GP_ADJ: none.
-- **MOMENTUM:** `ret_12_1` of the previous month (t-1). A US stock needs a
+- **MOMENTUM:** `ret_12_1` of the previous month (t-1). A US CRSP stock needs a
   return in each of the 11 months of the window, with no gap, as SY do.
 - **COMPOSITE_ISSUE:** minus `eqnpo_12m` of month t-5.
 - **Announcement timing:** a report is used from the month after its
@@ -175,13 +178,14 @@ aux_functions.py:
   and at least 3 stocks with a return in a portfolio, against SY's 30 and 10.
 - **Size breakpoint, ex US:** the median of all stocks in the ranking sample
   with a score, where the US uses NYSE stocks.
-- **Annual anomalies, ex US:** a report is linked to the securities that carry
-  its gvkey in the sort month. In the US it is linked in the fiscal year-end
-  month and to CRSP securities only, so a report reaches the share classes that
-  existed then. The SY screens on report items do not apply ex US.
+- **Annual anomalies outside US CRSP:** ex US and for US securities from
+  Compustat, the link and timing are the US CRSP ones, but SY's screens on
+  report items do not apply: the values are JKP's, with its fallbacks for
+  missing items. These US securities are never in SY's universe; they have
+  scores, placed into the US breakpoints, but are not in the factors.
 - **MOMENTUM and COMPOSITE_ISSUE, ex US:** read from the stock's row of the
   source month whether or not the stock is in the SY universe then, as in the
-  US. The 11-return rule applies in the US only.
+  US. The 11-return rule applies to US CRSP stocks only.
 - **ROA, ex US:** `niq_at` times 4 (`SY_ROA_QTR_SCALE`), on announcement
   windows with the earliest IBES announcement date for a period ending in the
   month of the report. Where no quarterly value is in force, JKP's annual

@@ -14801,7 +14801,7 @@ def _sy_market_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.LazyFra
         1) Source rows: universe rows with market_chars_m; full_window: world_msf has a
            return (ret_lag_dif == 1) in each of the SY_MOM_RETURNS months before the
            source month.
-        2) Join the source month eom - 1 (MOMENTUM) and eom - 5 (COMPOSITE_ISSUE); US
+        2) Join the source month eom - 1 (MOMENTUM) and eom - 5 (COMPOSITE_ISSUE); US CRSP
            MOMENTUM needs full_window (SY).
     Output:
         LazyFrame [id, eom, MOMENTUM, COMPOSITE_ISSUE] on the universe rows.
@@ -14836,12 +14836,13 @@ def _sy_market_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.LazyFra
             composite_issue=-pl.col("eqnpo_12m"),
         )
     )
-    is_us = (pl.col("excntry") == US_EXCNTRY).fill_null(False)
+    sy_crsp = ((pl.col("excntry") == US_EXCNTRY) & (pl.col("source_crsp") == 1)).fill_null(False)
     return (
         universe.select(
             "id",
             "eom",
             "excntry",
+            "source_crsp",
             mom_eom=pl.col("eom").dt.offset_by("-1mo").dt.month_end(),
             ci_eom=pl.col("eom").dt.offset_by("-5mo").dt.month_end(),
         )
@@ -14860,7 +14861,7 @@ def _sy_market_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.LazyFra
         .select(
             "id",
             "eom",
-            MOMENTUM=pl.when(~is_us | pl.col("full_window")).then("momentum"),
+            MOMENTUM=pl.when(~sy_crsp | pl.col("full_window")).then("momentum"),
             COMPOSITE_ISSUE="composite_issue",
         )
     )
@@ -14875,11 +14876,11 @@ def compute_sy_annual_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
     Steps:
         1) One row per achars_world report [gvkey, datadate] with the seven values
            (STOCK_ISSUE = log1p(csho_c_gr1)) and the US screens (_sy_us_report_screens).
-        2) Link each report to securities through world_msf's gvkey: US securities in the
-           month of the fiscal year-end (CRSP securities only), ex US securities in the sort
-           month.
-        3) US values are kept only where SY's screens hold: ACCRUAL_ADJ items_ok; ASSET_GROWTH,
-           INVASSET, NOA, STOCK_ISSUE linked_ok; OSCORE act_lct_ok and linked_ok.
+        2) Link each report to the securities that carry its gvkey on their world_msf row of
+           the fiscal year-end month (SY's link at the report date), in every country.
+        3) US CRSP values are kept only where SY's screens hold: ACCRUAL_ADJ items_ok;
+           ASSET_GROWTH, INVASSET, NOA, STOCK_ISSUE linked_ok; OSCORE act_lct_ok and
+           linked_ok. Other securities keep JKP's values.
         4) Per security-month and anomaly, the value of the latest report (ties: lowest gvkey).
         5) Join with the market anomalies on the universe rows.
     Output:
@@ -14895,14 +14896,13 @@ def compute_sy_annual_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
             pl.col("gvkey").cast(pl.Utf8),
             "id",
             link_eom="eom",
-            at_fye=(pl.col("excntry") == US_EXCNTRY).fill_null(False),
-            crsp=pl.col("source_crsp") == 1,
+            sy_crsp=((pl.col("excntry") == US_EXCNTRY) & (pl.col("source_crsp") == 1)).fill_null(
+                False
+            ),
         )
-        .filter(~pl.col("at_fye") | pl.col("crsp"))
-        .drop("crsp")
     )
     flags, linked = _sy_us_report_screens(
-        paths, link.filter("at_fye").select("gvkey", "link_eom", "id")
+        paths, link.filter("sy_crsp").select("gvkey", "link_eom", "id")
     )
     us_screen = {
         "ACCRUAL_ADJ": pl.col("items_ok"),
@@ -14932,14 +14932,9 @@ def compute_sy_annual_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
         .with_columns(
             eom=pl.col("datadate").dt.offset_by(pl.format("{}mo", pl.col("eom"))).dt.month_end()
         )
+        .join(link, left_on=["gvkey", "fye_eom"], right_on=["gvkey", "link_eom"])
         .with_columns(
-            link_eom=pl.concat_list("fye_eom", "eom"),
-            at_fye=pl.lit([True, False]),
-        )
-        .explode("link_eom", "at_fye")
-        .join(link, on=["gvkey", "link_eom", "at_fye"])
-        .with_columns(
-            pl.when(~pl.col("at_fye") | us_screen[a]).then(pl.col(a)).alias(a) for a in annual
+            pl.when(~pl.col("sy_crsp") | us_screen[a]).then(pl.col(a)).alias(a) for a in annual
         )
         .group_by("id", "eom")
         .agg(
