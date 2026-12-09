@@ -423,8 +423,13 @@ class TestBuildPanel:
             orient="row",
         ).lazy()
 
-    def test_lags_skip_months_outside_the_universe(self) -> None:
-        jan, feb, mar, apr = (date(2000, m, 28) for m in (1, 2, 3, 4))
+    def test_lags_need_the_previous_calendar_month(self) -> None:
+        jan, feb, mar, apr = (
+            date(2000, 1, 31),
+            date(2000, 2, 29),
+            date(2000, 3, 31),
+            date(2000, 4, 30),
+        )
         u = self._universe(
             [
                 (1, "USA", jan, 0.01, 100.0, 10.0, None, True),
@@ -435,9 +440,9 @@ class TestBuildPanel:
         )
         out = build_sy_panel(u).sort("eom")
         # Jan has no earlier universe month; Feb lags Jan (price 10 > 5); Mar is outside the
-        # universe; Apr lags Feb across the gap (price 4 fails the $5 screen).
-        assert out["mktcap"].to_list() == [None, 100.0, None, 200.0]
-        assert out["lag_prc"].to_list() == [None, 10.0, None, 4.0]
+        # universe; Apr's previous universe month is Feb, not March, so it has no lags.
+        assert out["mktcap"].to_list() == [None, 100.0, None, None]
+        assert out["lag_prc"].to_list() == [None, 10.0, None, None]
         assert out["sample"].to_list() == [False, True, False, False]
 
     def test_us_price_screen_is_strictly_above_five(self) -> None:

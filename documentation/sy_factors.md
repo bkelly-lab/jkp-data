@@ -190,8 +190,8 @@ aux_functions.py:
 - **Ranking sample, ex US:** instead of the $5 price screen, the sample
   excludes stocks that are nano caps (JKP's `size_grp`) at the end of s. The
   portfolios hold stocks that were not nano caps at the end of the previous
-  month; their lagged ME, price and size group are those of the security's
-  previous universe month, which may lie before a gap.
+  month; their lagged ME, price and size group are those of the previous
+  calendar month, so a stock returning after a gap waits a month.
 - **Minimums, ex US:** at least 10 sample values for an anomaly's percentiles
   and at least 3 stocks with a return in a portfolio, against SY's 30 and 10.
 - **Size breakpoint, ex US:** the median of all stocks in the ranking sample

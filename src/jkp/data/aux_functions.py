@@ -15065,21 +15065,30 @@ def build_sy_panel(universe: pl.LazyFrame) -> pl.DataFrame:
     """
     Description:
         The monthly panel SY rank and sort on: each universe month carries the security's
-        ME (mktcap), absolute price and size group of its previous universe month, which
-        may lie before a gap, and two sample flags. sample, the stocks the portfolios of
+        ME (mktcap), absolute price and size group of the previous calendar month when the
+        security was in the universe then (null after a gap), and two sample flags. sample, the stocks the portfolios of
         month eom hold: a universe month with a return and a positive mktcap whose previous
         universe month had a price above $5 (US) or was not a nano cap (elsewhere).
         rank_sample, the stocks the percentiles of a score dated eom are ranked among,
         known at the end of eom: a universe month with a positive ME and a price, the price
         above $5 (US) or the stock not a nano cap (elsewhere), all in that month.
     Steps:
-        1) Lags within (id, sy_univ), in eom order; null outside the universe.
+        1) Lags within (id, sy_univ), in eom order, kept when the previous row is the
+           previous calendar month; null outside the universe.
         2) sample and rank_sample.
     Output:
         The universe columns plus mktcap, lag_prc, lag_size_grp, sample and rank_sample.
     """
     in_univ = pl.col("sy_univ")
-    lag = {c: pl.col(c).shift(1).over("id", "sy_univ", order_by="eom") for c in ("me", "prc")}
+    by = ["id", "sy_univ"]
+    prev_month = (
+        pl.col("eom").shift(1).over(by, order_by="eom")
+        == pl.col("eom").dt.offset_by("-1mo").dt.month_end()
+    )
+    lag = {
+        c: pl.when(prev_month).then(pl.col(c).shift(1).over(by, order_by="eom"))
+        for c in ("me", "prc", "size_grp")
+    }
     is_us = pl.col("excntry") == US_EXCNTRY
     screen = (
         pl.when(is_us)
@@ -15095,9 +15104,7 @@ def build_sy_panel(universe: pl.LazyFrame) -> pl.DataFrame:
         universe.with_columns(
             mktcap=pl.when(in_univ).then(lag["me"]),
             lag_prc=pl.when(in_univ).then(lag["prc"]),
-            lag_size_grp=pl.when(in_univ).then(
-                pl.col("size_grp").shift(1).over("id", "sy_univ", order_by="eom")
-            ),
+            lag_size_grp=pl.when(in_univ).then(lag["size_grp"]),
         )
         .with_columns(
             sample=(
