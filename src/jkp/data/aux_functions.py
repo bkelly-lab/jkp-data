@@ -10922,12 +10922,25 @@ def compute_breakpoints(
 
 
 def _assign_bucket(val: str, breaks: list[str], labels: list[str] | list[int]) -> pl.Expr:
-    """Ladder label: `val <= breaks[i]` -> `labels[i]`, else `labels[-1]`. Labels are
-    strings (FF: "S", "L") or integers (HXZ: 1, 2, 3). Requires
-    `len(labels) == len(breaks) + 1`."""
+    """
+    Description:
+        Ladder label of `val`: labels[i] for the first breaks[i] with val <= breaks[i],
+        else labels[-1]; null when val is null. Labels are strings (FF: "S", "L") or
+        integers (HXZ: 1, 2, 3).
+    Steps:
+        1) Check len(labels) == len(breaks) + 1.
+        2) One when-branch per breakpoint.
+    Output:
+        A label expression.
+    """
     if len(labels) != len(breaks) + 1:
         raise ValueError("labels must have exactly one more entry than breaks")
-    out = pl.when(pl.col(val) <= pl.col(breaks[0])).then(pl.lit(labels[0]))
+    out = (
+        pl.when(pl.col(val).is_null())
+        .then(pl.lit(None))
+        .when(pl.col(val) <= pl.col(breaks[0]))
+        .then(pl.lit(labels[0]))
+    )
     for br, lab in zip(breaks[1:], labels[1:-1], strict=True):
         out = out.when(pl.col(val) <= pl.col(br)).then(pl.lit(lab))
     return out.otherwise(pl.lit(labels[-1]))

@@ -584,6 +584,13 @@ def test_assign_bucket_integer_labels():
     assert out.to_list() == [1, 1, 2, 3]
 
 
+def test_assign_bucket_null_value_gets_no_label():
+    """A null value gets no label rather than the top one."""
+    df = pl.DataFrame({"v": [None, 9.0], "b30": [3.0] * 2, "b70": [7.0] * 2})
+    out = df.select(af._assign_bucket("v", ["b30", "b70"], ["L", "M", "H"])).to_series()
+    assert out.to_list() == [None, "H"]
+
+
 def test_long_short_spread_null_portfolio():
     """A null portfolio makes its leg null; with ignore_nulls it drops out of the mean."""
     df = pl.DataFrame(
