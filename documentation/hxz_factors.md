@@ -156,16 +156,25 @@ Fama-French builder (documentation/ff_factors.md).
 - **Two fiscal calendars, US:** when a firm changes its fiscal year-end and two
   calendars report the same quarter end, the established calendar's quarter
   counts, as in JKP's accounting data.
-- **Roe outside the US:** annual net income over book equity 12 months earlier,
+- **Roe outside the US:** quarterly and annual reports together, timed as
+  Stambaugh and Yuan (2017) time them in the SY builder. Quarterly Roe is the US
+  formula (quarterly income before extraordinary items over book equity 3 months
+  earlier, from Compustat Global or North America) times 4
+  (`HXZ_ROW_ROE_QTR_SCALE`), so it is on the annual scale of the reports it is
+  sorted with. A firm that reports semi-annually or annually has no book equity
+  3 months before its period end, so it has no quarterly Roe and uses its annual
+  reports. Annual Roe is net income over book equity 12 months earlier,
   following the one-year-lagged scaling of annual variables in Hou, Xue and
-  Zhang (2020). Roe is null without a report exactly 12 months earlier, for
-  example after a change of fiscal year-end, and when that book equity is not
-  positive. A report is used from the month after its announcement for 18
-  months (`HXZ_ROW_ROE_MAX_LAG_MONTHS`), with the announcement defined as for
-  I/A above. A report without an announcement date
-  is used from 6 months after the fiscal year-end
-  (`HXZ_ROW_ROE_FALLBACK_LAG_MONTHS`) to 23 months after it, a lag by which
-  about 90% of the reports that have an announcement date had been announced.
+  Zhang (2020); it is null without a report exactly 12 months earlier, for
+  example after a change of fiscal year-end. Either Roe is null when that book
+  equity is not positive. When an annual and a quarterly report share a period
+  end, the quarterly one is used. Each report is used from the month after its
+  announcement (defined as for I/A above), or, without an announcement date,
+  from the 4th month after its period end (`HXZ_ROW_ROE_FALLBACK_LAG_MONTHS`,
+  3), until the firm's next report is usable: the most recently announced
+  report is in force. A month more than the firm's reporting interval (the
+  months since its previous report, at most 12) plus 3 months
+  (`HXZ_ROW_ROE_STALE_EXTRA_MONTHS`) after the period end has no Roe.
 - **Minimums, every country, the US included:** `FACTOR_MIN_STOCKS_BP` (10)
   stocks to set a breakpoint and `FACTOR_MIN_STOCKS_PF` (3) stocks for a
   portfolio return. A portfolio below the minimum drops out of its factor's

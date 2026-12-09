@@ -196,11 +196,13 @@ def _write_issuance_inputs(
     msf: list[tuple[int, str, date]],
     prelim: list[dict],
     announcements: list[tuple[str, date, date]] = (),
+    global_gvkeys: tuple[str, ...] = (),
 ) -> None:
-    """acc_std_ann reports (gvkey, datadate, be_x, csho_gr1); msf, the (id, gvkey,
-    eom) of US CRSP rows that only link a report; world_data_prelim rows giving id,
-    gvkey, eom and what differs from a US CRSP row with a return, written over the
-    msf rows of the same (id, eom); announcement_dates (gvkey, datadate, rdq)."""
+    """acc_std_ann reports (gvkey, datadate, be_x, csho_gr1), from Compustat Global
+    for global_gvkeys, else North America; msf, the (id, gvkey, eom) of US CRSP rows
+    that only link a report; world_data_prelim rows giving id, gvkey, eom and what
+    differs from a US CRSP row with a return, written over the msf rows of the same
+    (id, eom); announcement_dates (gvkey, datadate, rdq)."""
     pl.DataFrame(
         list(announcements),
         schema={"gvkey": pl.Utf8, "datadate": pl.Date, "rdq": pl.Date},
@@ -211,7 +213,9 @@ def _write_issuance_inputs(
         schema={"gvkey": pl.Utf8, "datadate": pl.Date, "be_x": pl.Float64,
                 "csho_gr1": pl.Float64},
         orient="row",
-    ).with_columns(source=pl.lit("NA")).write_parquet(
+    ).with_columns(
+        source=pl.when(pl.col("gvkey").is_in(global_gvkeys)).then(pl.lit("GLOBAL")).otherwise(pl.lit("NA"))
+    ).write_parquet(
         test_paths.interim_dir / "acc_std_ann.parquet"
     )  # fmt: skip
     defaults = {"excntry": US_EXCNTRY, "source_crsp": 1, "ret": 0.01, "ret_lag_dif": 1,
@@ -348,6 +352,66 @@ class TestComputeDhsIssuanceCharacteristics:
         assert out["id"].to_list() == [101, 301, 401, 501]
         assert out.filter(pl.col("id") == 501)["ns"].is_not_null().item()
         assert out.filter(pl.col("id") == 401)["ns"].item() == pytest.approx(math.log1p(0.3))
+
+    def test_ex_us_falls_back_to_the_fiscal_year_end_gvkey(self, test_paths):
+        """Security 101 has no gvkey on its June 2020 row; it carried gvkey 100 at
+        the December 2019 year end and takes that report. Security 201's June gvkey
+        200 has a report, so its year-end gvkey 300 is not used."""
+        dec = date(2019, 12, 31)
+        _write_issuance_inputs(
+            test_paths,
+            reports=[(g, d, 2.0, ns) for g, ns in (("100", 0.1), ("200", 0.2), ("300", 0.3))
+                     for d in (date(2018, 12, 31), dec)],
+            msf=[],
+            prelim=[{"id": i, "gvkey": g, "eom": m, "excntry": "GBR", "source_crsp": 0}
+                    for i, g, m in ((101, None, _JUN), (101, "100", dec),
+                                    (201, "200", _JUN), (201, "300", dec))],
+        )  # fmt: skip
+
+        out = compute_dhs_issuance_characteristics(test_paths).sort("id")
+
+        assert out.rows() == [
+            (101, 2020, pytest.approx(math.log1p(0.1)), None),
+            (201, 2020, pytest.approx(math.log1p(0.2)), None),
+        ]
+
+    def test_global_filer_fallback_fills_only_missing_us_non_crsp_signals(self, test_paths):
+        """Gvkeys 100 (a North America filer) and 200 (a Compustat Global filer).
+        Each December 2019 report, announced in August 2020, is not known at the
+        June 2020 sort under the ex-US rule, which takes the March 2019 report of
+        the same year; the US rule takes every report. CRSP permno 1 and US
+        securities without CRSP data 2 and 4, which carry their gvkey at the year
+        ends, take the US rule. Securities 5 (gvkey 200) and 7 (gvkey 100) have
+        only a June row, so no US-rule signal: 5 falls back to the ex-US rule, as
+        its firm's report under that rule is from Compustat Global; 7 has none.
+        Canadian listings 3 and 6 take the ex-US rule."""
+        dec18, mar19, dec19 = date(2018, 12, 31), date(2019, 3, 31), date(2019, 12, 31)
+        us_non_crsp = [
+            (2, "100", (dec18, dec19, _JUN)),
+            (4, "200", (dec18, dec19, _JUN)),
+            (5, "200", (_JUN,)),
+            (7, "100", (_JUN,)),
+        ]
+        _write_issuance_inputs(
+            test_paths,
+            reports=[(g, d, 2.0, ns) for g in ("100", "200")
+                     for d, ns in ((dec18, 0.1), (mar19, 0.3), (dec19, 0.5))],
+            msf=[(1, "100", d) for d in (dec18, dec19)],
+            prelim=[{"id": i, "gvkey": g, "eom": m, "excntry": US_EXCNTRY, "source_crsp": 0}
+                    for i, g, months in us_non_crsp for m in months]
+            + [{"id": i, "gvkey": g, "eom": _JUN, "excntry": "CAN", "source_crsp": 0}
+               for i, g in ((3, "100"), (6, "200"))],
+            announcements=[(g, dec19, date(2020, 8, 3)) for g in ("100", "200")],
+            global_gvkeys=("200",),
+        )  # fmt: skip
+
+        out = compute_dhs_issuance_characteristics(test_paths).sort("id")
+
+        late, known = pytest.approx(math.log1p(0.5)), pytest.approx(math.log1p(0.3))
+        assert out.select("id", "ns").rows() == [
+            (1, late), (2, late), (3, known), (4, late), (5, known), (6, known)
+        ]  # fmt: skip
+        assert out["port_year"].unique().to_list() == [2020]
 
 
 class TestAssignDhsFinPortfolios:
