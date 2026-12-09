@@ -799,10 +799,11 @@ class TestComputeSyRoaExUs:
         assert (1, D(2000, 7, 31)) in out
         assert not any(i == 2 for i, _ in out)
 
-    def test_two_firms_reaching_one_security_keep_the_later_datadate(
+    def test_relinked_security_takes_only_its_current_firms_report(
         self, test_paths: DataPaths
     ) -> None:
-        # Security 1 carries G2 in Feb and G1 from March; both reports reach it.
+        # Security 1 carries G2 in Feb and G1 from March. G2's Feb report would be in force
+        # from June, but in June the security carries G1, whose March report starts in July.
         rows = pl.concat(
             [
                 _rows([(1, "G2", XX, D(2000, 2, 29), D(2000, 2, 29))]),
@@ -815,8 +816,7 @@ class TestComputeSyRoaExUs:
             quarterly=[("G2", D(2000, 2, 29), 0.01), ("G1", self.Q1, 0.02)],
         )
         out = _roa(test_paths, rows)  # also asserts (id, eom) is unique
-        # G2 (Feb) is first used in June; from July G1 (March) is in force too and wins.
-        assert out[(1, D(2000, 6, 30))] == 0.01 * SY_ROA_QTR_SCALE
+        assert (1, D(2000, 6, 30)) not in out
         for m in (D(2000, 7, 31), D(2000, 8, 31), D(2000, 9, 30)):
             assert out[(1, m)] == 0.02 * SY_ROA_QTR_SCALE
 

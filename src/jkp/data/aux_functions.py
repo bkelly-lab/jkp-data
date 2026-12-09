@@ -15124,9 +15124,9 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
         2) Ex US: quarterly niq_at times SY_ROA_QTR_SCALE and annual ni_atl1 on the same
            announcement windows (_sy_announcement_windows), so the most recently announced
            report with a value is in force and, for the same period end, the quarterly one; stale
-           months dropped. A report reaches the securities that carry its gvkey in the
-           month of its period end, as in the US; a security reached by two firms' reports
-           in one month keeps the later period end.
+           months dropped. A security takes the report in force for the gvkey on its row
+           that month, if it carried that gvkey in the month of the report's period end
+           (as DISTRESS).
     Output:
         LazyFrame [id, eom, ROA].
     """
@@ -15228,17 +15228,21 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
         ]
     )
     exus = (
-        _sy_announcement_windows(paths, reports, ["roa"])
-        .filter(~pl.col("us") & ~pl.col("stale"))
+        rows.lazy()
+        .filter((pl.col("excntry") != US_EXCNTRY).fill_null(True))
+        .select("id", "gvkey", "eom")
         .join(
-            rows.lazy()
-            .filter((pl.col("excntry") != US_EXCNTRY).fill_null(True))
-            .select("id", "gvkey", link_eom="eom"),
-            left_on=["gvkey", pl.col("datadate").dt.month_end()],
-            right_on=["gvkey", "link_eom"],
+            _sy_announcement_windows(paths, reports, ["roa"])
+            .filter(~pl.col("us") & ~pl.col("stale"))
+            .drop("us", "stale"),
+            on=["gvkey", "eom"],
         )
-        .sort(["id", "eom", "datadate"], descending=[False, False, True])
-        .unique(["id", "eom"], keep="first", maintain_order=True)
+        .join(
+            rows.lazy().select("id", "gvkey", link_eom="eom"),
+            left_on=["id", "gvkey", pl.col("datadate").dt.month_end()],
+            right_on=["id", "gvkey", "link_eom"],
+            how="semi",
+        )
         .select("id", "eom", "roa")
     )
     return (

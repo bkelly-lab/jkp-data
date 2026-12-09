@@ -202,10 +202,9 @@ aux_functions.py:
   `ni_atl1` share the announcement windows: the most recently announced report
   with a value is in force (a report without one, such as a half-year report or
   a Japanese Q1 to Q3 report with no quarterly net income, leaves the previous
-  value in place), and for the same period end the quarterly one. A report reaches
-  the securities that carry its gvkey in the month of its period end; a
-  security reached by two firms' reports in one month keeps the later period
-  end. The factor 4 puts quarterly values on the annual scale.
+  value in place), and for the same period end the quarterly one. A security takes
+  the report in force for the gvkey on its row that month, if it carried that
+  gvkey in the month of the report's period end, as for DISTRESS. The factor 4 puts quarterly values on the annual scale.
 - **DISTRESS, ex US:** annual reports fill in where they are fresher than the
   quarterly one or there is no quarterly report.
 - **Stale reports:** a value read through the announcement timing is dropped
