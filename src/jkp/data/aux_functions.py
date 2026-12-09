@@ -15239,7 +15239,8 @@ def _sy_announcement_windows(
         staleness cap. eom is the month whose return the report sorts.
     Steps:
         1) Per (gvkey, datadate, quarterly) the first public_date's values. A firm whose
-           primary security in world_msf is US at datadate uses quarterly reports only. Of
+           primary security in world_msf is US at datadate (or, before the firm's first
+           row, in its first month) uses quarterly reports only. Of
            reports with the same datadate, one with values wins, then the quarterly one.
         2) Announcement date: for a US firm the earliest Compustat rdq (acc_std_qtr),
            elsewhere the shared announcement date (_report_announcements: any source, at
@@ -15260,6 +15261,7 @@ def _sy_announcement_windows(
         .filter((pl.col("primary_sec") == 1) & pl.col("gvkey").is_not_null())
         .group_by(pl.col("gvkey").cast(pl.Utf8), "eom")
         .agg(us=(pl.col("excntry") == US_EXCNTRY).any())
+        .sort("gvkey", "eom")
     )
     rdq = (
         pl.scan_parquet(paths.interim_dir / "acc_std_qtr.parquet")
@@ -15279,7 +15281,8 @@ def _sy_announcement_windows(
             eom=pl.col("datadate").dt.month_end(),
             has_data=pl.any_horizontal(pl.col(values).is_not_null()),
         )
-        .join(us_firm, on=["gvkey", "eom"], how="left")
+        .sort("gvkey", "eom")
+        .join_asof(us_firm, on="eom", by="gvkey", strategy="forward")
         .filter(pl.col("quarterly") | ~pl.col("us").fill_null(False))
         .sort("gvkey", "datadate", "has_data", "quarterly", descending=[False, False, True, True])
         .unique(["gvkey", "datadate"], keep="first", maintain_order=True)
