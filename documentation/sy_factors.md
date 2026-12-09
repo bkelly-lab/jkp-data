@@ -43,6 +43,11 @@ whenever it has enough anomaly values and its country and month have enough
 stocks in the ranking sample (see "Percentiles"). `sy_scores.parquet` is merged
 into the characteristics as `mispricing_mgmt` and `mispricing_perf`.
 
+A score dated month s uses only information known at the end of s, as every JKP
+characteristic does. The portfolios of month t = s + 1 are sorted on the scores
+dated s. The anomalies are described below by the month t whose return they
+sort, so a score dated s holds the anomalies described for t = s + 1.
+
 ## Structure
 
 One code path serves every country. The functions appear in build order in
@@ -69,9 +74,13 @@ aux_functions.py:
 - **Direction:** an anomaly is ranked so that a high percentile means
   overpriced. MOMENTUM, GP_ADJ and ROA, for which a high value means
   underpriced, are ranked on the negated value.
-- **Ranking sample, US:** stocks with a return and a positive ME in the month
-  whose price at the end of the previous month was above $5. Percentiles are
-  computed from this sample only.
+- **Ranking sample, US:** for the scores dated s, the stocks in SY's universe in
+  month s with a positive ME and a price above $5 at the end of s. Percentiles
+  are computed from this sample only. SY rank instead the stocks that the
+  portfolios of t = s + 1 hold, which needs a return in t; a score published at s
+  cannot depend on month t. Over 1963–2024 this changes the US factors' annualized
+  means by at most 0.06 percentage points in a decade, and the monthly factors
+  correlate at 1.000 with SY's ranking.
 - **Percentiles:** for each anomaly, country and month, the 99 discrete
   breakpoints of the sample's values: breakpoint k is the ceil(n k / 100)-th
   smallest of the n sample values. A stock's percentile is 1 plus the number of
@@ -179,10 +188,10 @@ aux_functions.py:
   gap (`ret_lag_dif` other than 1) is null, as is a daily return more than 5
   days after the stock's previous one (`SY_DAILY_MAX_GAP_DAYS`).
 - **Ranking sample, ex US:** instead of the $5 price screen, the sample
-  excludes stocks that were nano caps (JKP's `size_grp`) at the end of the
-  previous month. The lagged ME, price and size
-  group are those of the security's previous universe month, which may lie
-  before a gap.
+  excludes stocks that are nano caps (JKP's `size_grp`) at the end of s. The
+  portfolios hold stocks that were not nano caps at the end of the previous
+  month; their lagged ME, price and size group are those of the security's
+  previous universe month, which may lie before a gap.
 - **Minimums, ex US:** at least 10 sample values for an anomaly's percentiles
   and at least 3 stocks with a return in a portfolio, against SY's 30 and 10.
 - **Size breakpoint, ex US:** the median of all stocks in the ranking sample

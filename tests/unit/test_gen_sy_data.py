@@ -43,6 +43,7 @@ from jkp.data.config import (
 from jkp.data.paths import DataPaths
 
 EOM = date(2000, 1, 31)
+PREV = date(1999, 12, 31)  # the month before EOM, at whose end a score for EOM is known
 XX = "XXX"  # a non-US country
 
 
@@ -183,14 +184,9 @@ class TestScores:
             {"id": 12, "excntry": XX, "eom": EOM}
             | {"NOA": 5.0, "INVASSET": 5.0, "DISTRESS": 5.0, "OSCORE": 5.0}
         )
+        # Anomalies sort EOM's returns, so they are ranked among the rank sample of PREV.
         panel = pl.DataFrame(
-            {
-                "id": list(range(1, 11)),
-                "eom": [EOM] * 10,
-                "sample": [True] * 10,
-                "mktcap": [float(i) for i in range(1, 11)],
-                "nyse": [False] * 10,
-            }
+            {"id": list(range(1, 11)), "eom": [PREV] * 10, "rank_sample": [True] * 10}
         )
         return panel, _anomalies(rows)
 
@@ -207,32 +203,39 @@ class TestScores:
         for i in range(1, 11):
             assert scores[i]["mispricing_mgmt"] == pytest.approx(p(i))
             assert scores[i]["mispricing_perf"] == pytest.approx((2 * p(i) + 3 * p(11 - i)) / 5)
-            assert scores[i]["sample"] is True
         assert scores[1]["mispricing_perf"] == pytest.approx((2 * 11 + 3 * 100) / 5)
         # id 11: two management percentiles (below the minimum of 3) give no management
         # score; three performance percentiles (1, 100, 51) average to 152 / 3.
         assert scores[11]["mispricing_mgmt"] is None
         assert scores[11]["mispricing_perf"] == pytest.approx(152 / 3)
-        assert scores[11]["sample"] is False
-        assert scores[11]["mktcap"] is None
+        assert out["eom"].unique().to_list() == [PREV]
+        assert out.columns == ["id", "excntry", "eom", "mispricing_mgmt", "mispricing_perf"]
         # id 12 reaches the minimum in neither leg.
         assert 12 not in scores
 
 
-def _scores(rows: list[tuple]) -> pl.DataFrame:
-    """Rows (id, excntry, mgmt, perf, mktcap, nyse, sample), all in EOM."""
-    return pl.DataFrame(
+def _scores(rows: list[tuple]) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Rows (id, excntry, mgmt, perf, mktcap, nyse, sample): scores dated PREV and the
+    panel of EOM, whose portfolios sort on them."""
+    scores = pl.DataFrame(
         {
             "id": [r[0] for r in rows],
             "excntry": [r[1] for r in rows],
-            "eom": [EOM] * len(rows),
+            "eom": [PREV] * len(rows),
             "mispricing_mgmt": [float(r[2]) for r in rows],
             "mispricing_perf": [float(r[3]) for r in rows],
+        }
+    )
+    panel = pl.DataFrame(
+        {
+            "id": [r[0] for r in rows],
+            "eom": [EOM] * len(rows),
             "sample": [r[6] for r in rows],
             "mktcap": [float(r[4]) for r in rows],
             "nyse": [r[5] for r in rows],
         }
     )
+    return scores, panel
 
 
 class TestAssignPortfolios:
@@ -241,7 +244,7 @@ class TestAssignPortfolios:
         # discrete quantiles: size median = 5th smallest = 50; score p20 = 2nd smallest,
         # p80 = 8th smallest. The nyse flag is ignored outside the US.
         rows = [(i, XX, i, 11 - i, 10 * i, False, True) for i in range(1, 11)]
-        out = assign_sy_portfolios(_scores(rows))
+        out = assign_sy_portfolios(*_scores(rows))
         mgmt = out.filter(pl.col("leg") == "mgmt").sort("id")
         perf = out.filter(pl.col("leg") == "perf").sort("id")
         assert mgmt["port_size"].to_list() == [1] * 4 + [2] * 6
@@ -260,20 +263,20 @@ class TestAssignPortfolios:
         rows = [(1, "USA", 1, 1, 100, True, True), (2, "USA", 2, 2, 200, True, True)]
         rows += [(3, "USA", 3, 3, 300, True, True), (4, "USA", 4, 4, 400, True, True)]
         rows += [(5, "USA", 5, 5, 5, False, True), (6, "USA", 6, 6, 6000, False, True)]
-        out = assign_sy_portfolios(_scores(rows))
+        out = assign_sy_portfolios(*_scores(rows))
         mgmt = out.filter(pl.col("leg") == "mgmt").sort("id")
         assert mgmt["port_size"].to_list() == [1, 2, 2, 2, 1, 2]
 
     def test_us_month_without_nyse_stock_has_no_size_group(self) -> None:
         rows = [(i, "USA", i, i, 10 * i, False, True) for i in range(1, 7)]
-        out = assign_sy_portfolios(_scores(rows))
+        out = assign_sy_portfolios(*_scores(rows))
         assert out["port_size"].null_count() == out.height
         assert out["port_var"].null_count() == 0
         assert out.filter(pl.col("leg") == "smb").height == 0
 
     def test_non_sample_rows_are_dropped(self) -> None:
         rows = [(i, XX, i, i, 10 * i, False, i != 3) for i in range(1, 11)]
-        out = assign_sy_portfolios(_scores(rows))
+        out = assign_sy_portfolios(*_scores(rows))
         assert 3 not in out["id"].to_list()
         assert out.filter(pl.col("leg") == "mgmt").height == 9
 

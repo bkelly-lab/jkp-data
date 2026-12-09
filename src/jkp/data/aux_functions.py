@@ -15066,21 +15066,30 @@ def build_sy_panel(universe: pl.LazyFrame) -> pl.DataFrame:
     Description:
         The monthly panel SY rank and sort on: each universe month carries the security's
         ME (mktcap), absolute price and size group of its previous universe month, which
-        may lie before a gap, and the ranking sample flag. The sample is a universe month
-        with a return and a positive mktcap whose previous universe month had a price
-        above $5 (US) or was not a nano cap (elsewhere).
+        may lie before a gap, and two sample flags. sample, the stocks the portfolios of
+        month eom hold: a universe month with a return and a positive mktcap whose previous
+        universe month had a price above $5 (US) or was not a nano cap (elsewhere).
+        rank_sample, the stocks the percentiles of a score dated eom are ranked among,
+        known at the end of eom: a universe month with a positive ME and a price, the price
+        above $5 (US) or the stock not a nano cap (elsewhere), all in that month.
     Steps:
         1) Lags within (id, sy_univ), in eom order; null outside the universe.
-        2) sample.
+        2) sample and rank_sample.
     Output:
-        The universe columns plus mktcap, lag_prc, lag_size_grp and sample.
+        The universe columns plus mktcap, lag_prc, lag_size_grp, sample and rank_sample.
     """
     in_univ = pl.col("sy_univ")
     lag = {c: pl.col(c).shift(1).over("id", "sy_univ", order_by="eom") for c in ("me", "prc")}
+    is_us = pl.col("excntry") == US_EXCNTRY
     screen = (
-        pl.when(pl.col("excntry") == US_EXCNTRY)
+        pl.when(is_us)
         .then(pl.col("lag_prc") > SY_US_MIN_PRC)
         .otherwise(pl.col("lag_size_grp") != SY_EXUS_EXCLUDED_SIZE_GRP)
+    )
+    screen_now = (
+        pl.when(is_us)
+        .then(pl.col("prc") > SY_US_MIN_PRC)
+        .otherwise(pl.col("size_grp") != SY_EXUS_EXCLUDED_SIZE_GRP)
     )
     return (
         universe.with_columns(
@@ -15097,7 +15106,10 @@ def build_sy_panel(universe: pl.LazyFrame) -> pl.DataFrame:
                 & (pl.col("mktcap") > 0)
                 & pl.col("lag_prc").is_not_null()
                 & screen
-            ).fill_null(False)
+            ).fill_null(False),
+            rank_sample=(
+                in_univ & (pl.col("me") > 0) & pl.col("prc").is_not_null() & screen_now
+            ).fill_null(False),
         )
         .collect()
     )
@@ -15680,16 +15692,19 @@ def compute_sy_scores(panel: pl.DataFrame, anomalies: pl.DataFrame) -> pl.DataFr
     """
     Description:
         SY's management and performance mispricing scores per security-month: the mean of
-        the leg's anomaly percentiles when at least SY_MIN_ANOMALIES of them exist.
+        the leg's anomaly percentiles when at least SY_MIN_ANOMALIES of them exist. A score
+        dated eom uses only information known at the end of eom (JKP's convention): the
+        anomalies of the month after eom, whose inputs end at eom, ranked among the
+        rank_sample of eom. assign_sy_portfolios sorts the next month's stocks on it.
     Steps:
-        1) Percentiles (compute_sy_percentiles).
+        1) Anomalies dated one month earlier; percentiles (compute_sy_percentiles) among
+           the panel's rank_sample.
         2) Per security-month and leg: sum and count of percentiles; score = sum / count
            where count >= SY_MIN_ANOMALIES.
-        3) One row per security-month with a score, with the panel columns the portfolio
-           sort needs (sample false, mktcap and nyse null outside the panel).
     Output:
-        [id, excntry, eom, mispricing_mgmt, mispricing_perf, sample, mktcap, nyse].
-        Inputs: panel [id, eom, sample, mktcap, nyse]; anomalies as compute_sy_percentiles.
+        [id, excntry, eom, mispricing_mgmt, mispricing_perf], one row per security-month
+        with a score. Inputs: panel [id, eom, rank_sample]; anomalies [id, excntry, eom,
+        *SY_ANOMALIES] dated by the month whose return they sort.
     """
     leg = (
         pl.when(pl.col("anomaly").is_in(SY_MGMT_ANOMALIES))
@@ -15698,7 +15713,10 @@ def compute_sy_scores(panel: pl.DataFrame, anomalies: pl.DataFrame) -> pl.DataFr
     )
     keys = ["id", "excntry", "eom"]
     return (
-        compute_sy_percentiles(panel, anomalies)
+        compute_sy_percentiles(
+            panel.select("id", "eom", sample="rank_sample"),
+            anomalies.with_columns(pl.col("eom").dt.offset_by("-1mo").dt.month_end()),
+        )
         .lazy()
         .group_by(*keys, leg.alias("leg"))
         .agg(pct_sum=pl.col("pct").sum().cast(pl.Float64), n=pl.len())
@@ -15712,18 +15730,12 @@ def compute_sy_scores(panel: pl.DataFrame, anomalies: pl.DataFrame) -> pl.DataFr
             )
             for name in ("mispricing_mgmt", "mispricing_perf")
         )
-        .join(
-            panel.lazy().select("id", "eom", "sample", "mktcap", "nyse"),
-            on=["id", "eom"],
-            how="left",
-        )
-        .with_columns(pl.col("sample").fill_null(False))
         .sort("id", "eom")
         .collect()
     )
 
 
-def assign_sy_portfolios(scores: pl.DataFrame) -> pl.DataFrame:
+def assign_sy_portfolios(scores: pl.DataFrame, panel: pl.DataFrame) -> pl.DataFrame:
     """
     Description:
         SY's 2x3 sorts of the ranking sample, per leg and country-month: size split at the
@@ -15732,19 +15744,25 @@ def assign_sy_portfolios(scores: pl.DataFrame) -> pl.DataFrame:
         discrete quantiles (country_breakpoints, QUANTILE_DISC). SMB holds the stocks
         neutral (port_var 2) in both legs with the same size group.
     Steps:
-        1) Sample rows, one per (security-month, leg) with a score.
+        1) Scores dated one month earlier on the panel's sample rows, one per
+           (security-month, leg) with a score.
         2) Breakpoints per (excntry, eom, leg); port_size and port_var.
         3) SMB rows: mgmt-neutral stocks joined to perf-neutral stocks on (id, eom,
            port_size); tagged leg "smb", stacked under the two legs.
     Output:
         [id, excntry, eom, mktcap, leg ("mgmt" | "perf" | "smb"), port_size, port_var]
         (port_var 2 for "smb"; port_size null where the month has no size median).
-        Input: scores from compute_sy_scores.
+        Inputs: scores from compute_sy_scores (dated the month before eom); panel [id, eom,
+        sample, mktcap, nyse].
     """
     group = ["excntry", "eom", "leg"]
     legs = (
         scores.lazy()
-        .filter(pl.col("sample"))
+        .with_columns(pl.col("eom").dt.offset_by("1mo").dt.month_end())
+        .join(
+            panel.lazy().filter("sample").select("id", "eom", "mktcap", "nyse"),
+            on=["id", "eom"],
+        )
         .unpivot(
             ["mispricing_mgmt", "mispricing_perf"],
             index=["id", "excntry", "eom", "mktcap", "nyse"],
@@ -15885,8 +15903,10 @@ def gen_sy_data(
         follow the authors and which are our choices, are in documentation/sy_factors.md.
     Steps:
         1) Universe and ranking panel (load_sy_universe, build_sy_panel).
-        2) Anomalies (compute_sy_anomalies) and scores (compute_sy_scores).
-        3) 2x3 portfolios (assign_sy_portfolios).
+        2) Anomalies (compute_sy_anomalies) and scores (compute_sy_scores), dated by the
+           month at whose end they are known.
+        3) 2x3 portfolios of each month on the scores of the month before
+           (assign_sy_portfolios).
         4) Factor returns (compute_sy_factor_returns), monthly on the panel's sample
            returns and daily on the daily returns of the stocks each month's sort holds,
            weighted by the ME at the end of the previous month throughout the month.
@@ -15898,7 +15918,7 @@ def gen_sy_data(
     panel = build_sy_panel(universe)
     scores = compute_sy_scores(panel, compute_sy_anomalies(paths, universe))
     scores.select("id", "eom", "mispricing_mgmt", "mispricing_perf").write_parquet(scores_path)
-    assignments = assign_sy_portfolios(scores)
+    assignments = assign_sy_portfolios(scores, panel)
     compute_sy_factor_returns(
         assignments, panel.lazy().filter("sample").select("id", "eom", "ret"), "monthly"
     ).write_parquet(monthly_factors_path)
