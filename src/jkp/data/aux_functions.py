@@ -11714,7 +11714,12 @@ def announcement_return(paths: DataPaths) -> None:
     abr = (
         window_days.join(excess_returns, on=["id", "day"])
         .group_by("id", "rdq")
-        .agg(abr=pl.col("excess").sum(), n_days=pl.col("excess").count())
+        # added day by day in calendar order, so the same returns give the same abr on
+        # every run (a cumulative sum keeps the order; a plain sum may be reordered)
+        .agg(
+            abr=pl.col("excess").sort_by("day").cum_sum().last(),
+            n_days=pl.col("excess").count(),
+        )
         .filter(pl.col("n_days") >= ABR_MIN_DAYS)
     )
     # Each month's announcement of the latest fiscal period so far carries forward to
