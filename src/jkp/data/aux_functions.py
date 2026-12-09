@@ -15151,7 +15151,9 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
         .sort("id", "datadate", "fyearq", "fqtr")
         .unique(["id", "datadate"], keep="first", maintain_order=True)
         .with_columns(
-            start=pl.coalesce("rdq", pl.col("datadate").dt.offset_by("3mo").dt.month_end())
+            start=pl.coalesce(
+                "rdq", pl.col("datadate").dt.offset_by(f"{SY_RDQ_FALLBACK_M}mo").dt.month_end()
+            )
             .dt.offset_by("1mo")
             .dt.month_end()
         )
