@@ -15242,9 +15242,9 @@ def _sy_announcement_windows(
            primary security in world_msf is US at datadate uses quarterly reports only. Of
            reports with the same datadate, one with values wins, then the quarterly one.
         2) Announcement date: for a US firm the earliest Compustat rdq (acc_std_qtr),
-           elsewhere the earliest IBES date (announcement_dates) for a period ending in the
-           month of datadate. Missing, or not after datadate: the end of the
-           SY_RDQ_FALLBACK_M-th month after datadate (SY).
+           elsewhere the shared announcement date (_report_announcements: any source, at
+           most ANNOUNCEMENT_MAX_LAG_MONTHS after the period end). Missing, or not after
+           datadate: the end of the SY_RDQ_FALLBACK_M-th month after datadate (SY).
         3) Window: from the month after the announcement month until the month before the
            firm's next report becomes usable; the firm's last report until the end of the
            calendar quarter after its first month (SY). Of reports first usable in the same
@@ -15267,13 +15267,7 @@ def _sy_announcement_windows(
         .group_by(pl.col("gvkey").cast(pl.Utf8), "datadate")
         .agg(pl.col("rdq").min())
     )
-    ibes = (
-        pl.scan_parquet(paths.interim_dir / "announcement_dates.parquet")
-        .filter(pl.col("source") == "ibes")
-        .group_by("gvkey", eom=pl.col("datadate").dt.month_end())
-        .agg(ibes_rdq=pl.col("rdq").min())
-    )
-    ann = pl.when("us").then("rdq").otherwise("ibes_rdq")
+    ann = pl.when("us").then("rdq").otherwise("announced")
     interval = _month_diff(pl.col("datadate"), pl.col("datadate").shift(1).over("gvkey"))
     cap_months = pl.coalesce(
         interval.clip(upper_bound=12), pl.when("quarterly").then(3).otherwise(12)
@@ -15290,7 +15284,12 @@ def _sy_announcement_windows(
         .sort("gvkey", "datadate", "has_data", "quarterly", descending=[False, False, True, True])
         .unique(["gvkey", "datadate"], keep="first", maintain_order=True)
         .join(rdq, on=["gvkey", "datadate"], how="left", maintain_order="left")
-        .join(ibes, on=["gvkey", "eom"], how="left", maintain_order="left")
+        .join(
+            _report_announcements(paths).rename({"fye": "eom"}),
+            on=["gvkey", "eom"],
+            how="left",
+            maintain_order="left",
+        )
         .with_columns(
             start=pl.when(ann > pl.col("datadate"))
             .then(ann)

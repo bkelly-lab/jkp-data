@@ -186,15 +186,20 @@ aux_functions.py:
 - **MOMENTUM and COMPOSITE_ISSUE, ex US:** read from the stock's row of the
   source month whether or not the stock is in the SY universe then, as in the
   US. The 11-return rule applies to US CRSP stocks only.
-- **ROA, ex US:** `niq_at` times 4 (`SY_ROA_QTR_SCALE`), on announcement
-  windows with the earliest IBES announcement date for a period ending in the
-  month of the report. Where no quarterly value is in force, JKP's annual
-  `ni_atl1` is used in months 5 to 16 after its period end, the latest report
-  winning. The factor 4 puts the quarterly value on the annual scale of the
-  fallback, so that the two can share a country-month ranking.
-- **DISTRESS, ex US:** announcement dates from IBES, and annual reports fill in
-  where they are fresher than the quarterly one or there is no quarterly
-  report.
+- **Announcement dates, ex US:** the date FF, HXZ and DHS use: the earliest
+  date from any source (IBES, or Compustat's rdq for firms in Compustat North
+  America) for a period ending in the month of the report, ignored when more
+  than 12 months after the period end (`ANNOUNCEMENT_MAX_LAG_MONTHS`). Without
+  one, a report counts as announced at the end of the third month after its
+  period end.
+- **ROA, ex US:** quarterly `niq_at` times 4 (`SY_ROA_QTR_SCALE`) and annual
+  `ni_atl1` share the announcement windows: the most recently announced report
+  is in force, and for the same period end the quarterly one. A report reaches
+  the securities that carry its gvkey in the month of its period end; a
+  security reached by two firms' reports in one month keeps the later period
+  end. The factor 4 puts quarterly values on the annual scale.
+- **DISTRESS, ex US:** annual reports fill in where they are fresher than the
+  quarterly one or there is no quarterly report.
 - **Stale reports:** a value read through the announcement timing is dropped
   once more than the firm's reporting interval plus 3 months
   (`SY_STALE_EXTRA_M`) have passed since the period end. The reporting interval
