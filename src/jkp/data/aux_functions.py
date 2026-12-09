@@ -14688,16 +14688,14 @@ def load_sy_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
     )
 
 
-def build_sy_panel(universe: pl.LazyFrame, anomalies: pl.DataFrame) -> pl.DataFrame:
+def build_sy_panel(universe: pl.LazyFrame) -> pl.DataFrame:
     """
     Description:
         The monthly panel SY rank and sort on: each universe month carries the security's
         ME (mktcap), absolute price and size group of its previous universe month, which
         may lie before a gap, and the ranking sample flag. The sample is a universe month
         with a return and a positive mktcap whose previous universe month had a price
-        above $5 (US) or was not a nano cap (elsewhere), and no anomaly value that a
-        screen of SY's would drop (screen_fail, compute_sy_annual_anomalies), so a stock's
-        published scores are the ones it is sorted on.
+        above $5 (US) or was not a nano cap (elsewhere).
     Steps:
         1) Lags within (id, sy_univ), in eom order; null outside the universe.
         2) sample.
@@ -14712,10 +14710,7 @@ def build_sy_panel(universe: pl.LazyFrame, anomalies: pl.DataFrame) -> pl.DataFr
         .otherwise(pl.col("lag_size_grp") != SY_EXUS_EXCLUDED_SIZE_GRP)
     )
     return (
-        universe.join(
-            anomalies.lazy().select("id", "eom", "screen_fail"), on=["id", "eom"], how="left"
-        )
-        .with_columns(
+        universe.with_columns(
             mktcap=pl.when(in_univ).then(lag["me"]),
             lag_prc=pl.when(in_univ).then(lag["prc"]),
             lag_size_grp=pl.when(in_univ).then(
@@ -14729,10 +14724,8 @@ def build_sy_panel(universe: pl.LazyFrame, anomalies: pl.DataFrame) -> pl.DataFr
                 & (pl.col("mktcap") > 0)
                 & pl.col("lag_prc").is_not_null()
                 & screen
-                & ~pl.col("screen_fail").fill_null(False)
             ).fill_null(False)
         )
-        .drop("screen_fail")
         .collect()
     )
 
@@ -14885,16 +14878,14 @@ def compute_sy_annual_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
         2) Link each report to securities through world_msf's gvkey: US securities in the
            month of the fiscal year-end (CRSP securities only), ex US securities in the sort
            month.
-        3) Per security-month and anomaly, the value of the latest report (ties: lowest gvkey).
-        4) screen_fail: a US value a screen of SY's would drop (ACCRUAL_ADJ items_ok;
-           ASSET_GROWTH, INVASSET, NOA, STOCK_ISSUE linked_ok; OSCORE act_lct_ok and
-           linked_ok). The value is kept, so the stock has the characteristic, and
-           build_sy_panel keeps the stock-month out of the ranking sample.
+        3) US values are kept only where SY's screens hold: ACCRUAL_ADJ items_ok; ASSET_GROWTH,
+           INVASSET, NOA, STOCK_ISSUE linked_ok; OSCORE act_lct_ok and linked_ok.
+        4) Per security-month and anomaly, the value of the latest report (ties: lowest gvkey).
         5) Join with the market anomalies on the universe rows.
     Output:
         DataFrame [id, eom, ACCRUAL_ADJ, ASSET_GROWTH, COMPOSITE_ISSUE, GP_ADJ, INVASSET,
-        MOMENTUM, NOA, OSCORE, STOCK_ISSUE, screen_fail], one row per security-month of the
-        universe frame (in or out of SY's universe) with at least one value.
+        MOMENTUM, NOA, OSCORE, STOCK_ISSUE], one row per security-month of the universe frame (in or
+        out of SY's universe) with at least one value.
     """
     annual = list(SY_ANNUAL_JKP_CHAR)
     link = (
@@ -14948,27 +14939,22 @@ def compute_sy_annual_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
         .explode("link_eom", "at_fye")
         .join(link, on=["gvkey", "link_eom", "at_fye"])
         .with_columns(
-            (pl.col("at_fye") & ~us_screen[a] & pl.col(a).is_not_null()).alias(f"fail_{a}")
-            for a in annual
+            pl.when(~pl.col("at_fye") | us_screen[a]).then(pl.col(a)).alias(a) for a in annual
         )
-        .sort(["id", "eom", "datadate", "gvkey"], descending=[False, False, True, False])
-        .group_by("id", "eom", maintain_order=True)
+        .group_by("id", "eom")
         .agg(
-            *[pl.col(a).drop_nulls().first() for a in annual],
-            *[pl.col(f"fail_{a}").filter(pl.col(a).is_not_null()).first() for a in annual],
-        )
-        .select(
-            "id",
-            "eom",
-            *annual,
-            screen_fail=pl.any_horizontal(pl.col(f"fail_{a}") for a in annual).fill_null(False),
+            pl.col(a)
+            .sort_by("datadate", "gvkey", descending=[True, False], nulls_last=True)
+            .drop_nulls()
+            .first()
+            for a in annual
         )
     )
     return (
         universe.select("id", "eom")
         .join(values, on=["id", "eom"], how="left")
         .join(_sy_market_anomalies(paths, universe), on=["id", "eom"], how="left")
-        .filter(pl.any_horizontal(pl.exclude("id", "eom", "screen_fail").is_not_null()))
+        .filter(pl.any_horizontal(pl.exclude("id", "eom").is_not_null()))
         .collect()
     )
 
@@ -15355,8 +15341,7 @@ def compute_sy_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.DataFra
            ones (compute_sy_announced_anomalies), joined on (id, eom).
         2) Scored rows only, with their country.
     Output:
-        DataFrame [id, excntry, eom, *SY_ANOMALIES, screen_fail]; rows with at least one
-        value.
+        DataFrame [id, excntry, eom, *SY_ANOMALIES]; rows with at least one value.
     """
     return (
         universe.filter("scored")
@@ -15364,7 +15349,7 @@ def compute_sy_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.DataFra
         .join(compute_sy_annual_anomalies(paths, universe).lazy(), on=["id", "eom"], how="left")
         .join(compute_sy_announced_anomalies(paths, universe).lazy(), on=["id", "eom"], how="left")
         .filter(pl.any_horizontal(pl.col(SY_ANOMALIES).is_not_null()))
-        .select("id", "excntry", "eom", *SY_ANOMALIES, pl.col("screen_fail").fill_null(False))
+        .select("id", "excntry", "eom", *SY_ANOMALIES)
         .collect()
     )
 
@@ -15634,8 +15619,8 @@ def gen_sy_data(
         country, monthly and daily, and the stocks' MGMT and PERF scores. The rules, which
         follow the authors and which are our choices, are in documentation/sy_factors.md.
     Steps:
-        1) Universe (load_sy_universe) and anomalies (compute_sy_anomalies).
-        2) Ranking panel (build_sy_panel) and scores (compute_sy_scores).
+        1) Universe and ranking panel (load_sy_universe, build_sy_panel).
+        2) Anomalies (compute_sy_anomalies) and scores (compute_sy_scores).
         3) 2x3 portfolios (assign_sy_portfolios).
         4) Factor returns (compute_sy_factor_returns), monthly on the panel's sample
            returns and daily on the daily returns of the stocks each month's sort holds,
@@ -15645,9 +15630,8 @@ def gen_sy_data(
         [excntry, eom, smb_sy, mgmt_sy, perf_sy]; daily_factors_path the same by date.
     """
     universe = load_sy_universe(paths, "monthly")
-    anomalies = compute_sy_anomalies(paths, universe)
-    panel = build_sy_panel(universe, anomalies)
-    scores = compute_sy_scores(panel, anomalies)
+    panel = build_sy_panel(universe)
+    scores = compute_sy_scores(panel, compute_sy_anomalies(paths, universe))
     scores.select("id", "eom", "mispricing_mgmt", "mispricing_perf").write_parquet(scores_path)
     assignments = assign_sy_portfolios(scores)
     compute_sy_factor_returns(

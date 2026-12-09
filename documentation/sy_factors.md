@@ -112,6 +112,9 @@ aux_functions.py:
   | GP_ADJ | `gp_at` (negated) | performance |
 
 - **Report screens, US:** a US value is kept only when SY's coverage holds.
+  The screens are rules about the value, like a zero denominator: they apply to
+  every US CRSP security, in the factor or not, and do not decide which stocks
+  enter the factor.
   - ACCRUAL_ADJ: act, che, lct, dlc and txp reported this year and 12 months
     earlier (on the monthly grid of `acc_std_ann`), dp reported, and total assets
     above zero in both years.
@@ -176,9 +179,9 @@ aux_functions.py:
   its gvkey in the sort month. In the US it is linked in the fiscal year-end
   month and to CRSP securities only, so a report reaches the share classes that
   existed then. The SY screens on report items do not apply ex US.
-- **MOMENTUM and COMPOSITE_ISSUE, ex US:** the source month must be in 1963 or
-  later and, for a stock in the SY universe in the sort month, also in the SY
-  universe in the source month. The 11-return rule applies in the US only.
+- **MOMENTUM and COMPOSITE_ISSUE, ex US:** read from the stock's row of the
+  source month whether or not the stock is in the SY universe then, as in the
+  US. The 11-return rule applies in the US only.
 - **ROA, ex US:** `niq_at` times 4 (`SY_ROA_QTR_SCALE`), on announcement
   windows with the earliest IBES announcement date for a period ending in the
   month of the report. Where no quarterly value is in force, JKP's annual
