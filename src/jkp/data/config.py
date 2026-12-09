@@ -339,7 +339,7 @@ HXZ_US_ROE_MAX_LAG_MONTHS = 7
 # multiplied by QTR_SCALE, to the annual scale of the annual reports it is sorted with.
 HXZ_ROW_ROE_FALLBACK_LAG_MONTHS = 3
 HXZ_ROW_ROE_STALE_EXTRA_MONTHS = 3
-HXZ_ROE_QTR_SCALE = 4
+HXZ_ROW_ROE_QTR_SCALE = 4
 
 # Floor on the standard deviation of raw USD `ret` over a rolling window. At or
 # below it the window counts as constant and the return-based statistics
