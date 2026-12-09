@@ -15171,7 +15171,9 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
            report with a value is in force and, for the same period end, the quarterly one; stale
            months dropped. A security takes the report in force for the gvkey on its row
            that month, if it carried that gvkey in the month of the report's period end
-           (as DISTRESS).
+           (as DISTRESS). A US security whose firm's report in force under this rule is
+           from Compustat Global (the firm files outside North America) takes this ROA
+           instead of step 1, as for distress.
     Output:
         LazyFrame [id, eom, ROA].
     """
@@ -15272,16 +15274,11 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
             ),
         ]
     )
+    windows = _announcement_windows(paths, reports, ["roa"]).filter(~pl.col("us")).drop("us")
     exus = (
         rows.lazy()
-        .filter((pl.col("excntry") != US_EXCNTRY).fill_null(True))
         .select("id", "gvkey", "eom")
-        .join(
-            _announcement_windows(paths, reports, ["roa"])
-            .filter(~pl.col("us") & ~pl.col("stale"))
-            .drop("us", "stale"),
-            on=["gvkey", "eom"],
-        )
+        .join(windows.filter(~pl.col("stale")).drop("stale", "source"), on=["gvkey", "eom"])
         .join(
             rows.lazy().select("id", "gvkey", link_eom="eom"),
             left_on=["id", "gvkey", pl.col("datadate").dt.month_end()],
@@ -15295,10 +15292,19 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
         .select("id", "gvkey", "excntry", "eom")
         .join(us, on=["id", "eom"], how="left")
         .join(exus, on=["id", "eom"], how="left")
+        .join(
+            windows.select("gvkey", "eom", files_global=pl.col("source") != "NA"),
+            on=["gvkey", "eom"],
+            how="left",
+        )
         .select(
             "id",
             "eom",
-            ROA=pl.when(pl.col("excntry") == US_EXCNTRY).then("us_roa").otherwise("roa"),
+            ROA=pl.when(
+                (pl.col("excntry") == US_EXCNTRY) & ~pl.col("files_global").fill_null(False)
+            )
+            .then("us_roa")
+            .otherwise("roa"),
         )
         .filter(pl.col("ROA").is_not_null())
     )
