@@ -240,7 +240,7 @@ QUARTERS = pl.date_range(date(1998, 12, 31), date(2001, 9, 30), "3mo", eager=Tru
 SCORED = _eom(2001, 8)
 
 
-def _stage_distress(paths: DataPaths, with_deu_listing: bool) -> None:
+def _stage_distress(paths: DataPaths, with_deu_listing: bool, global_filer: bool = False) -> None:
     """Stage a small world for chs_distress.
 
     Ten US firms 0-9, firm X with a US primary security (id 100) and optionally a non-primary
@@ -248,10 +248,14 @@ def _stage_distress(paths: DataPaths, with_deu_listing: bool) -> None:
     with 2001-03-31. Quarterly reports are Compustat NA with rdq 45 days after the quarter end.
     X has one extra annual report, fiscal year ending 2001-04-30, announced 2001-05-20 with an
     extreme total-liabilities ratio. The US rule ignores it (annual), the ex-US rule uses it.
+    With global_filer, X's annual report is from Compustat Global and firm G (id 12, a US
+    security) reports only to Compustat Global, so the US rule has nothing for G.
     """
     interim = paths.interim_dir
     months = pl.date_range(date(1998, 1, 31), date(2001, 12, 31), "1mo", eager=True).dt.month_end()
     firms = {f"{g}": g for g in range(10)} | {"X": 100, "Y": 11}
+    if global_filer:
+        firms["G"] = 12
 
     msf_rows, dsf_rows = [], []
     for gvkey, sid in firms.items():
@@ -280,7 +284,7 @@ def _stage_distress(paths: DataPaths, with_deu_listing: bool) -> None:
             "gvkey": gvkey,
             "datadate": datadate,
             "public_date": datadate + timedelta(days=60),
-            "source": "NA",
+            "source": "GLOBAL" if gvkey == "G" else "NA",
             "nimta": 0.01 + 0.002 * k,
             "tlmta": 0.1 + 0.08 * k if tlmta is None else tlmta,
             "cashmta": 0.05 + 0.01 * k,
@@ -294,6 +298,8 @@ def _stage_distress(paths: DataPaths, with_deu_listing: bool) -> None:
         if not (g == "Y" and date(2000, 3, 31) <= q <= date(2000, 12, 31))
     ]
     annual = [report("X", date(2001, 4, 30), tlmta=5.0)]
+    if global_filer:
+        annual[0]["source"] = "GLOBAL"
 
     def chars(rows: list[dict], suffix: str) -> pl.DataFrame:
         return pl.DataFrame(rows).select(
@@ -315,17 +321,34 @@ def _stage_distress(paths: DataPaths, with_deu_listing: bool) -> None:
     )
     dates.write_parquet(interim / "announcement_dates.parquet")
     dates.filter(pl.col("datadate").is_in(QUARTERS)).with_columns(
-        source=pl.lit("NA")
+        source=pl.when(pl.col("gvkey") == "G").then(pl.lit("GLOBAL")).otherwise(pl.lit("NA"))
     ).write_parquet(interim / "acc_std_qtr.parquet")
 
 
-def _run_distress(paths: DataPaths, with_deu_listing: bool) -> pl.DataFrame:
-    _stage_distress(paths, with_deu_listing)
+def _run_distress(
+    paths: DataPaths, with_deu_listing: bool, global_filer: bool = False
+) -> pl.DataFrame:
+    _stage_distress(paths, with_deu_listing, global_filer)
     af.chs_distress(paths)
     return pl.read_parquet(paths.interim_dir / "distress.parquet")
 
 
 class TestChsDistress:
+    def test_us_security_of_a_global_filer_takes_the_ex_us_score(
+        self, test_paths: DataPaths
+    ) -> None:
+        out = _run_distress(test_paths, with_deu_listing=False, global_filer=True)
+        g = out.filter((pl.col("id") == 12) & (pl.col("eom") == SCORED))
+        # G has no Compustat NA quarterly report, so the US rule gives nothing; it falls back.
+        assert g.height == 1
+        assert g["distress_id"][0] == 12
+
+    def test_existing_us_score_is_not_replaced_by_the_fallback(self, test_paths: DataPaths) -> None:
+        out = _run_distress(test_paths, with_deu_listing=False, global_filer=True)
+        x = out.filter((pl.col("id") == 100) & (pl.col("eom") == SCORED)).row(0, named=True)
+        # X's ex-US report in force is from Compustat Global, but it has a US-rule score.
+        assert x["distress_datadate"] == date(2001, 3, 31)
+
     def test_security_takes_the_score_of_its_countrys_rule(self, test_paths: DataPaths) -> None:
         out = _run_distress(test_paths, with_deu_listing=True)
         at = out.filter(pl.col("eom") == SCORED)
