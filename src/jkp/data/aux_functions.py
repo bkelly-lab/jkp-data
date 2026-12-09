@@ -10102,8 +10102,8 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
           also unused by FF (build_hxz_panel, gen_hxz_data): fin_sic_only (financial
           firms by SIC alone), size_pool_any_be (the size median counts stocks with
           any book equity) and hxz_start (HXZ_US_START), all true or set in the US.
-          ret_lag_dif is the world file's, as in every country: JKP sets it to 1 on every CRSP row, so the
-          gap rule never nulls a US return.
+          ret_lag_dif is the world file's, as in every country: JKP sets it to 1 on
+          every CRSP row, so the gap rule never nulls a US return.
         - Elsewhere: JKP's main sample (common stock, main observation, primary
           security, main exchange). Monthly, as in the US, a security keeps a month
           in which it was common, main observation and on the main exchange at the
@@ -10118,37 +10118,25 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
         Returns are JKP's: in the US, CIZ's return plus CRSP's delisting return, and
         -30% where a bad delisting has none (prepare_crsp_sf).
     Steps:
-        1) US: world CRSP common-share rows joined to raw CIZ rows with usincflg Y,
-           on N, A or Q, each flag the row's or, monthly, the previous month's
-           (in_sample_at_period_start_or_end); id = permco.
-        2) Elsewhere: world rows that are the primary security and common, main
-           observation and on the main exchange, each the row's or, monthly, the
-           previous month's.
-        3) Both with the rule columns, concatenated.
+        1) World rows from CRSP (is_us) or outside the US, in the sample (US: common;
+           elsewhere: common, main observation and main exchange), each flag the
+           row's or, monthly, the previous month's (in_sample_at_period_start_or_end);
+           outside the US also the primary security.
+        2) w_cls on the US rows; raw CIZ rows with usincflg Y joined on, and US rows
+           kept when they have one and are on N, A or Q (the row's or, monthly, the
+           previous month's).
+        3) Each rule column set per row from is_us; id = permco in the US.
     Output:
         Lazy [excntry, id, sec, date, ret, me, me_company, prc, ret_lag_dif, w_cls,
         bp_pool, bp_screen, last_day_prc, active_rw, fin_sic_only, size_pool_any_be,
         hxz_start], one row per US class or other security.
     """
     monthly = freq == "monthly"
+    is_us = pl.col("source_crsp") == 1
     permno = pl.col("permno").cast(pl.Int64)
     if monthly:
         world = pl.scan_parquet(paths.interim_dir / "world_msf.parquet").with_columns(
             date=pl.col("eom")
-        )
-        us = world.select(
-            "source_crsp",
-            "common",
-            "excntry",
-            "date",
-            "primaryexch",
-            "prc",
-            "me",
-            "me_company",
-            "ret",
-            "ret_lag_dif",
-            "permco",
-            permno=pl.col("id").cast(pl.Int64),
         )
         raw = pl.scan_parquet(paths.raw_tables_dir / "crsp_msf_v2.parquet").select(
             "usincflg",
@@ -10164,18 +10152,17 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
             ).fill_null(False),
         )
     else:
-        world = pl.scan_parquet(paths.interim_dir / "world_dsf.parquet")
-        us = world.select(
-            "source_crsp",
-            "common",
-            "excntry",
-            "date",
-            "prc",
-            "me",
-            "ret",
-            "ret_lag_dif",
-            permno=pl.col("id").cast(pl.Int64),
-            me_company=pl.lit(None, dtype=pl.Float64),
+        # size_grp of the previous month, the latest known on every day of the month
+        world = (
+            pl.scan_parquet(paths.interim_dir / "world_dsf.parquet")
+            .with_columns(me_company=pl.lit(None, dtype=pl.Float64))
+            .join(
+                pl.scan_parquet(paths.interim_dir / "world_msf.parquet").select(
+                    "id", "size_grp", eom=pl.col("eom").dt.offset_by("1mo").dt.month_end()
+                ),
+                on=["id", "eom"],
+                how="left",
+            )
         )
         raw = pl.scan_parquet(paths.raw_tables_dir / "crsp_dsf_v2.parquet").select(
             "usincflg",
@@ -10188,79 +10175,57 @@ def load_ff_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
             last_day_prc=pl.lit(True),
             active_rw=pl.lit(True),
         )
-    us = (
-        us.filter(pl.col("source_crsp") == 1)
-        .filter(in_sample_at_period_start_or_end(pl.col("common") == 1, freq, "permno"))
-        .sort("permno", "date")
-        .pipe(_add_ff_contiguous, freq, ["permno"])
-        .with_columns(w_cls=pl.when("contiguous").then(pl.col("me").shift(1).over("permno")))
-        .join(
-            raw.filter(
-                in_sample_at_period_start_or_end(pl.col("usincflg") == "Y", freq, "permno")
-            ).pipe(_add_ff_us_bp_screen, paths),
-            on=["permno", "date"],
-            how="inner",
-        )
-        .filter(
-            in_sample_at_period_start_or_end(
-                pl.col("primaryexch").is_in(["N", "A", "Q"]), freq, "permno"
-            )
-        )
-        .with_columns(id=pl.col("permco").cast(pl.Int64))
-        .select(
-            "excntry",
-            "id",
-            "date",
-            "ret",
-            "me",
-            "me_company",
-            "prc",
-            "ret_lag_dif",
-            "w_cls",
-            sec="permno",
-            bp_pool=pl.col("primaryexch") == "N",
-            bp_screen="bp_screen",
-            last_day_prc="last_day_prc",
-            active_rw="active_rw",
-            fin_sic_only=pl.lit(True),
-            size_pool_any_be=pl.lit(True),
-            hxz_start=pl.lit(HXZ_US_START),
-        )
-    )
-    listed = (pl.col("common") == 1) & (pl.col("obs_main") == 1) & (pl.col("exch_main") == 1)
-    other = (
-        world.filter(pl.col("excntry") != US_EXCNTRY)
+    main_sample = (pl.col("common") == 1) & (pl.col("obs_main") == 1) & (pl.col("exch_main") == 1)
+    listed = pl.when(is_us).then(pl.col("common") == 1).otherwise(main_sample)
+    return (
+        world.with_columns(pl.col("id").cast(pl.Int64))
+        .filter(is_us | (pl.col("excntry") != US_EXCNTRY))
         .filter(in_sample_at_period_start_or_end(listed, freq, "id"))
-        .filter(pl.col("primary_sec") == 1)
-    )
-    if not monthly:
-        other = other.join(
-            pl.scan_parquet(paths.interim_dir / "world_msf.parquet").select(
-                "id", "size_grp", eom=pl.col("eom").dt.offset_by("1mo").dt.month_end()
-            ),
-            on=["id", "eom"],
+        .filter(is_us | (pl.col("primary_sec") == 1))
+        .sort("id", "date")
+        .pipe(_add_ff_contiguous, freq, ["id"])
+        .with_columns(
+            w_cls=pl.when(is_us & pl.col("contiguous")).then(pl.col("me").shift(1).over("id"))
+        )
+        .join(
+            raw.filter(in_sample_at_period_start_or_end(pl.col("usincflg") == "Y", freq, "permno"))
+            .pipe(_add_ff_us_bp_screen, paths)
+            .with_columns(in_raw=pl.lit(True)),
+            left_on=["id", "date"],
+            right_on=["permno", "date"],
             how="left",
         )
-    other = other.select(
-        "excntry",
-        pl.col("id").cast(pl.Int64),
-        "date",
-        "ret",
-        "me",
-        me_company=pl.lit(None, dtype=pl.Float64),
-        prc="prc",
-        ret_lag_dif="ret_lag_dif",
-        w_cls=pl.lit(None, dtype=pl.Float64),
-        sec=pl.col("id").cast(pl.Int64),
-        bp_pool=pl.col("size_grp").is_in(["small", "large", "mega"]),
-        bp_screen=pl.lit(True),
-        last_day_prc=pl.lit(True),
-        active_rw=pl.lit(True),
-        fin_sic_only=pl.lit(False),
-        size_pool_any_be=pl.lit(False),
-        hxz_start=pl.lit(HXZ_ROW_START),
+        .filter(~is_us | pl.col("in_raw").fill_null(False))
+        .filter(
+            in_sample_at_period_start_or_end(
+                ~is_us | pl.col("primaryexch").is_in(["N", "A", "Q"]), freq, "id"
+            )
+        )
+        .select(
+            pl.col("excntry"),
+            pl.when(is_us)
+            .then(pl.col("permco").cast(pl.Int64))
+            .otherwise(pl.col("id"))
+            .alias("id"),
+            pl.col("date", "ret", "me"),
+            pl.when(is_us).then(pl.col("me_company")).alias("me_company"),
+            pl.col("prc", "ret_lag_dif", "w_cls"),
+            pl.col("id").alias("sec"),
+            pl.when(is_us)
+            .then(pl.col("primaryexch") == "N")
+            .otherwise(pl.col("size_grp").is_in(["small", "large", "mega"]))
+            .alias("bp_pool"),
+            pl.when(is_us).then(pl.col("bp_screen")).otherwise(True).alias("bp_screen"),
+            pl.when(is_us).then(pl.col("last_day_prc")).otherwise(True).alias("last_day_prc"),
+            pl.when(is_us).then(pl.col("active_rw")).otherwise(True).alias("active_rw"),
+            is_us.alias("fin_sic_only"),
+            is_us.alias("size_pool_any_be"),
+            pl.when(is_us)
+            .then(pl.lit(HXZ_US_START))
+            .otherwise(pl.lit(HXZ_ROW_START))
+            .alias("hxz_start"),
+        )
     )
-    return pl.concat([us, other], how="vertical_relaxed")
 
 
 def build_ff_firm_panel(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.DataFrame:
@@ -10606,7 +10571,7 @@ def link_accounting_to_securities(
         4) A security with a June y row and no record from steps 1-3 takes the
            latest record of year y-1 whose gvkey is on its row in the fiscal year-end
            month: a link that ended or moved between the fiscal year-end and June.
-        5) With dff_path, union DFF BE (add_dff_book_equity) into the US CRSP records,
+        5) With dff_path, union DFF BE (add_dff_book_equity) into the CRSP records,
            to extend coverage to 1926; other records pass through.
         6) Securities not from CRSP (outside the US) take their records from
            ex_us_comp when given (comp without the reports announced after the June
@@ -10679,10 +10644,9 @@ def link_accounting_to_securities(
         .select(cols)
     )
     linked = pl.concat([at_june, at_fiscal_end]).sort("id", "year").collect()
-    us = linked.filter("crsp").drop("crsp")
     if dff_path is not None:
-        us = add_dff_book_equity(us, dff_path)
-    return pl.concat([us, linked.filter(~pl.col("crsp")).drop("crsp")], how="vertical_relaxed")
+        linked = add_dff_book_equity(linked, dff_path)
+    return linked.drop("crsp")
 
 
 def load_dff_be(path: Path) -> pl.DataFrame:
@@ -10740,20 +10704,21 @@ def add_dff_book_equity(comp_ccm: pl.DataFrame, dff_path: Path) -> pl.DataFrame:
     Description:
         Union the DFF hand-collected Moody's BE with the linked Compustat records, to
         extend coverage back to 1926. DFF rows are keyed by permno, the id of a CRSP
-        security. be = coalesce(Compustat, DFF) on (id, year): the DFF BE fills
-        years with no Compustat record or a null Compustat BE, as in Davis, Fama and
-        French (2000); a Compustat record keeps its op and inv.
+        security, so they match only CRSP records (crsp true). be = coalesce(Compustat,
+        DFF) on (id, year, crsp): the DFF BE fills years with no Compustat record or a
+        null Compustat BE, as in Davis, Fama and French (2000); a Compustat record keeps
+        its op and inv.
     Steps:
-        1) DFF rows with BE >= 0, year shifted to t-1 so the June join (port_year =
-           year + 1) pairs DFF be(t) with December t-1 ME.
-        2) Compustat records with a null BE take the DFF BE on (id, year).
-        3) DFF rows with no Compustat record on (id, year) are appended, with null gvkey,
-           datadate, op and inv.
+        1) DFF rows with BE >= 0 and crsp true, year shifted to t-1 so the June join
+           (port_year = year + 1) pairs DFF be(t) with December t-1 ME.
+        2) Compustat records with a null BE take the DFF BE on (id, year, crsp).
+        3) DFF rows with no Compustat record on (id, year, crsp) are appended, with null
+           gvkey, datadate, op and inv.
     Output:
-        Eager [gvkey, id, year, datadate, be, op, inv].
+        Eager [gvkey, id, year, datadate, be, op, inv, crsp].
     """
     keep = ["op", "inv"]
-    select_cols = ["gvkey", "id", "year", "datadate", "be", *keep]
+    select_cols = ["gvkey", "id", "year", "datadate", "be", *keep, "crsp"]
     dff = (
         load_dff_be(dff_path)
         .rename({"permno": "id"})
@@ -10766,12 +10731,13 @@ def add_dff_book_equity(comp_ccm: pl.DataFrame, dff_path: Path) -> pl.DataFrame:
             # with December t-1 ME.
             year=pl.col("year") - 1,
             gvkey=pl.lit(None, dtype=pl.Utf8),
+            crsp=pl.lit(True),
             **{c: pl.lit(None, dtype=pl.Float64) for c in keep},
         )
         .select(select_cols)
     )
-    # be = coalesce(comp.be, dff.be) on (id, year); the Compustat row keeps its op/inv.
-    keys = ["id", "year"]
+    # be = coalesce(comp.be, dff.be) on (id, year, crsp); the Compustat row keeps its op/inv.
+    keys = ["id", "year", "crsp"]
     comp_pool = (
         comp_ccm.select(select_cols)
         .join(dff.select([*keys, "be"]).rename({"be": "_be_dff"}), on=keys, how="left")
