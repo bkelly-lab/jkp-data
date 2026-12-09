@@ -96,6 +96,16 @@ def test_combined_output_is_union_of_annual_and_quarterly(outputs: dict[str, pl.
     assert outputs["acc_chars_world"].height == union.unique().height
 
 
+def test_quarterly_net_income_and_report_date(outputs: dict[str, pl.DataFrame]) -> None:
+    ann, qtr = outputs["acc_std_ann"], outputs["acc_std_qtr"]
+    assert ann.select(pl.col("nix_qtr", "rdq").null_count()).row(0) == (ann.height, ann.height)
+    assert qtr.schema["rdq"] == pl.Date
+    assert qtr.filter(pl.col("source") == "GLOBAL")["rdq"].null_count() == (
+        qtr.filter(pl.col("source") == "GLOBAL").height
+    )
+    assert qtr["nix_qtr"].is_not_null().any()
+
+
 def test_no_characteristic_is_all_null_or_nan(outputs: dict[str, pl.DataFrame]) -> None:
     chars = outputs["acc_chars_world"]
     counts = chars.select(
