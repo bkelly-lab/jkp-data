@@ -18,7 +18,12 @@ SECURITIES = {
     5: ("USA", "005"),
     6: ("KOR", "006"),
     7: ("ISR", "007"),
+    8: ("USA", "008"),
+    9: ("USA", "009"),
 }
+# US securities without CRSP data; gvkey 008 files in Compustat Global
+NON_CRSP_US = (8, 9)
+GLOBAL_GVKEY = "008"
 MKT = 0.001
 
 
@@ -34,15 +39,24 @@ def _write_inputs(test_paths, announcements: list[tuple]) -> None:
     rdq, periodicity). Security 3 has one return in its February window and security
     4's are mostly more than 5 days after the previous return. KOR (security 6) also
     trades on Saturdays; ISR (security 7) trades Sunday to Thursday; GBR has one
-    Saturday session, 2019-01-05."""
+    Saturday session, 2019-01-05. Securities 8 and 9 are US securities without CRSP
+    data; gvkey 008 has a Compustat Global report for the 2018-12-31 quarter."""
     eoms = pl.date_range(date(2018, 7, 1), date(2020, 12, 1), "1mo", eager=True).dt.month_end()
     pl.DataFrame(
         [
-            {"id": i, "eom": e, "excntry": c, "gvkey": g}
+            {"id": i, "eom": e, "excntry": c, "gvkey": g,
+             "source_crsp": int(c == "USA" and i not in NON_CRSP_US)}
             for i, (c, g) in SECURITIES.items()
             for e in eoms
         ]
-    ).write_parquet(test_paths.interim_dir / "world_msf.parquet")
+    ).write_parquet(test_paths.interim_dir / "world_msf.parquet")  # fmt: skip
+    for f, rows in (
+        ("acc_std_qtr", [(GLOBAL_GVKEY, date(2018, 12, 31), "GLOBAL")]),
+        ("acc_std_ann", []),
+    ):
+        pl.DataFrame(
+            rows, schema={"gvkey": pl.Utf8, "datadate": pl.Date, "source": pl.Utf8}, orient="row"
+        ).write_parquet(test_paths.interim_dir / f"{f}.parquet")  # fmt: skip
     days = _weekdays(date(2019, 1, 1), date(2019, 12, 31))
     trading_days = {
         "KOR": _weekdays(date(2019, 1, 1), date(2019, 12, 31), (0, 1, 2, 3, 4, 5)),
@@ -253,3 +267,27 @@ class TestAnnouncementReturn:
         announcement_return(test_paths)
         assert _abr(test_paths, 3) == {}
         assert _abr(test_paths, 4) == {}
+
+    def test_us_non_crsp_security_of_a_global_filer_falls_back_to_ibes(self, test_paths):
+        """Securities 8 and 9, US without CRSP data, have no Compustat date, so no
+        US-rule abr. Gvkey 008's 2018-12-31 quarter is a Compustat Global report:
+        security 8 takes the abr of its IBES date, Wednesday 2019-02-13. Gvkey 009
+        has no Global report: security 9 has none. Security 1, a CRSP security of
+        a North America filer, keeps its Compustat date over its IBES one."""
+        _write_inputs(
+            test_paths,
+            [
+                ("ibes", g, date(2018, 12, 31), date(2019, 2, 13), "QTR")
+                for g in ("001", "008", "009")
+            ]
+            + [("comp_na", "001", date(2018, 12, 31), date(2019, 2, 6), "Q")],
+        )
+        announcement_return(test_paths)
+        expected = (11 + 12 + 13 + 14) / 1000 - 4 * MKT
+        abr = _abr(test_paths, 8)
+        assert sorted(abr) == _month_ends(2019, 2, 2019, 5)
+        assert all(v == pytest.approx(expected, abs=1e-12) for v in abr.values())
+        assert _abr(test_paths, 9) == {}
+        assert _abr(test_paths, 1)[date(2019, 2, 28)] == pytest.approx(
+            (4 + 5 + 6 + 7) / 1000 - 4 * MKT, abs=1e-12
+        )
