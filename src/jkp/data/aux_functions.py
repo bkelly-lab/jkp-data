@@ -11838,9 +11838,10 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
            safe_div mode 4, null without a report exactly 12 months earlier, e.g.
            after a gap year or a fiscal year-end change. Quarterly Roe is the US
            formula on acc_std_qtr (Compustat North America or Global) times
-           HXZ_ROW_ROE_QTR_SCALE, to the annual scale; a quarter without one (no
-           report 3 months earlier: a semi-annual or annual reporter) is not a
-           quarterly report. Both are in USD, each record at the FX rate of its own
+           HXZ_ROW_ROE_QTR_SCALE, to the annual scale. A report without a Roe (a
+           quarter without a report 3 months earlier: a semi-annual or annual
+           reporter; a year without one 12 months earlier; book equity <= 0) is not
+           a report, so the previous one stays in force until it goes stale. Both are in USD, each record at the FX rate of its own
            datadate. Of an annual and a quarterly report with the same period end,
            the quarterly one. Each report is usable from the month after its
            announcement (_report_announcements: the earliest date in
@@ -11848,8 +11849,7 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
            and at most ANNOUNCEMENT_MAX_LAG_MONTHS later; without one, the end of the
            HXZ_ROW_ROE_FALLBACK_LAG_MONTHS-th month after the period end) until the
            firm's next report becomes usable: the most recently announced report is
-           in force, even with a null Roe, as in JKP, where the newest report
-           replaces the previous one. Of reports first usable in the same month, the
+           in force. Of reports first usable in the same month, the
            latest period end. A month more than the firm's reporting interval (the
            months since its previous report, at most 12; first report: 3 if
            quarterly, else 12) plus HXZ_ROW_ROE_STALE_EXTRA_MONTHS after the period
@@ -11877,7 +11877,7 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
         .sort(["gvkey", "curcd", "datadate"])
         .with_columns(count=grid)
         .with_columns(safe_div("ni_x", "be_x", "roe", mode=4))
-        .filter(pl.col("source").is_not_null())
+        .filter(pl.col("source").is_not_null() & pl.col("roe").is_not_null())
         .select("gvkey", pl.col("datadate").cast(pl.Date), "roe", "source", quarterly=pl.lit(False))
     )
     quarterly = (

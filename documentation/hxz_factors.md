@@ -87,8 +87,10 @@ Fama-French builder (documentation/ff_factors.md).
   months after the quarter end (`HXZ_US_ROE_MAX_LAG_MONTHS`). The most recent
   usable quarter wins.
 - **Roe, most recent report:** each month uses the most recently announced
-  report. A report without a Roe still replaces the previous one, so the stock
-  has no Roe until the next report, as in JKP's accounting data.
+  report. In the US, a quarter without a Roe still replaces the previous one, so
+  the stock has no Roe until the next quarter. Outside the US, a report without
+  a Roe is not a report: the previous one stays in force until it goes stale, as
+  in the SY builder.
 - **Listing, US:** a stock counts as listed on NYSE, AMEX or NASDAQ when CRSP
   marks its trading status active (`tradingstatusflg = 'A'`) and its trading
   regular way (`conditionaltype = 'RW'`) (technical document, footnote 1).

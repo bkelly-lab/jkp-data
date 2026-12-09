@@ -620,6 +620,31 @@ class TestComputeHxzRoeByMonth:
         assert span(13) == (date(2019, 4, 30), date(2020, 3, 31))
         assert span(12) == span(13)
 
+    def test_row_report_without_roe_keeps_the_previous(self, test_paths):
+        """g14's 2019 Roe is 0.2 / 1.0; its 2020 report divides by 2019's book equity
+        of -1.0, so it has no Roe. The 2020
+        report, announced in February 2021, is not a report: the 2019 Roe stays in
+        force to March 2021, 15 months after its fiscal year-end."""
+        lo, hi = date(2018, 12, 1), date(2021, 12, 1)
+        _write_msf(test_paths, [("GBR", 14, "g14", 0, None, lo, hi)])
+        d18, d19, d20 = date(2018, 12, 31), date(2019, 12, 31), date(2020, 12, 31)
+        _write_accounting(
+            test_paths,
+            [("g14", d18, 1.0, 0.0), ("g14", d19, -1.0, 0.2), ("g14", d20, 1.0, 0.3)],
+            [],
+        )
+        pl.DataFrame(
+            {"source": ["ibes"], "gvkey": ["g14"], "datadate": [d20], "rdq": [date(2021, 2, 10)]}
+        ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
+        us_quarters = pl.DataFrame(
+            schema={"gvkey": pl.Utf8, "datadate": pl.Date, "rdq": pl.Date, "roe": pl.Float64}
+        )
+        roe = compute_hxz_roe_by_month(test_paths, us_quarters)
+        assert roe.filter(pl.col("eom") == date(2021, 3, 31))["roe"].to_list() == [
+            pytest.approx(0.2)
+        ]
+        assert roe.filter(pl.col("eom") == date(2021, 4, 30)).is_empty()
+
     @staticmethod
     def _row_roe_at_fallback_start(
         test_paths, reports: list[tuple[str, date]], be: list, ni: list
