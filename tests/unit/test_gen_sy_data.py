@@ -412,6 +412,23 @@ class TestBuildPanel:
             orient="row",
         ).lazy()
 
+    @staticmethod
+    def _anomalies(failed: tuple = ()) -> pl.DataFrame:
+        return pl.DataFrame(
+            [(i, eom, True) for i, eom in failed],
+            schema={"id": pl.Int64, "eom": pl.Date, "screen_fail": pl.Boolean},
+            orient="row",
+        )
+
+    def test_screen_failure_leaves_the_sample(self) -> None:
+        jan, feb = date(2000, 1, 31), date(2000, 2, 29)
+        u = self._universe(
+            [(i, "USA", m, 0.01, 100.0, 10.0, None, True) for i in (1, 2) for m in (jan, feb)]
+        )
+        out = build_sy_panel(u, self._anomalies(((2, feb),))).filter(pl.col("eom") == feb)
+        assert out.sort("id")["sample"].to_list() == [True, False]
+        assert "screen_fail" not in out.columns
+
     def test_lags_skip_months_outside_the_universe(self) -> None:
         jan, feb, mar, apr = (date(2000, m, 28) for m in (1, 2, 3, 4))
         u = self._universe(
@@ -422,7 +439,7 @@ class TestBuildPanel:
                 (1, "USA", apr, 0.01, 300.0, 8.0, None, True),
             ]
         )
-        out = build_sy_panel(u).sort("eom")
+        out = build_sy_panel(u, self._anomalies()).sort("eom")
         # Jan has no earlier universe month; Feb lags Jan (price 10 > 5); Mar is outside the
         # universe; Apr lags Feb across the gap (price 4 fails the $5 screen).
         assert out["mktcap"].to_list() == [None, 100.0, None, 200.0]
@@ -439,7 +456,7 @@ class TestBuildPanel:
                 (2, "USA", feb, 0.0, 100.0, 5.01, None, True),
             ]
         )
-        out = build_sy_panel(u).filter(pl.col("eom") == feb).sort("id")
+        out = build_sy_panel(u, self._anomalies()).filter(pl.col("eom") == feb).sort("id")
         assert out["sample"].to_list() == [False, True]
 
     def test_exus_screens_nano_caps_and_needs_positive_return_and_cap(self) -> None:
@@ -456,7 +473,7 @@ class TestBuildPanel:
                 (4, XX, feb, None, 100.0, 1.0, "small", True),  # no return
             ]
         )
-        out = build_sy_panel(u).filter(pl.col("eom") == feb).sort("id")
+        out = build_sy_panel(u, self._anomalies()).filter(pl.col("eom") == feb).sort("id")
         assert out["sample"].to_list() == [False, True, False, False]
         assert out["lag_size_grp"].to_list() == ["nano", "small", "small", "small"]
 

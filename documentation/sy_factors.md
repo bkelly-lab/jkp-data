@@ -146,17 +146,18 @@ aux_functions.py:
   consecutive universe months up to that month, as SY's code starts a security's
   history when it enters its sample. The universe is the SY universe for CRSP
   securities and JKP's main sample for the others.
-- **Universe, US:** CRSP's own CIZ returns, ME and price, as SY use CRSP
-  rather than JKP's series, which adds delisting returns. The stock screen is
-  ordinary common shares of US-incorporated corporations on NYSE, AMEX or
-  NASDAQ, regular way and actively trading, which is the legacy share code
-  10 and 11 and exchange code 1, 2 and 3 screen. The sample starts in 1920,
-  CRSP's first year. A month needs a positive market cap, a price and a return.
-  CRSP's monthly return is `mthret`, ME is `mthcap` in millions, and price is
-  the absolute value of `mthprc`.
+- **Universe, US:** ordinary common shares of US-incorporated corporations on
+  NYSE, AMEX or NASDAQ, regular way and actively trading, from CRSP's CIZ
+  files; this is the legacy share code 10 and 11 and exchange code 1, 2 and 3
+  screen. The sample starts in 1920, CRSP's first year. A month needs a
+  positive ME, a price and a return.
 
 ## Choices for countries outside the US and for this data set
 
+- **Returns, ME and price, US:** JKP's (`world_msf`, `world_dsf`), not CRSP's
+  raw `mthret`, `mthcap` and `mthprc` that SY use. JKP's CRSP returns include
+  delisting returns, and a delisting without one gets -30%; JKP's ME is price
+  times shares outstanding. Every country thus uses the same series.
 - **Universe, ex US:** JKP's main sample from January 1963: common shares, the
   primary security of the firm, main observations on the main exchange. Returns
   and ME are those of `world_msf` and `world_dsf`. A monthly return that spans a
