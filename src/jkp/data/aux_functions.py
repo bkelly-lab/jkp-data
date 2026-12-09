@@ -15065,8 +15065,9 @@ def build_sy_panel(universe: pl.LazyFrame) -> pl.DataFrame:
     """
     Description:
         The monthly panel SY rank and sort on: each universe month carries the security's
-        ME (mktcap), absolute price and size group of the previous calendar month when the
-        security was in the universe then (null after a gap), and two sample flags. sample, the stocks the portfolios of
+        ME (mktcap), absolute price, size group and NYSE listing (lag_nyse) of the previous
+        calendar month when the security was in the universe then (null after a gap), and
+        two sample flags. sample, the stocks the portfolios of
         month eom hold: a universe month with a return and a positive mktcap whose previous
         universe month had a price above $5 (US) or was not a nano cap (elsewhere).
         rank_sample, the stocks the percentiles of a score dated eom are ranked among,
@@ -15077,7 +15078,8 @@ def build_sy_panel(universe: pl.LazyFrame) -> pl.DataFrame:
            previous calendar month; null outside the universe.
         2) sample and rank_sample.
     Output:
-        The universe columns plus mktcap, lag_prc, lag_size_grp, sample and rank_sample.
+        The universe columns plus mktcap, lag_prc, lag_size_grp, lag_nyse, sample and
+        rank_sample.
     """
     in_univ = pl.col("sy_univ")
     by = ["id", "sy_univ"]
@@ -15087,7 +15089,7 @@ def build_sy_panel(universe: pl.LazyFrame) -> pl.DataFrame:
     )
     lag = {
         c: pl.when(prev_month).then(pl.col(c).shift(1).over(by, order_by="eom"))
-        for c in ("me", "prc", "size_grp")
+        for c in ("me", "prc", "size_grp", "nyse")
     }
     is_us = pl.col("excntry") == US_EXCNTRY
     screen = (
@@ -15105,6 +15107,7 @@ def build_sy_panel(universe: pl.LazyFrame) -> pl.DataFrame:
             mktcap=pl.when(in_univ).then(lag["me"]),
             lag_prc=pl.when(in_univ).then(lag["prc"]),
             lag_size_grp=pl.when(in_univ).then(lag["size_grp"]),
+            lag_nyse=pl.when(in_univ).then(lag["nyse"]),
         )
         .with_columns(
             sample=(
@@ -15746,7 +15749,8 @@ def assign_sy_portfolios(scores: pl.DataFrame, panel: pl.DataFrame) -> pl.DataFr
     """
     Description:
         SY's 2x3 sorts of the ranking sample, per leg and country-month: size split at the
-        median mktcap (US: of NYSE stocks; ex US: of all stocks), score split at the 20th
+        median mktcap (US: of stocks on NYSE at the end of the previous month, when mktcap
+        is measured; ex US: of all stocks), score split at the 20th
         and 80th percentiles (port_var 1 = low score = underpriced). Breakpoints are
         discrete quantiles (country_breakpoints, QUANTILE_DISC). SMB holds the stocks
         neutral (port_var 2) in both legs with the same size group.
@@ -15760,14 +15764,16 @@ def assign_sy_portfolios(scores: pl.DataFrame, panel: pl.DataFrame) -> pl.DataFr
         [id, excntry, eom, mktcap, leg ("mgmt" | "perf" | "smb"), port_size, port_var]
         (port_var 2 for "smb"; port_size null where the month has no size median).
         Inputs: scores from compute_sy_scores (dated the month before eom); panel [id, eom,
-        sample, mktcap, nyse].
+        sample, mktcap, lag_nyse].
     """
     group = ["excntry", "eom", "leg"]
     legs = (
         scores.lazy()
         .with_columns(pl.col("eom").dt.offset_by("1mo").dt.month_end())
         .join(
-            panel.lazy().filter("sample").select("id", "eom", "mktcap", "nyse"),
+            panel.lazy()
+            .filter("sample")
+            .select("id", "eom", "mktcap", nyse=pl.col("lag_nyse").fill_null(False)),
             on=["id", "eom"],
         )
         .unpivot(

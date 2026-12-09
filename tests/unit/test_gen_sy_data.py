@@ -232,7 +232,7 @@ def _scores(rows: list[tuple]) -> tuple[pl.DataFrame, pl.DataFrame]:
             "eom": [EOM] * len(rows),
             "sample": [r[6] for r in rows],
             "mktcap": [float(r[4]) for r in rows],
-            "nyse": [r[5] for r in rows],
+            "lag_nyse": [r[5] for r in rows],
         }
     )
     return scores, panel
@@ -417,11 +417,15 @@ class TestFactorReturns:
 class TestBuildPanel:
     @staticmethod
     def _universe(rows: list[tuple]) -> pl.LazyFrame:
-        return pl.DataFrame(
-            rows,
-            schema=["id", "excntry", "eom", "ret", "me", "prc", "size_grp", "sy_univ"],
-            orient="row",
-        ).lazy()
+        return (
+            pl.DataFrame(
+                rows,
+                schema=["id", "excntry", "eom", "ret", "me", "prc", "size_grp", "sy_univ"],
+                orient="row",
+            )
+            .lazy()
+            .with_columns(nyse=pl.lit(False))
+        )
 
     def test_lags_need_the_previous_calendar_month(self) -> None:
         jan, feb, mar, apr = (

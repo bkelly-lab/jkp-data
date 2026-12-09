@@ -93,7 +93,7 @@ aux_functions.py:
   leg, if it has at least 3 of them.
 - **Sort:** each leg is sorted on its own, in each month, into 2 size groups
   and 3 score groups. Size is the ME at the end of the previous month, split at
-  the median of NYSE stocks. The score is split at the 20th and 80th percentiles
+  the median of the stocks on NYSE at the end of that previous month. The score is split at the 20th and 80th percentiles
   of the stocks in the ranking sample with a score. Both cut-offs are discrete
   quantiles, as in the percentiles above. A stock is small below the median and
   big at or above it, and has a low score below the 20th percentile and a high
