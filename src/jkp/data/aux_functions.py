@@ -7181,8 +7181,8 @@ def _announcement_windows(
     Steps:
         1) Reports with at least one value, once per rule: the US rule keeps the Compustat
            North America quarterly reports only, the ex-US rule all reports. Per (gvkey,
-           datadate, quarterly) the first public_date's; of reports with the same datadate,
-           the quarterly one.
+           datadate, quarterly) the first public_date's, GLOBAL before NA on a tie, as the
+           accounting stage; of reports with the same datadate, the quarterly one.
         2) Announcement date: US rule, the earliest Compustat NA rdq (acc_std_qtr); ex-US
            rule, the shared announcement date (_report_announcements: any source, at most
            ANNOUNCEMENT_MAX_LAG_MONTHS after the period end). Missing, or not after
@@ -7213,7 +7213,7 @@ def _announcement_windows(
         .with_columns(us=pl.lit([True, False]))
         .explode("us")
         .filter(~pl.col("us") | (pl.col("quarterly") & (pl.col("source") == "NA")))
-        .sort("gvkey", "us", "datadate", "quarterly", "public_date")
+        .sort("gvkey", "us", "datadate", "quarterly", "public_date", "source")
         .unique(["gvkey", "us", "datadate", "quarterly"], keep="first", maintain_order=True)
         .sort("gvkey", "us", "datadate", "quarterly", descending=[False, False, False, True])
         .unique(["gvkey", "us", "datadate"], keep="first", maintain_order=True)
