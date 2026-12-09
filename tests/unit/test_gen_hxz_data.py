@@ -561,6 +561,18 @@ class TestComputeHxzRoeByMonth:
         # No sample start: a 1966 Roe exists; a quarter without rdq is never used
         assert [at(40, 1966, m) for m in (2, 3, 7, 8)] == [[], [0.4], [0.4], []]
 
+    def test_us_listing_keeps_the_us_rule(self, test_paths):
+        """A US listing takes the US rule even when its firm has no US common stock on
+        a main exchange at the period end (g20 halted: exch_main 0)."""
+        us_quarters = _write_characteristic_inputs(test_paths)
+        path = test_paths.interim_dir / "world_msf.parquet"
+        pl.read_parquet(path).with_columns(
+            exch_main=pl.when(pl.col("gvkey") == "g20").then(0).otherwise(pl.col("exch_main"))
+        ).write_parquet(path)
+        roe = compute_hxz_roe_by_month(test_paths, us_quarters)
+        at = roe.filter((pl.col("id") == 200001) & (pl.col("eom") == date(2019, 11, 30)))
+        assert at["roe"].to_list() == [pytest.approx(0.4)]
+
     def test_us_null_roe_quarter_replaces_the_previous_one(self, test_paths):
         """g20's Q4 2019, announced in January 2020, has no Roe; from February it
         replaces Q3's 0.1, so the security has no Roe, as a JKP report would."""
