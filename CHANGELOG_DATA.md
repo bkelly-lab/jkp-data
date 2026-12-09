@@ -27,6 +27,7 @@ __Changes__:
 
   No existing value changes.
 - New characteristic `eqnpo_60m`, the 60-month net equity payout, `log(RI_t / RI_t-60) - log(ME_t / ME_t-60)`, alongside the 1, 3, 6 and 12-month horizons ([#380](https://github.com/bkelly-lab/jkp-data/pull/380)). Minus `eqnpo_60m` is the composite issuance of Daniel, Hirshleifer and Sun (2020). No other value changes.
+- New column `csho_c_gr1` in `accounting_data/annual.parquet`: `csho_gr1` with Compustat's `adjex_c` adjustment factor in place of `ajex` for North America (`csho × adjex_c`), the factor Stambaugh and Yuan (2017) use for net stock issues ([#374](https://github.com/bkelly-lab/jkp-data/pull/374)). Same rules as `csho_gr1`: previous report from the same database with a fiscal year exactly one lower, both share counts positive. Compustat Global has no `adjex_c`, so Global reports carry the `csho_gr1` value. On the current build, 474,970 of 581,811 North American annual reports have a value (501,257 for `csho_gr1`; `adjex_c` is missing more often than `ajex`), and where both have a value they differ in 8,156 reports. `accounting_data/quarterly.parquet` gets the column too, always missing. No other column or row changes.
 
 ## 10-11-2026
 __Changes__:
