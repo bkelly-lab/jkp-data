@@ -15103,7 +15103,8 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
            announcement windows (_sy_announcement_windows), so the most recently announced
            report is in force and, for the same period end, the quarterly one; stale
            months dropped. A report reaches the securities that carry its gvkey in the
-           month of its period end, as in the US.
+           month of its period end, as in the US; a security reached by two firms' reports
+           in one month keeps the later period end.
     Output:
         LazyFrame [id, eom, ROA].
     """
@@ -15204,10 +15205,14 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
         _sy_announcement_windows(paths, reports, ["roa"])
         .filter(~pl.col("stale"))
         .join(
-            rows.lazy().select("id", "gvkey", link_eom="eom"),
+            rows.lazy()
+            .filter((pl.col("excntry") != US_EXCNTRY).fill_null(True))
+            .select("id", "gvkey", link_eom="eom"),
             left_on=["gvkey", pl.col("datadate").dt.month_end()],
             right_on=["gvkey", "link_eom"],
         )
+        .sort(["id", "eom", "datadate"], descending=[False, False, True])
+        .unique(["id", "eom"], keep="first", maintain_order=True)
         .select("id", "eom", "roa")
     )
     return (
