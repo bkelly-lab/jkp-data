@@ -95,7 +95,11 @@ as it does in main.py.
   months after the fiscal year-end counts as no date: such dates come almost all
   from IBES and many are recorded late, some after the firm had already announced
   a later period. A report without an announcement date counts as public by June.
-  The US keeps French's convention.
+  US securities (excntry USA, from CRSP or not) keep French's convention, except
+  those of a firm whose record in force under this rule is from Compustat Global
+  (it files outside North America): they take the same record as the firm's home
+  listing. The US factors hold only CRSP common shares of US-incorporated firms,
+  so this exception doesn't reach them.
 - **BE, every country:** JKP's `be_x` at the fiscal year t-1 record, in USD; a
   stock with BE <= 0 is not eligible for the B/M and OP sorts. Like French's, it
   has no deferred taxes for fiscal years ending in 1993 or later.

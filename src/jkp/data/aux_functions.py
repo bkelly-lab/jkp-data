@@ -10455,8 +10455,8 @@ def load_jkp_annual_accounting(paths: DataPaths) -> pl.DataFrame:
            the total.
         2) Left-join at_gr1 from achars_world at the record's first public_date.
     Output:
-        Eager [gvkey, datadate, be_x, op, at_gr1], keyed (gvkey, datadate), USD
-        (acc_std_ann is built with convert_to_usd=1). be_x is null when BE <= 0 or
+        Eager [gvkey, datadate, source, be_x, op, at_gr1], keyed (gvkey, datadate),
+        USD (acc_std_ann is built with convert_to_usd=1); source is GLOBAL or NA. be_x is null when BE <= 0 or
         its inputs are missing.
     """
     mi = pl.coalesce(pl.col("mibt"), pl.col("mib").fill_null(0.0) + pl.col("mibn").fill_null(0.0))
@@ -10473,6 +10473,7 @@ def load_jkp_annual_accounting(paths: DataPaths) -> pl.DataFrame:
         .select(
             "gvkey",
             "datadate",
+            "source",
             "be_x",
             op=safe_div(pl.col("ope_x"), pl.col("be_x") + mi, "op", mode=3),
         )
@@ -10495,7 +10496,8 @@ def select_ff_fiscal_records(jkp_acc: pl.DataFrame) -> pl.DataFrame:
            the latest datadate (a change of fiscal year-end can give two in one
            calendar year).
     Output:
-        Eager [gvkey, datadate, year, be, op, inv] (BE in USD, OP/INV unitless).
+        Eager [gvkey, datadate, source, year, be, op, inv] (BE in USD, OP/INV
+        unitless; source GLOBAL or NA).
         Securities reach these records through link_accounting_to_securities.
     """
     return (
@@ -10503,6 +10505,7 @@ def select_ff_fiscal_records(jkp_acc: pl.DataFrame) -> pl.DataFrame:
         .select(
             "gvkey",
             "datadate",
+            "source",
             "op",
             year=pl.col("datadate").dt.year(),
             be="be_x",
@@ -10513,7 +10516,7 @@ def select_ff_fiscal_records(jkp_acc: pl.DataFrame) -> pl.DataFrame:
         )
         .sort(["gvkey", "datadate"])
         .unique(subset=["gvkey", "year"], keep="last", maintain_order=True)
-        .select("gvkey", "datadate", "year", "be", "op", "inv")
+        .select("gvkey", "datadate", "source", "year", "be", "op", "inv")
         .collect()
     )
 
@@ -10555,6 +10558,7 @@ def link_accounting_to_securities(
     *,
     dff_path: Path | None = None,
     ex_us_comp: pl.DataFrame | None = None,
+    global_filers: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """
     Description:
@@ -10574,10 +10578,14 @@ def link_accounting_to_securities(
            month: a link that ended or moved between the fiscal year-end and June.
         5) With dff_path, union DFF BE (add_dff_book_equity) into the CRSP records,
            to extend coverage to 1926; other records pass through.
-        6) Securities not from CRSP (outside the US) take their records from
+        6) US securities (excntry USA, CRSP or not) take their records from comp,
+           French's timing. Other securities, and a US security of a firm-year in
+           global_filers (its record in force under the ex-US rule is from
+           Compustat Global: the firm files outside North America), take theirs from
            ex_us_comp when given (comp without the reports announced after the June
-           sort, drop_late_reports), so a late record gives way to the next
-           candidate: an earlier record of the year, or the fiscal year-end link.
+           sort, drop_late_reports), as the firm's home listing does; a late record
+           gives way to the next candidate: an earlier record of the year, or the
+           fiscal year-end link.
     Output:
         Eager [gvkey, id, year, datadate, be, op, inv]; id is the security, the
         permno for CRSP.
@@ -10589,6 +10597,7 @@ def link_accounting_to_securities(
         gvkey=pl.col("gvkey").cast(pl.Utf8),
         year=(pl.col("eom").dt.year() - 1).cast(pl.Int32),
         crsp=pl.col("source_crsp") == 1,
+        us=pl.col("excntry") == US_EXCNTRY,
     )
     first = (
         msf.filter((pl.col("source_crsp") == 1) & pl.col("gvkey").is_not_null())
@@ -10612,20 +10621,39 @@ def link_accounting_to_securities(
             (pl.col("first_eom") > pl.col("eom"))
             & (pl.col("first_eom") <= pl.col("eom").dt.offset_by(f"{FF_CCM_BACKDATE_MAX_YEARS}y"))
         )
-        .select("id", "year", gvkey="first_gvkey", crsp=pl.lit(True))
+        .select("id", "year", "us", gvkey="first_gvkey", crsp=pl.lit(True))
     )
     link = pl.concat(
-        [june.filter(pl.col("gvkey").is_not_null()).select("id", "year", "gvkey", "crsp"), early],
+        [
+            june.filter(pl.col("gvkey").is_not_null()).select("id", "year", "us", "gvkey", "crsp"),
+            early,
+        ],
         how="vertical_relaxed",
     )
     cols = ["gvkey", "id", "year", "datadate", "be", "op", "inv", "crsp"]
+    record_cols = ["gvkey", "year", "datadate", "be", "op", "inv"]
+    gvkey_year = [pl.col("gvkey").cast(pl.Utf8), pl.col("year").cast(pl.Int32)]
+    global_firm_years = (
+        pl.LazyFrame(schema={"gvkey": pl.Utf8, "year": pl.Int32})
+        if global_filers is None
+        else global_filers.lazy().select(*gvkey_year).unique()
+    ).with_columns(global_filer=pl.lit(True))
+    us_rule = pl.col("us").fill_null(False) & ~pl.col("global_filer").fill_null(False)
     records = pl.concat(
         [
-            comp.lazy().with_columns(crsp=pl.lit(True)),
-            (comp if ex_us_comp is None else ex_us_comp).lazy().with_columns(crsp=pl.lit(False)),
+            comp.lazy().select(record_cols).with_columns(us_rule=pl.lit(True)),
+            (comp if ex_us_comp is None else ex_us_comp)
+            .lazy()
+            .select(record_cols)
+            .with_columns(us_rule=pl.lit(False)),
         ]
-    ).with_columns(pl.col("gvkey").cast(pl.Utf8), pl.col("year").cast(pl.Int32))
-    at_june = link.join(records, on=["gvkey", "year", "crsp"], how="inner").select(cols)
+    ).with_columns(*gvkey_year)
+    at_june = (
+        link.join(global_firm_years, on=["gvkey", "year"], how="left")
+        .with_columns(us_rule=us_rule)
+        .join(records, on=["gvkey", "year", "us_rule"], how="inner")
+        .select(cols)
+    )
     at_fiscal_end = (
         records.with_columns(eom=pl.col("datadate").dt.month_end())
         .join(
@@ -10634,10 +10662,13 @@ def link_accounting_to_securities(
                 "eom",
                 gvkey=pl.col("gvkey").cast(pl.Utf8),
                 crsp=pl.col("source_crsp") == 1,
+                us=pl.col("excntry") == US_EXCNTRY,
             ),
-            on=["gvkey", "eom", "crsp"],
+            on=["gvkey", "eom"],
             how="inner",
         )
+        .join(global_firm_years, on=["gvkey", "year"], how="left")
+        .filter(pl.col("us_rule") == us_rule)
         .join(june.select("id", "year"), on=["id", "year"], how="semi")
         .join(at_june, on=["id", "year"], how="anti")
         .sort("id", "year", "datadate")
@@ -10761,7 +10792,9 @@ def compute_ff_annual_characteristics(paths: DataPaths, panel: pl.DataFrame) -> 
         company carries the company's values.
     Steps:
         1) Fiscal year y-1 records (link_accounting_to_securities on select_ff_fiscal_records;
-           outside the US the latest record known at the June y sort, drop_late_reports),
+           outside the US, and for a US security of a firm whose record in force is
+           from Compustat Global, the latest record known at the June y sort,
+           drop_late_reports),
            mapped to the unit (the permco for a CRSP security, else the security; a
            security not in world_msf has no unit and drops). A unit-year with several
            records keeps the Compustat record (one with BE, then the latest fiscal
@@ -10788,7 +10821,11 @@ def compute_ff_annual_characteristics(paths: DataPaths, panel: pl.DataFrame) -> 
     unit = world_msf.select("security", "id").drop_nulls().unique()
     records = (
         link_accounting_to_securities(
-            paths, comp, dff_path=get_dff_be_path(), ex_us_comp=ex_us_comp
+            paths,
+            comp,
+            dff_path=get_dff_be_path(),
+            ex_us_comp=ex_us_comp,
+            global_filers=ex_us_comp.filter(pl.col("source") == "GLOBAL"),
         )
         .lazy()
         .rename({"id": "security"})
