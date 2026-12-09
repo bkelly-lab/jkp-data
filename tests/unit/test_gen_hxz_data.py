@@ -33,6 +33,7 @@ from jkp.data.aux_functions import (
 )
 from jkp.data.config import (
     FACTOR_MIN_STOCKS_BP,
+    HXZ_ROW_ROE_QTR_SCALE,
     US_EXCNTRY,
 )
 from tests.golden.generate_synthetic_wrds import write_empty_ibes_inputs
@@ -695,6 +696,48 @@ class TestComputeHxzRoeByMonth:
         )
         tenth = [pytest.approx(0.1)]
         assert got == [[], tenth, [], [], [], tenth, [], [], tenth]
+
+    def test_us_listing_of_a_global_filer_falls_back(self, test_paths):
+        """g70 files in Compustat Global (annual Roe 20/100 from Apr 2020, no
+        announcement date). Its GBR listing (70) takes it; its US line (71) has a US
+        quarter in force Mar-Jul 2020 and keeps it, then, with no US Roe, takes the
+        Global Roe divided by HXZ_ROW_ROE_QTR_SCALE. A CRSP US line (72) never falls
+        back."""
+        _write_msf(
+            test_paths,
+            [
+                ("GBR", 70, "g70", 0, None, date(2018, 1, 31), date(2020, 12, 31)),
+                ("USA", 71, "g70", 0, None, date(2018, 1, 31), date(2020, 12, 31)),
+                ("USA", 72, "g70", 1, 7, date(2018, 1, 31), date(2020, 12, 31)),
+            ],
+        )
+        _write_acc(
+            test_paths.interim_dir / "acc_std_ann.parquet",
+            [("g70", date(2018, 12, 31), 100.0, 10.0), ("g70", date(2019, 12, 31), 120.0, 20.0)],
+        )
+        _write_acc(test_paths.interim_dir / "acc_std_qtr.parquet", [], ni="ni_qtr")
+        pl.DataFrame(
+            schema={"source": pl.Utf8, "gvkey": pl.Utf8, "datadate": pl.Date, "rdq": pl.Date}
+        ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
+        us_quarters = pl.DataFrame(
+            {
+                "gvkey": ["g70"],
+                "datadate": [date(2019, 12, 31)],
+                "rdq": [date(2020, 2, 15)],
+                "roe": [0.03],
+            }
+        )
+        roe = compute_hxz_roe_by_month(test_paths, us_quarters)
+
+        def at(i, d):
+            return roe.filter((pl.col("id") == i) & (pl.col("eom") == d))["roe"].to_list()
+
+        assert at(70, date(2020, 4, 30)) == [pytest.approx(0.2)]
+        assert at(71, date(2020, 4, 30)) == [pytest.approx(0.03)]
+        assert at(71, date(2020, 8, 31)) == [pytest.approx(0.2 / HXZ_ROW_ROE_QTR_SCALE)]
+        assert at(71, date(2020, 2, 29)) == []
+        assert at(72, date(2020, 4, 30)) == [pytest.approx(0.03)]
+        assert at(72, date(2020, 8, 31)) == []
 
     def test_row_quarterly_and_annual_reports(self, test_paths):
         """g50 reports quarterly: each quarter's Roe (ni_qtr over the be_x of 3 months

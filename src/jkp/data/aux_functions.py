@@ -11850,7 +11850,12 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
         3) US: each quarter over its window; per (gvkey, month) the latest fiscal
            quarter wins, even with a null Roe.
         4) Each security-month takes the Roe of the gvkey on its world_msf row (for a
-           CRSP security, JKP's CCM link), the US table in the US; a
+           CRSP security, JKP's CCM link), the US table in the US; a US security
+           without CRSP data and without a US Roe whose firm's report in force under
+           the ex-US rule is from Compustat Global (a firm filing outside North
+           America, e.g. an ADR or an over-the-counter line)
+           takes that Roe divided by HXZ_ROW_ROE_QTR_SCALE, to the US quarterly
+           scale; a
            CRSP class without one takes its permco's Roe (_hxz_us_class_fill). Null
            Roe rows are dropped last, so a class whose own report has no Roe does
            not take another class's.
@@ -11865,7 +11870,7 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
         .with_columns(count=grid)
         .with_columns(safe_div("ni_x", "be_x", "roe", mode=4))
         .filter(pl.col("source").is_not_null())
-        .select("gvkey", pl.col("datadate").cast(pl.Date), "roe", quarterly=pl.lit(False))
+        .select("gvkey", pl.col("datadate").cast(pl.Date), "roe", "source", quarterly=pl.lit(False))
     )
     quarterly = (
         pl.scan_parquet(paths.interim_dir / "acc_std_qtr.parquet")
@@ -11877,6 +11882,7 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
             "gvkey",
             pl.col("datadate").cast(pl.Date),
             pl.col("roe") * HXZ_ROW_ROE_QTR_SCALE,
+            "source",
             quarterly=pl.lit(True),
         )
     )
@@ -11920,13 +11926,19 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
         .select(
             "gvkey",
             "roe",
-            us=pl.lit(False),
+            "source",
             eom=pl.date_ranges(
                 pl.col("first").dt.month_start(), pl.col("last").dt.month_start(), "1mo"
             ),
         )
         .explode("eom")
-        .select("gvkey", pl.col("eom").dt.month_end(), "us", "roe")
+        .select(
+            "gvkey",
+            pl.col("eom").dt.month_end(),
+            roe_row="roe",
+            global_filer=pl.col("source") == "GLOBAL",
+            has_row=pl.lit(True),
+        )
     )
     us = (
         us_quarters.lazy()
@@ -11951,9 +11963,8 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
         # A gvkey has one quarter per datadate, so roe only fixes the row order.
         .sort(["gvkey", "eom", "datadate", "roe"], descending=[False, False, False, True])
         .unique(subset=["gvkey", "eom"], keep="last", maintain_order=True)
-        .select("gvkey", pl.col("eom").dt.month_end(), us=pl.lit(True), roe="roe")
+        .select("gvkey", pl.col("eom").dt.month_end(), roe_us="roe", has_us=pl.lit(True))
     )
-    by_gvkey = pl.concat([us, row], how="vertical_relaxed").collect()
     months = (
         pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
         .select(
@@ -11962,12 +11973,39 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
             gvkey=pl.col("gvkey").cast(pl.Utf8),
             firm=pl.when(pl.col("source_crsp") == 1).then(pl.col("permco")).cast(pl.Int64),
             us=pl.col("excntry") == US_EXCNTRY,
+            crsp=pl.col("source_crsp") == 1,
         )
         .collect()
     )
+    # A US security without CRSP data and without a US Roe whose firm's report in force
+    # under the ex-US rule is from Compustat Global (it files outside North America)
+    # takes that Roe, divided by HXZ_ROW_ROE_QTR_SCALE to the US quarterly scale.
+    us_listing = pl.col("us")
+    fallback = (
+        us_listing
+        & ~pl.col("crsp")
+        & pl.col("roe_us").is_null()
+        & pl.col("global_filer").fill_null(False)
+    )
     return (
-        months.join(by_gvkey, on=["gvkey", "eom", "us"])
-        .select("id", "eom", "roe")
+        months.join(us.collect(), on=["gvkey", "eom"], how="left")
+        .join(row.collect(), on=["gvkey", "eom"], how="left")
+        .filter(
+            pl.when(us_listing)
+            .then(pl.col("has_us").fill_null(False) | fallback)
+            .otherwise(pl.col("has_row").fill_null(False))
+        )
+        .select(
+            "id",
+            "eom",
+            roe=pl.when(us_listing)
+            .then(
+                pl.coalesce(
+                    "roe_us", pl.when(fallback).then(pl.col("roe_row") / HXZ_ROW_ROE_QTR_SCALE)
+                )
+            )
+            .otherwise("roe_row"),
+        )
         .pipe(
             _hxz_us_class_fill,
             months.filter(pl.col("firm").is_not_null()).select("id", "eom", "firm"),
