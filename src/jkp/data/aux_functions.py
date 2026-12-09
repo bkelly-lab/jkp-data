@@ -15002,7 +15002,6 @@ def load_sy_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.
             .filter(pl.col("mthcaldt").is_between(SY_US_START, END_DATE))
             .select(
                 "permno",
-                "primaryexch",
                 date=pl.col("mthcaldt").cast(pl.Date).dt.month_end(),
                 crsp_univ=_sy_crsp_universe().fill_null(False),
             )
@@ -15418,10 +15417,10 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
     Steps:
         1) US: SY's quarterly rows per security from comp_fundq (standard NA filter), linked
            to the securities that carry its gvkey in world_msf in the month of datadate. One row per fiscal quarter (latest
-           datadate), then per datadate (earliest fiscal quarter). Announcement month: rdq,
-           else datadate plus SY_RDQ_FALLBACK_M months; the value is live from the next month
-           until the next quarter's first month, the last quarter until the end of the
-           calendar quarter after its first month. A quarter needs a previous one less than
+           datadate), then per datadate (earliest fiscal quarter). Announcement month: rdq if
+           after datadate, else datadate plus SY_RDQ_FALLBACK_M months; the value is live
+           from the next month until the next quarter's first month, the last quarter until
+           the month before the end of the calendar quarter after its first month. A quarter needs a previous one less than
            SY_ROA_MAX_QTR_GAP_M months earlier and total assets (nonzero) in the quarter three
            months before; of overlapping quarters the latest datadate wins.
         2) Ex US: quarterly niq_at times SY_ROA_QTR_SCALE and annual ni_atl1 on the same
@@ -15469,9 +15468,9 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
         .sort("id", "datadate", "fyearq", "fqtr")
         .unique(["id", "datadate"], keep="first", maintain_order=True)
         .with_columns(
-            start=pl.coalesce(
-                "rdq", pl.col("datadate").dt.offset_by(f"{SY_RDQ_FALLBACK_M}mo").dt.month_end()
-            )
+            start=pl.when(pl.col("rdq") > pl.col("datadate"))
+            .then(pl.col("rdq"))
+            .otherwise(pl.col("datadate").dt.offset_by(f"{SY_RDQ_FALLBACK_M}mo").dt.month_end())
             .dt.offset_by("1mo")
             .dt.month_end()
         )
@@ -15573,7 +15572,7 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
                 pl.coalesce(
                     "us_roa",
                     pl.when(pl.col("files_global") & (pl.col("source_crsp") == 0)).then(
-                        pl.col("roa") / SY_ROA_QTR_SCALE
+                        safe_div("roa", SY_ROA_QTR_SCALE, "roa")
                     ),
                 )
             )
@@ -15706,8 +15705,11 @@ def compute_sy_scores(panel: pl.DataFrame, anomalies: pl.DataFrame) -> pl.DataFr
         .filter(pl.col("n") >= SY_MIN_ANOMALIES)
         .group_by(keys)
         .agg(
-            pl.col("pct_sum").filter(pl.col("leg") == name).first().alias(name)
-            / pl.col("n").filter(pl.col("leg") == name).first()
+            safe_div(
+                pl.col("pct_sum").filter(pl.col("leg") == name).first(),
+                pl.col("n").filter(pl.col("leg") == name).first(),
+                name,
+            )
             for name in ("mispricing_mgmt", "mispricing_perf")
         )
         .join(

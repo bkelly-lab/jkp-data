@@ -177,14 +177,14 @@ def _prelim_columns() -> set[str]:
 def _right_side_columns() -> dict[str, set[str]]:
     """Non-key columns of the eight merge_world_data_prelim right-side inputs.
 
-    Read from the producers' golden fixtures where one exists. sy_scores and
-    market_chars_d have no fixture yet and are listed by hand (#304).
+    Read from the producers' golden fixtures where one exists. market_chars_d has no
+    fixture yet and is listed by hand (#304).
     """
     return {
         "beta_60m": _golden_non_key_columns("market_beta/beta_60m.parquet"),
         "resmom_ff3_12_1": _golden_non_key_columns("residual_momentum/resmom_ff3_12_1.parquet"),
         "resmom_ff3_6_1": _golden_non_key_columns("residual_momentum/resmom_ff3_6_1.parquet"),
-        "sy_scores": {"mispricing_perf", "mispricing_mgmt"},
+        "sy_scores": _golden_non_key_columns("sy/sy_scores.parquet"),
         "market_chars_d": daily_chars_columns(),
         "firm_age": _golden_non_key_columns("firm_age/firm_age.parquet"),
         "announcement_return": {"abr"},

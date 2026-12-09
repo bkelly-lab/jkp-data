@@ -134,7 +134,7 @@ aux_functions.py:
   the period end (`SY_RDQ_FALLBACK_M`). The US announcement date is the earliest
   Compustat `rdq` of the fiscal quarter. The report is used until the month
   before the firm's next report becomes usable; the firm's last report is used
-  until the end of the calendar quarter after its first month.
+  until the month before the end of the calendar quarter after its first month.
 - **ROA, US:** JKP's quarterly `niq_at` (quarterly net income over total assets
   three months earlier) on the announcement timing above, from Compustat's
   quarterly file with the standard North America filter. A quarter needs a

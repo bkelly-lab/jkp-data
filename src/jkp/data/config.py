@@ -481,7 +481,7 @@ DISTRESS_WINSOR = (0.05, 0.95)
 # PRICE is log(min(price, cap)), price in USD.
 DISTRESS_PRICE_CAP = 15.0
 # A cross-sectional mean fill or winsorization bound needs this many stocks in the
-# (excntry, eom) group, as in mispricing_factors and quality_minus_junk; below it the
+# (excntry, eom) group, as in quality_minus_junk; below it the
 # stocks get no distress score.
 DISTRESS_MIN_STOCKS = 10
 # Adjusted book equity below zero is set to $1,000 ($ millions), Stambaugh and Yuan's floor.
