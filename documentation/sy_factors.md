@@ -149,10 +149,11 @@ aux_functions.py:
   The firm's score reaches a security only if the security carried the firm's
   gvkey in the period-end month of the report in force, as for ROA and the
   annual anomalies.
-  A firm with a US security in the month of a report's period end is a US firm
-  for that report, even when its primary security is elsewhere: the report
-  gets the US announcement date and only quarterly reports count. The stock needs 12 months of history
-  (`SY_DISTRESS_MIN_SEC_MONTHS`), the months its excess returns average over.
+  The timing rule is the one of the country of the security whose market data
+  the score uses: the US rule (Compustat North America quarterly reports and
+  their rdq) when it is a US listing, the ex-US rule otherwise. The stock needs
+  12 months of history (`SY_DISTRESS_MIN_SEC_MONTHS`), the months its excess
+  returns average over.
   In a month in which the stock is in the universe, the history is the run of
   consecutive universe months up to that month, as SY's code starts a security's
   history when it enters its sample. The universe is the SY universe for CRSP
