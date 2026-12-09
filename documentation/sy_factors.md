@@ -146,6 +146,9 @@ aux_functions.py:
   fills and winsorization within each country and month), with its four
   accounting inputs (net income, total liabilities and cash over the market
   value of total assets, and market-to-book) on the announcement timing above.
+  The firm's score reaches a security only if the security carried the firm's
+  gvkey in the period-end month of the report in force, as for ROA and the
+  annual anomalies.
   A firm with a US security in the month of a report's period end is a US firm
   for that report, even when its primary security is elsewhere: the report
   gets the US announcement date and only quarterly reports count. The stock needs 12 months of history

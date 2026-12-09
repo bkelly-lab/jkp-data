@@ -14963,7 +14963,9 @@ def compute_sy_announced_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> 
         1) Universe rows; in_univ, the history DISTRESS counts: sy_univ for CRSP
            securities, JKP's main filters for the others. Values go to scored rows.
         2) DISTRESS: the firm's score (compute_sy_distress) through the row's gvkey, where
-           the scored security has SY_DISTRESS_MIN_SEC_MONTHS months of history.
+           the scored security has SY_DISTRESS_MIN_SEC_MONTHS months of history and the row's
+           security carried the gvkey in the period-end month of the report in force (the
+           report-date link of ROA and the annual anomalies).
         3) ROA: compute_sy_roa.
     Output:
         DataFrame [id, eom, DISTRESS, ROA]; rows with at least one value.
@@ -14988,10 +14990,17 @@ def compute_sy_announced_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> 
         .filter("scored")
         .select("id", "gvkey", "eom")
         .join(
-            distress.lazy().select("gvkey", "eom", DISTRESS="distress"),
+            distress.lazy().select("gvkey", "eom", "datadate", DISTRESS="distress"),
             on=["gvkey", "eom"],
             how="left",
         )
+        .join(
+            rows.lazy().select("id", "gvkey", link_eom="eom", linked=pl.lit(True)),
+            left_on=["id", "gvkey", pl.col("datadate").dt.month_end()],
+            right_on=["id", "gvkey", "link_eom"],
+            how="left",
+        )
+        .with_columns(DISTRESS=pl.when("linked").then("DISTRESS"))
         .join(compute_sy_roa(paths, rows), on=["id", "eom"], how="left")
         .filter(pl.col("DISTRESS").is_not_null() | pl.col("ROA").is_not_null())
         .select("id", "eom", "DISTRESS", "ROA")
@@ -15017,7 +15026,8 @@ def compute_sy_distress(paths: DataPaths, rows: pl.DataFrame) -> pl.DataFrame:
            in_univ months up to eom (SY's code starts a security's history when it enters
            its sample); otherwise the consecutive months in world_msf.
     Output:
-        DataFrame [gvkey, eom, distress, sec_months].
+        DataFrame [gvkey, eom, distress, sec_months, datadate]; datadate is the report in
+        force.
     """
     names = {"chs_nimta": "NIMTA", "chs_tlmta": "TLMTA", "chs_cashmta": "CASHMTA", "chs_mb": "MB"}
     reports = pl.concat(
@@ -15072,6 +15082,7 @@ def compute_sy_distress(paths: DataPaths, rows: pl.DataFrame) -> pl.DataFrame:
             )
         )
         .join(acc.filter("stale").select("gvkey", "eom"), on=["gvkey", "eom"], how="anti")
+        .join(acc.select("gvkey", "eom", "datadate"), on=["gvkey", "eom"], how="left")
         .join(
             market.lazy()
             .select("gvkey", "eom", "id")
