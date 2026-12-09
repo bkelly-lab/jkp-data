@@ -146,7 +146,9 @@ aux_functions.py:
   fills and winsorization within each country and month), with its four
   accounting inputs (net income, total liabilities and cash over the market
   value of total assets, and market-to-book) on the announcement timing above.
-  A US firm uses quarterly reports only. The stock needs 12 months of history
+  A firm with a US security in the month of a report's period end is a US firm
+  for that report, even when its primary security is elsewhere: the report
+  gets the US announcement date and only quarterly reports count. The stock needs 12 months of history
   (`SY_DISTRESS_MIN_SEC_MONTHS`), the months its excess returns average over.
   In a month in which the stock is in the universe, the history is the run of
   consecutive universe months up to that month, as SY's code starts a security's

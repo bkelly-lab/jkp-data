@@ -15238,9 +15238,9 @@ def _sy_announcement_windows(
         quarterly, *values]: the months each report sorts, with a flag for months past its
         staleness cap. eom is the month whose return the report sorts.
     Steps:
-        1) Per (gvkey, datadate, quarterly) the first public_date's values. A firm whose
-           primary security in world_msf is US at datadate (or, before the firm's first
-           row, in its first month) uses quarterly reports only. Of
+        1) Per (gvkey, datadate, quarterly) the first public_date's values. A firm with a
+           US security in world_msf at datadate (or, before the firm's first row, in its
+           first month) is a US firm and uses quarterly reports only. Of
            reports with the same datadate, one with values wins, then the quarterly one.
         2) Announcement date: for a US firm the earliest Compustat rdq (acc_std_qtr),
            elsewhere the shared announcement date (_report_announcements: any source, at
@@ -15258,7 +15258,7 @@ def _sy_announcement_windows(
     """
     us_firm = (
         pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
-        .filter((pl.col("primary_sec") == 1) & pl.col("gvkey").is_not_null())
+        .filter(pl.col("gvkey").is_not_null())
         .group_by(pl.col("gvkey").cast(pl.Utf8), "eom")
         .agg(us=(pl.col("excntry") == US_EXCNTRY).any())
         .sort("gvkey", "eom")
