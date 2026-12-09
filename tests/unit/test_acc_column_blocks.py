@@ -751,11 +751,12 @@ class TestMiscCols2:
         assert row["z_score"] == _approx(1.2 * 0.2 + 1.4 * 0.2 + 3.3 * 0.1 + 0.6 * 0.75 + 2.0)
         # Piotroski: roa, cfo, droa, accruals, no issuance, gross margin pass; the rest are flat.
         assert row["f_score"] == 6
-        # Ohlson: lev .4, roe .11, cacl .6, wc .2, ffo .125, no negative equity or earnings.
+        # Ohlson: lev = lt / at_x = .8, roe .11, cacl .6, wc .2, ffo = pi_x / lt = .1, no
+        # negative equity or earnings.
         nich = (11 - 9.8) / (11 + 9.8)
         o = (
-            -1.32 - 0.407 * math.log(100) + 6.03 * 0.4 - 1.43 * 0.2 + 0.076 * 0.6
-            - 2.37 * 0.11 - 1.83 * 0.125 - 0.52 * nich
+            -1.32 - 0.407 * math.log(100) + 6.03 * 0.8 - 1.43 * 0.2 + 0.076 * 0.6
+            - 2.37 * 0.11 - 1.83 * 0.1 - 0.521 * nich
         )  # fmt: skip
         assert row["o_score"] == _approx(o)
         # Kaplan-Zingales: lagged ppent 40; cf (11+2)/40, dv 2/40, cs 10/40, q 1.1, db 40/90.
