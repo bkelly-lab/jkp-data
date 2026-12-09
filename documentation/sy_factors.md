@@ -209,7 +209,7 @@ aux_functions.py:
   quarterly one or there is no quarterly report.
 - **Stale reports:** a value read through the announcement timing is dropped
   once more than the firm's reporting interval plus 3 months
-  (`SY_STALE_EXTRA_M`) have passed since the period end. The reporting interval
+  (`REPORT_STALE_EXTRA_MONTHS`) have passed since the period end. The reporting interval
   is the number of months since the firm's previous report, at most 12; for a
   first report it is 3 for a quarterly report and 12 for an annual one. This
   applies to DISTRESS in every country and to ex-US ROA, not to the US ROA
@@ -247,7 +247,7 @@ we chose it.
 | `SY_DAILY_MAX_GAP_DAYS` | 5 | Ours | Longest span of an ex-US daily return, as in the Fama-French factors |
 | `SY_LAG_M` | 4 | SY | An annual report sorts months 5 to 16 after its period end |
 | `SY_RDQ_FALLBACK_M` | 3 | SY | A report without an announcement date counts as announced at the end of the 3rd month after its period end |
-| `SY_STALE_EXTRA_M` | 3 | Ours | Months past the reporting interval that a report stays usable |
+| `REPORT_STALE_EXTRA_MONTHS` | 3 | Ours | Months past the reporting interval that a report stays usable |
 | `SY_DISTRESS_MIN_SEC_MONTHS` | 12 | SY | Months of history DISTRESS needs |
 | `SY_ROA_QTR_SCALE` | 4 | Ours | Ex-US quarterly `niq_at` is multiplied by this, the annual scale of the `ni_atl1` fallback |
 | `SY_ROA_MAX_QTR_GAP_M` | 6 | SY | A US quarter has ROA only if the previous quarter ended less than 6 months earlier |

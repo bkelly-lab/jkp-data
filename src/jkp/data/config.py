@@ -487,9 +487,13 @@ DISTRESS_MIN_STOCKS = 10
 DISTRESS_MIN_ADJ_BE = 0.001
 # MB, TLMTA and CASHMTA carry the previous month's value unless the gap is this many months or more.
 DISTRESS_LAG_MAX_GAP_MONTHS = 6
-# Countries whose distress inputs come from quarterly reports only, as in Stambaugh and Yuan;
-# elsewhere annual reports fill in where they are fresher or there is no quarterly report.
-DISTRESS_QUARTERLY_ONLY_COUNTRIES = ["USA"]
+# Announcement timing of reports (_announcement_windows, as Stambaugh and Yuan and HXZ's Roe):
+# a report without a valid announcement date counts as announced at the end of this many
+# months after its period end.
+REPORT_FALLBACK_MONTHS = 3
+# A report is stale this many months after its period end plus the firm's reporting interval
+# (at most 12 months).
+REPORT_STALE_EXTRA_MONTHS = 3
 
 # Stambaugh and Yuan (2017) mispricing factors (gen_sy_data). Each constant says whether
 # SY set it or it is our choice; documentation/sy_factors.md gives the rules.
@@ -533,8 +537,6 @@ SY_LAG_M = 4
 # SY: a report without an announcement date counts as announced at the end of the third
 # month after its period end.
 SY_RDQ_FALLBACK_M = 3
-# Ours: months past the reporting interval a report stays usable.
-SY_STALE_EXTRA_M = 3
 # SY: DISTRESS needs the 12 months of excess returns its EXRETAVG averages.
 SY_DISTRESS_MIN_SEC_MONTHS = 12
 # Ours: ex-US quarterly niq_at times 4, the annual scale of the ni_atl1 fallback.
