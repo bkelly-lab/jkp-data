@@ -1,9 +1,10 @@
 """
 Unit tests for HXZ q-factor builder helpers in aux_functions.py.
 
-One test class per build step, in build order: compute_hxz_us_quarterly_roe,
-_hxz_us_class_fill, compute_hxz_annual_characteristics, compute_hxz_roe_by_month,
-build_hxz_panel, assign_hxz_portfolios and compute_hxz_factor_returns.
+One test class per build step: compute_hxz_us_quarterly_roe, _hxz_us_class_fill,
+compute_hxz_annual_characteristics, compute_hxz_roe_by_month, build_hxz_panel,
+the portfolio assignments (build_hxz_june_assignments, build_hxz_roe_assignments
+and build_hxz_return_data, together) and compute_hxz_factor_returns.
 
 Does NOT call gen_hxz_data (covered by golden test) and does NOT require
 WRDS I/O for helpers that only need in-memory DataFrames.
@@ -20,8 +21,10 @@ import pytest
 from jkp.data.aux_functions import (
     _hxz_us_class_fill,
     announcement_dates,
-    assign_hxz_portfolios,
+    build_hxz_june_assignments,
     build_hxz_panel,
+    build_hxz_return_data,
+    build_hxz_roe_assignments,
     compute_hxz_annual_characteristics,
     compute_hxz_factor_returns,
     compute_hxz_roe_by_month,
@@ -840,8 +843,24 @@ class TestBuildHxzPanel:
         assert not out["size_pool_any_be"].any()
 
 
+def _assign_hxz(
+    panel: pl.DataFrame, annual: pl.DataFrame, roe: pl.DataFrame, min_stocks_bp: int
+) -> pl.DataFrame:
+    """The June and Roe assignments attached to the monthly panel
+    (build_hxz_return_data), from a hxz_start before every test date."""
+    panel = panel.with_columns(
+        hxz_start=pl.lit(date(1900, 1, 1)), me_lag1=pl.lit(1.0), ret=pl.lit(0.0)
+    )
+    return build_hxz_return_data(
+        panel,
+        build_hxz_june_assignments(panel, annual, min_stocks_bp),
+        build_hxz_roe_assignments(panel, roe, min_stocks_bp),
+    )
+
+
 class TestAssignHxzPortfolios:
-    """assign_hxz_portfolios: June size and I/A sorts from the annual table,
+    """build_hxz_june_assignments and build_hxz_roe_assignments, attached to the
+    monthly panel by build_hxz_return_data: June size and I/A sorts from the annual table,
     monthly Roe sorts from the Roe table, both attached to the monthly panel; then
     the sorts themselves on one June date: size 1 at or below the size median, else
     2; I/A and Roe 1, 2, 3 by their 30th and 70th percentiles."""
@@ -876,9 +895,7 @@ class TestAssignHxzPortfolios:
 
     def _classify(self, is_fin: bool = False) -> pl.DataFrame:
         # One stock: the minimum-stock rule is not what these tests check.
-        return assign_hxz_portfolios(
-            self._panel(is_fin), self._annual(), self._roe(), min_stocks_bp=1
-        ).sort("date")
+        return _assign_hxz(self._panel(is_fin), self._annual(), self._roe(), 1).sort("date")
 
     def test_june_sort_held_july_to_june(self):
         """The June 2020 sort is held from July 2020 to June 2021."""
@@ -924,7 +941,7 @@ class TestAssignHxzPortfolios:
         annual = df.select("id", "inv", "be_a", port_year=pl.lit(2020))
         roe = df.select("id", "roe", eom=pl.lit(date(2020, 7, 31)))
         return (
-            assign_hxz_portfolios(panel, annual, roe, min_stocks_bp)
+            _assign_hxz(panel, annual, roe, min_stocks_bp)
             .filter(pl.col("date") == date(2020, 7, 31))
             .sort("id")
         )
