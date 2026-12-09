@@ -3,7 +3,7 @@
 Covers the frame-in/frame-out stages: ``build_sy_panel``, ``compute_sy_percentiles``,
 ``compute_sy_scores``, ``assign_sy_portfolios``, ``compute_sy_factor_returns`` and
 ``compute_sy_market_anomalies``. Inputs are small hand-built frames with hand-checked expected values.
-``load_sy_universe`` is not covered. The announcement-window, ROA and annual/market/announced
+``load_sy_universe`` and ``build_sy_daily_holdings`` are not covered. The announcement-window, ROA and annual/market/announced
 anomaly stages are tested on small parquet inputs written to the ``test_paths`` directories.
 """
 
@@ -256,7 +256,7 @@ class TestAssignPortfolios:
         assert smb["id"].to_list() == [4, 5, 6, 7]
         assert smb["port_var"].to_list() == [2] * 4
         assert smb["port_size"].to_list() == [1, 2, 2, 2]
-        assert out.columns == ["id", "excntry", "eom", "mktcap", "leg", "port_size", "port_var"]
+        assert out.columns == ["id", "excntry", "eom", "leg", "port_size", "port_var"]
 
     def test_exus_size_median_uses_small_large_and_mega_caps(self) -> None:
         # mktcap 10 * id; ids 1-4 were micro caps, so the pool is mktcap 50..100 and its
@@ -324,7 +324,7 @@ def _legs(
         schema=["id", "excntry", "eom", "mktcap", "leg", "port_size", "port_var", "ret"],
         orient="row",
     )
-    return df.drop("ret"), df.select("id", "eom", "ret")
+    return df.drop("ret", "mktcap"), df.select("id", "eom", "ret", w="mktcap")
 
 
 def _full(n: int | dict, excntry: str = XX, eom: date = date(2000, 1, 31)) -> pl.DataFrame:
@@ -350,17 +350,11 @@ class TestFactorReturns:
             (pl.col("leg") == "mgmt") & (pl.col("port_size") == 1) & (pl.col("port_var") == 1)
         )
         assert port.height == 3
-        caps = pl.DataFrame({"id": port["id"], "cap": [1.0, 1.0, 2.0]})
-        rets = pl.DataFrame({"id": port["id"], "r": [0.0, 0.1, 0.2]})
-        assignments = (
-            assignments.join(caps, on="id", how="left")
-            .with_columns(mktcap=pl.coalesce("cap", "mktcap"))
-            .drop("cap")
-        )
+        caps = pl.DataFrame({"id": port["id"], "cap": [1.0, 1.0, 2.0], "r": [0.0, 0.1, 0.2]})
         returns = (
-            returns.join(rets, on="id", how="left")
-            .with_columns(ret=pl.coalesce("r", "ret"))
-            .drop("r")
+            returns.join(caps, on="id", how="left")
+            .with_columns(ret=pl.coalesce("r", "ret"), w=pl.coalesce("cap", "w"))
+            .drop("r", "cap")
         )
         out = compute_sy_factor_returns(assignments, returns.lazy(), "monthly")
         vw = (0.0 * 1 + 0.1 * 1 + 0.2 * 2) / 4  # 0.125

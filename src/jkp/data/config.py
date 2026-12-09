@@ -534,8 +534,6 @@ SY_EXUS_EXCLUDED_SIZE_GRP = "nano"
 # Ex US, the size median is taken over these size groups at the end of the previous
 # month, as the Fama-French breakpoint pool outside the US (load_ff_universe bp_pool).
 SY_EXUS_SIZE_POOL_GRPS = ["small", "large", "mega"]
-# Ours, as FF: an ex-US daily return may span at most 5 calendar days.
-SY_DAILY_MAX_GAP_DAYS = 5
 # SY: an annual report sorts months SY_LAG_M + 1 to SY_LAG_M + 12 after its period end.
 SY_LAG_M = 4
 # SY: a report without an announcement date counts as announced at the end of the third

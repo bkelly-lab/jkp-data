@@ -53,7 +53,7 @@ sort, so a score dated s holds the anomalies described for t = s + 1.
 One code path serves every country. The functions appear in build order in
 aux_functions.py:
 
-1. `load_sy_universe` reads the monthly or daily stock rows with the returns,
+1. `load_sy_universe` reads the monthly stock rows with the returns,
    market equity and price the factors use, and `build_sy_panel` marks the
    ranking sample.
 2. `compute_sy_anomalies` builds the 11 anomalies: `compute_sy_annual_anomalies`
@@ -62,9 +62,9 @@ aux_functions.py:
    and `compute_sy_roa`) for distress and ROA.
 3. `compute_sy_percentiles` ranks each anomaly within its country and month, and
    `compute_sy_scores` averages the percentiles of each leg.
-4. `assign_sy_portfolios` forms the 2x3 portfolios and
-   `compute_sy_factor_returns` turns them into the three factors, monthly and
-   daily.
+4. `assign_sy_portfolios` forms the 2x3 portfolios, `build_sy_daily_holdings`
+   holds them on each trading day of the month, and `compute_sy_factor_returns`
+   turns them into the three factors, monthly and daily.
 
 ## Rules from Stambaugh and Yuan
 
@@ -185,8 +185,7 @@ aux_functions.py:
 - **Universe, ex US:** JKP's main sample from January 1963: common shares, the
   primary security of the firm, main observations on the main exchange. Returns
   and ME are those of `world_msf` and `world_dsf`. A monthly return that spans a
-  gap (`ret_lag_dif` other than 1) is null, as is a daily return more than 5
-  days after the stock's previous one (`SY_DAILY_MAX_GAP_DAYS`).
+  gap (`ret_lag_dif` other than 1) is null.
 - **Ranking sample, ex US:** instead of the $5 price screen, the sample
   excludes stocks that are nano caps (JKP's `size_grp`) at the end of s. The
   portfolios hold stocks that were not nano caps at the end of the previous
@@ -243,12 +242,13 @@ aux_functions.py:
   the period, and a period needs all three factors. For the US this is SY's rule
   of dropping the month when any portfolio is thin, so one rule serves every
   country.
-- **Daily factors:** the monthly portfolio assignments are held for the month.
-  A stock's weight is its ME at the end of the previous month, constant through
-  the month, and a stock without a return on a day is left out of that day's
-  portfolio. Daily factors therefore need not compound to the monthly ones. A
-  portfolio on a day needs the same minimum number of stocks with a return as
-  in a month.
+- **Daily factors:** as the DHS and Fama-French factors, each stock a month's
+  sort holds is held on every trading day of its country that month (JKP's
+  daily market-return calendar), weighted by its ME at the end of the previous
+  month grown by its daily returns since the start of the month. A day without a
+  return earns 0 and a return on a non-trading date is moved to the next trading
+  day, so the daily portfolio returns compound to the monthly ones. A portfolio
+  on a day needs the same minimum number of stocks as in the month.
 - **Scored rows:** anomalies and scores are computed for every stock-month
   that can carry them, not only those in the ranking sample, so that the
   published characteristics cover stocks the factors exclude (in the US, a
@@ -269,7 +269,6 @@ we chose it.
 | `SY_US_MIN_PRC` | 5.0 | SY | US stocks priced at $5 or less at t-1 are not in the ranking sample |
 | `SY_EXUS_EXCLUDED_SIZE_GRP` | nano | Ours | Ex US, nano caps at t-1 are not in the ranking sample |
 | `SY_EXUS_SIZE_POOL_GRPS` | small, large, mega | Ours | Ex-US size-median pool at t-1, as the Fama-French factors |
-| `SY_DAILY_MAX_GAP_DAYS` | 5 | Ours | Longest span of an ex-US daily return, as in the Fama-French factors |
 | `SY_LAG_M` | 4 | SY | An annual report sorts months 5 to 16 after its period end |
 | `SY_RDQ_FALLBACK_M` | 3 | SY | A report without an announcement date counts as announced at the end of the 3rd month after its period end |
 | `REPORT_STALE_EXTRA_MONTHS` | 3 | Ours | Months past the reporting interval that a report stays usable |

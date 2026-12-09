@@ -91,7 +91,6 @@ from .config import (
     RET_MIN_STD,
     SY_ANNUAL_JKP_CHAR,
     SY_ANOMALIES,
-    SY_DAILY_MAX_GAP_DAYS,
     SY_DISTRESS_MIN_SEC_MONTHS,
     SY_EXUS_EXCLUDED_SIZE_GRP,
     SY_EXUS_SIZE_POOL_GRPS,
@@ -14970,68 +14969,42 @@ def _sy_crsp_universe() -> pl.Expr:
     )
 
 
-def load_sy_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.LazyFrame:
+def load_sy_universe(paths: DataPaths) -> pl.LazyFrame:
     """
     Description:
-        Every security-month (daily: security-day) of the world files with the returns
-        and flags SY's sample and portfolios use. Returns, ME and price are JKP's in every
-        country (in the US, CRSP's with delisting returns, prepare_crsp_sf); a return
-        spanning a gap is null (monthly ret_lag_dif != 1, daily more than
-        SY_DAILY_MAX_GAP_DAYS days). A US row is in the universe when its CRSP CIZ row
-        passes _sy_crsp_universe and, monthly, it has a price, a return and positive ME;
+        Every security-month of world_msf with the returns and flags SY's sample and
+        portfolios use. Returns, ME and price are JKP's in every country (in the US,
+        CRSP's with delisting returns, prepare_crsp_sf); a return spanning a gap
+        (ret_lag_dif != 1) is null. A US row is in the universe when its CRSP CIZ row
+        passes _sy_crsp_universe and it has a price, a return and positive ME;
         elsewhere, from SY_EXUS_START when it is in JKP's main sample (common, primary
         security, main observation, main exchange).
     Steps:
-        1) World rows, the CIZ screen of the period joined on (permno, date).
+        1) World rows, the CIZ screen of the month joined on (permno, eom).
         2) sy_univ per row from is_us; nyse is a US NYSE listing; in_main, JKP's main
            sample; scored, a row that can carry anomaly values and scores (US: price,
            return and positive ME; elsewhere from SY_EXUS_START, with a country).
-        3) Daily: only rows with a usable return (US: in the CIZ screen).
     Output:
-        Monthly: lazy [id, gvkey, excntry, eom, ret, me, prc, size_grp, source_crsp, sy_univ,
+        Lazy [id, gvkey, excntry, eom, ret, me, prc, size_grp, source_crsp, sy_univ,
         in_main, scored, nyse].
-        Daily: lazy [id, excntry, date, eom, ret].
     """
-    monthly = freq == "monthly"
     is_us = pl.col("excntry") == US_EXCNTRY
-    if monthly:
-        world = pl.scan_parquet(paths.interim_dir / "world_msf.parquet").with_columns(
-            date=pl.col("eom")
+    raw = (
+        pl.scan_parquet(paths.raw_tables_dir / "crsp_msf_v2.parquet")
+        .filter(pl.col("mthcaldt").is_between(SY_US_START, END_DATE))
+        .select(
+            pl.col("permno").cast(pl.Int64),
+            eom=pl.col("mthcaldt").cast(pl.Date).dt.month_end(),
+            crsp_univ=_sy_crsp_universe().fill_null(False),
         )
-        raw = (
-            pl.scan_parquet(paths.raw_tables_dir / "crsp_msf_v2.parquet")
-            .filter(pl.col("mthcaldt").is_between(SY_US_START, END_DATE))
-            .select(
-                "permno",
-                date=pl.col("mthcaldt").cast(pl.Date).dt.month_end(),
-                crsp_univ=_sy_crsp_universe().fill_null(False),
-            )
-        )
-        gap_ok = pl.col("ret_lag_dif") == 1
-    else:
-        world = pl.scan_parquet(paths.interim_dir / "world_dsf.parquet")
-        raw = (
-            pl.scan_parquet(paths.raw_tables_dir / "crsp_dsf_v2.parquet")
-            .filter(_sy_crsp_universe() & pl.col("dlycaldt").is_between(SY_US_START, END_DATE))
-            .select("permno", date=pl.col("dlycaldt").cast(pl.Date), crsp_univ=pl.lit(True))
-        )
-        gap_ok = pl.col("ret_lag_dif") <= SY_DAILY_MAX_GAP_DAYS
-    lf = world.with_columns(pl.col("id").cast(pl.Int64)).join(
-        raw.with_columns(pl.col("permno").cast(pl.Int64)),
-        left_on=["id", "date"],
-        right_on=["permno", "date"],
-        how="left",
+    )
+    lf = (
+        pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
+        .with_columns(pl.col("id").cast(pl.Int64))
+        .join(raw, left_on=["id", "eom"], right_on=["permno", "eom"], how="left")
     )
     crsp_univ = pl.col("crsp_univ").fill_null(False)
-    ret = pl.when(gap_ok).then(pl.col("ret")).cast(pl.Float64)
-    if not monthly:
-        return lf.select(
-            "id",
-            "excntry",
-            "date",
-            "eom",
-            ret=pl.when(pl.when(is_us).then(crsp_univ).otherwise(True)).then(ret),
-        ).filter(pl.col("ret").is_not_null())
+    ret = pl.when(pl.col("ret_lag_dif") == 1).then(pl.col("ret")).cast(pl.Float64)
     usable = pl.col("prc").is_not_null() & (pl.col("me") > 0) & pl.col("ret").is_not_null()
     main_sample = (
         (pl.col("common") == 1)
@@ -15763,7 +15736,7 @@ def assign_sy_portfolios(scores: pl.DataFrame, panel: pl.DataFrame) -> pl.DataFr
         3) SMB rows: mgmt-neutral stocks joined to perf-neutral stocks on (id, eom,
            port_size); tagged leg "smb", stacked under the two legs.
     Output:
-        [id, excntry, eom, mktcap, leg ("mgmt" | "perf" | "smb"), port_size, port_var]
+        [id, excntry, eom, leg ("mgmt" | "perf" | "smb"), port_size, port_var]
         (port_var 2 for "smb"; port_size null where the month has no size median).
         Inputs: scores from compute_sy_scores (dated the month before eom); panel [id, eom,
         sample, mktcap, lag_nyse, lag_size_grp].
@@ -15811,7 +15784,6 @@ def assign_sy_portfolios(scores: pl.DataFrame, panel: pl.DataFrame) -> pl.DataFr
         "id",
         "excntry",
         "eom",
-        "mktcap",
         "leg",
         port_size=pl.when((pl.col("mktcap") > 0) & (pl.col("mktcap") < pl.col("size50")))
         .then(1)
@@ -15837,13 +15809,45 @@ def assign_sy_portfolios(scores: pl.DataFrame, panel: pl.DataFrame) -> pl.DataFr
     return pl.concat([legs, smb]).sort("leg", "excntry", "eom", "id").collect()
 
 
+def build_sy_daily_holdings(
+    paths: DataPaths, assignments: pl.DataFrame, panel: pl.DataFrame
+) -> pl.LazyFrame:
+    """
+    Description:
+        The daily rows of the SY portfolios, as the DHS factors build them: each stock a
+        month's sort holds is held on every trading day of its country that month
+        (build_ff_daily_holdings), weighted by its mktcap grown by its daily returns since
+        the start of the month, so the daily portfolio returns compound to the monthly
+        ones. A day without a return earns 0.
+    Steps:
+        1) Monthly holdings: the stocks with a portfolio in some leg, with the panel's
+           sample return and mktcap.
+        2) build_ff_daily_holdings with grown weights.
+    Output:
+        Lazy [id, eom, date, ret, w]. Inputs: assignments from assign_sy_portfolios; panel
+        from build_sy_panel.
+    """
+    holdings = (
+        assignments.filter(pl.col("port_size").is_not_null() & pl.col("port_var").is_not_null())
+        .select("excntry", "id", "eom")
+        .unique()
+        .join(panel.filter("sample").select("id", "eom", "ret", "mktcap"), on=["id", "eom"])
+        .select("excntry", "id", "ret", sec="id", date="eom", w="mktcap")
+    )
+    return (
+        build_ff_daily_holdings(paths, holdings, "grown")
+        .lazy()
+        .select("id", "date", "ret", "w", eom=pl.col("date").dt.month_end())
+    )
+
+
 def compute_sy_factor_returns(
     assignments: pl.DataFrame, returns: pl.LazyFrame, freq: Literal["monthly", "daily"]
 ) -> pl.DataFrame:
     """
     Description:
         SY factor returns per country and month (or day): value-weighted portfolio returns
-        (vw_portfolio_returns; weights: mktcap, ME at the end of the month before eom),
+        (vw_portfolio_returns, weighted by the returns frame's w),
         mgmt_sy and perf_sy = mean of the two low-score portfolios minus mean of the two
         high-score portfolios, smb_sy = small minus big of the SMB stocks. A portfolio
         needs SY_MIN_OBS_US (US) or SY_MIN_OBS_EXUS (ex US) stocks with a return in the
@@ -15859,8 +15863,9 @@ def compute_sy_factor_returns(
            with all three factors from SY_START_FACTOR.
     Output:
         [excntry, eom | date, smb_sy, mgmt_sy, perf_sy], sorted by excntry and period.
-        Inputs: assignments from assign_sy_portfolios; returns [id, eom, ret] (monthly, the
-        panel's sample returns) or [id, eom, date, ret] (daily).
+        Inputs: assignments from assign_sy_portfolios; returns [id, eom, ret, w] (monthly,
+        the panel's sample returns weighted by mktcap) or [id, eom, date, ret, w] (daily,
+        build_sy_daily_holdings).
     """
     period = "eom" if freq == "monthly" else "date"
     ports = {
@@ -15877,7 +15882,7 @@ def compute_sy_factor_returns(
         assignments.lazy()
         .filter(pl.col("port_size").is_not_null() & pl.col("port_var").is_not_null())
         .join(
-            returns.select(list(dict.fromkeys(["id", "eom", period, "ret"]))),
+            returns.select(list(dict.fromkeys(["id", "eom", period, "ret", "w"]))),
             on=["id", "eom"],
             how="inner",
         )
@@ -15885,8 +15890,8 @@ def compute_sy_factor_returns(
             "id",
             "excntry",
             "ret",
+            "w",
             date=period,
-            w="mktcap",
             port=pl.format("{}_{}{}", "leg", "port_size", "port_var"),
         )
         .collect()
@@ -15929,20 +15934,23 @@ def gen_sy_data(
         3) 2x3 portfolios of each month on the scores of the month before
            (assign_sy_portfolios).
         4) Factor returns (compute_sy_factor_returns), monthly on the panel's sample
-           returns and daily on the daily returns of the stocks each month's sort holds,
-           weighted by the ME at the end of the previous month throughout the month.
+           returns weighted by mktcap, and daily on the daily holdings of each month's
+           sort (build_sy_daily_holdings), weighted by mktcap grown by the stock's daily
+           returns since the start of the month.
     Output:
         scores_path [id, eom, mispricing_mgmt, mispricing_perf]; monthly_factors_path
         [excntry, eom, smb_sy, mgmt_sy, perf_sy]; daily_factors_path the same by date.
     """
-    universe = load_sy_universe(paths, "monthly")
+    universe = load_sy_universe(paths)
     panel = build_sy_panel(universe)
     scores = compute_sy_scores(panel, compute_sy_anomalies(paths, universe))
     scores.select("id", "eom", "mispricing_mgmt", "mispricing_perf").write_parquet(scores_path)
     assignments = assign_sy_portfolios(scores, panel)
     compute_sy_factor_returns(
-        assignments, panel.lazy().filter("sample").select("id", "eom", "ret"), "monthly"
+        assignments,
+        panel.lazy().filter("sample").select("id", "eom", "ret", w="mktcap"),
+        "monthly",
     ).write_parquet(monthly_factors_path)
-    compute_sy_factor_returns(assignments, load_sy_universe(paths, "daily"), "daily").write_parquet(
-        daily_factors_path
-    )
+    compute_sy_factor_returns(
+        assignments, build_sy_daily_holdings(paths, assignments, panel), "daily"
+    ).write_parquet(daily_factors_path)
