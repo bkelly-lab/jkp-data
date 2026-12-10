@@ -10012,18 +10012,6 @@ def formation_eom(date: str = "date") -> pl.Expr:
     return pl.date(pl.col(date).dt.offset_by("-6mo").dt.year(), 6, 30)
 
 
-def year_month(date: str = "date") -> pl.Expr:
-    """
-    Description:
-        A month index, so consecutive months differ by 1.
-    Steps:
-        1) year * 12 + month.
-    Output:
-        An Int64 expression.
-    """
-    return (pl.col(date).dt.year() * 12 + pl.col(date).dt.month()).cast(pl.Int64)
-
-
 def previous_month_value(col: str | pl.Expr, by: str | list[str], date: str = "date") -> pl.Expr:
     """
     Description:
@@ -10052,7 +10040,7 @@ def _add_ff_contiguous(
         calendar month (daily: at most FF_RET_MAX_GAP_DAYS days back) or the
         country's previous date, so a market-wide closure is not a gap.
     Steps:
-        1) Country period: the dense rank of the date within excntry.
+        1) The country's previous date: the previous of its unique dates in lf.
         2) contiguous, in date order within `by`; null on the first row in `by`.
     Output:
         lf with a `contiguous` column.
@@ -10062,13 +10050,15 @@ def _add_ff_contiguous(
         in_reach = prev == pl.col("date").dt.offset_by("-1mo").dt.month_end()
     else:
         in_reach = (pl.col("date") - prev).dt.total_days() <= _max_return_gap(freq)
+    country_prev = (
+        lf.select("excntry", "date")
+        .unique()
+        .with_columns(country_prev=pl.col("date").shift(1).over("excntry", order_by="date"))
+    )
     return (
-        lf.with_columns(_cp=pl.col("date").rank("dense").over("excntry"))
-        .with_columns(
-            contiguous=in_reach
-            | (pl.col("_cp") - pl.col("_cp").shift(1).over(by, order_by="date") == 1)
-        )
-        .drop("_cp")
+        lf.join(country_prev, on=["excntry", "date"], how="left", maintain_order="left")
+        .with_columns(contiguous=in_reach | (prev == pl.col("country_prev")))
+        .drop("country_prev")
     )
 
 
@@ -10940,70 +10930,71 @@ def assign_ff_june_portfolios(
 
 
 def compute_ff_momentum_filter(
-    src: pl.LazyFrame, start: int, end: int, min_rows: int
+    src: pl.LazyFrame, calendar: pl.LazyFrame, min_rows: int
 ) -> pl.LazyFrame:
     """
     Description:
-        Momentum eligibility on a period index `idx` (months or per-country trading
-        days), the same in every country: a price at idx-start, a good return at
-        idx-end, ME > 0 at idx-1, and at least `min_rows` rows in (idx-start, idx-end].
-        me_lag1 and pool_lag1 (bp_pool) come from the row at idx-1, the formation
-        date. A -100% return in (idx-start, idx-end] makes the stock ineligible,
-        since its log return is undefined.
+        Momentum eligibility on each stock's dates, the same in every country: a
+        price at the window's start date, a good return at its end date, ME > 0 at
+        the formation date, and at least `min_rows` rows in (start, end]. me_lag1 and
+        pool_lag1 (bp_pool) come from the row at the formation date. A -100% return
+        in (start, end] makes the stock ineligible, since its log return is
+        undefined. calendar gives, per (excntry, date), start_date, end_date and
+        formation_date.
     Steps:
         1) Per (excntry, id): row number, cumulative log return and cumulative
-           count of -100% returns, in idx order.
-        2) Read the endpoint rows at idx-start and idx-end and the formation row at
-           idx-1 by index, not by row shift, because interior rows may be missing: each
-           row keyed at idx + k, joined on idx, is the row k periods back.
+           count of -100% returns, in date order.
+        2) Read the stock's rows at start_date, end_date and formation_date by date,
+           not by row shift, because interior rows may be missing.
         3) Eligibility from the conditions above.
     Output:
-        [excntry, id, idx, me_lag1, pool_lag1, cum_log_start, cum_log_end, eligible_mom].
+        [excntry, id, date, me_lag1, pool_lag1, cum_log_start, cum_log_end, eligible_mom].
     """
     by = ["excntry", "id"]
-    s = src.sort([*by, "idx"]).with_columns(
-        rn=pl.int_range(pl.len()).over(by, order_by="idx"),
-        cum_log=pl.col("log_ret").cum_sum().over(by, order_by="idx"),
-        cum_wipe=pl.col("wipe").cum_sum().over(by, order_by="idx"),
+    s = src.sort([*by, "date"]).with_columns(
+        rn=pl.int_range(pl.len()).over(by, order_by="date"),
+        cum_log=pl.col("log_ret").cum_sum().over(by, order_by="date"),
+        cum_wipe=pl.col("wipe").cum_sum().over(by, order_by="date"),
     )
 
     n_rows = pl.col("rn_end") - pl.col("rn_start")
     endpoints_ok = pl.col("prc_start") & pl.col("good_end")
     no_wipe = pl.col("wipe_end") == pl.col("wipe_start")
     return (
-        s.select(*by, "idx")
+        s.select(*by, "date")
+        .join(calendar, on=["excntry", "date"], how="left")
         .join(
             s.select(
                 *by,
-                idx=pl.col("idx") + start,
-                rn_start=pl.col("rn"),
-                prc_start=pl.col("has_prc"),
-                cum_log_start=pl.col("cum_log"),
-                wipe_start=pl.col("cum_wipe"),
+                start_date="date",
+                rn_start="rn",
+                prc_start="has_prc",
+                cum_log_start="cum_log",
+                wipe_start="cum_wipe",
             ),
-            on=[*by, "idx"],
+            on=[*by, "start_date"],
             how="left",
         )
         .join(
             s.select(
                 *by,
-                idx=pl.col("idx") + end,
-                rn_end=pl.col("rn"),
-                good_end=pl.col("good_ret"),
-                cum_log_end=pl.col("cum_log"),
-                wipe_end=pl.col("cum_wipe"),
+                end_date="date",
+                rn_end="rn",
+                good_end="good_ret",
+                cum_log_end="cum_log",
+                wipe_end="cum_wipe",
             ),
-            on=[*by, "idx"],
+            on=[*by, "end_date"],
             how="left",
         )
         .join(
-            s.select(*by, idx=pl.col("idx") + 1, me_lag1=pl.col("me"), pool_lag1=pl.col("bp_pool")),
-            on=[*by, "idx"],
+            s.select(*by, formation_date="date", me_lag1="me", pool_lag1="bp_pool"),
+            on=[*by, "formation_date"],
             how="left",
         )
         .select(
             *by,
-            "idx",
+            "date",
             "me_lag1",
             "pool_lag1",
             "cum_log_start",
@@ -11028,13 +11019,15 @@ def compute_ff_momentum_signal(
         FF_UMD_MIN_MONTHS/DAYS rows in it (compute_ff_momentum_filter); periods outside the
         universe count as missing. The signal compounds the unit's returns, a
         missing return as 0 and a return spanning a gap in full, so the first return
-        after a halt counts: monthly t-12..t-2 on a calendar-month index, daily
-        t-250..t-21 on a per-country trading-day index (French's daily detail).
+        after a halt counts: monthly t-12..t-2 in calendar months, daily t-250..t-21
+        in the country's trading dates (French's daily detail).
         A window holding a -100% return has no signal.
     Steps:
         1) Per panel row: has_prc (prc > 0), good_ret (a return spanning at most max_gap),
            log_ret, wipe (a -100% return, whose log_ret counts as 0).
-        2) Period index; compute_ff_momentum_filter.
+        2) Calendar per (excntry, date): the window's start and end dates and the
+           formation date, months back or the country's trading dates back;
+           compute_ff_momentum_filter.
         3) Join to the factor rows; me and w become ME at t-1, UMD's size and weight,
            and bp_pool the breakpoint pool at t-1, so the sort uses only what is
            known at formation.
@@ -11054,22 +11047,27 @@ def compute_ff_momentum_signal(
     )
     target = rows.lazy().select("excntry", "id", "date", "ret")
     if freq == "monthly":
-        idx = year_month()
-        src, target = src.with_columns(idx=idx), target.with_columns(idx=idx)
-        window = (FF_UMD_MONTHLY_LOOKBACK, FF_UMD_MONTHLY_SKIP, FF_UMD_MIN_MONTHS)
+        start, end, min_rows = FF_UMD_MONTHLY_LOOKBACK, FF_UMD_MONTHLY_SKIP, FF_UMD_MIN_MONTHS
+
+        def back(n: int) -> pl.Expr:
+            return pl.col("date").dt.offset_by(f"-{n}mo").dt.month_end()
     else:
-        days = (
-            src.select("excntry", "date")
-            .unique()
-            .with_columns(idx=pl.col("date").rank("dense").over("excntry").cast(pl.Int64))
-        )
-        src = src.join(days, on=["excntry", "date"], how="left")
-        target = target.join(days, on=["excntry", "date"], how="left")
-        window = (FF_UMD_DAILY_LOOKBACK, FF_UMD_DAILY_SKIP, FF_UMD_MIN_DAYS)
+        start, end, min_rows = FF_UMD_DAILY_LOOKBACK, FF_UMD_DAILY_SKIP, FF_UMD_MIN_DAYS
+
+        def back(n: int) -> pl.Expr:
+            return pl.col("date").shift(n).over("excntry", order_by="date")
+
+    calendar = (
+        src.select("excntry", "date")
+        .unique()
+        .with_columns(start_date=back(start), end_date=back(end), formation_date=back(1))
+    )
     mom = (pl.col("cum_log_end") - pl.col("cum_log_start")).exp() - 1.0
     return (
         target.join(
-            compute_ff_momentum_filter(src, *window), on=["excntry", "id", "idx"], how="left"
+            compute_ff_momentum_filter(src, calendar, min_rows),
+            on=["excntry", "id", "date"],
+            how="left",
         )
         .select(
             "excntry",
@@ -11989,6 +11987,21 @@ def _report_announcements(paths: DataPaths) -> pl.LazyFrame:
     )
 
 
+def months_between(later: str, earlier: pl.Expr) -> pl.Expr:
+    """
+    Description:
+        The calendar months from earlier to later, e.g. 3 from 2020-03-31 to
+        2020-06-30; null when either date is null.
+    Steps:
+        1) 12 times the difference in years plus the difference in months.
+    Output:
+        An integer expression.
+    """
+    return (pl.col(later).dt.year() - earlier.dt.year()) * 12 + (
+        pl.col(later).dt.month() - earlier.dt.month()
+    )
+
+
 def report_windows(reports: pl.LazyFrame, by: list[str]) -> pl.LazyFrame:
     """
     Description:
@@ -12013,9 +12026,7 @@ def report_windows(reports: pl.LazyFrame, by: list[str]) -> pl.LazyFrame:
     """
     fixed = {*by, "datadate", "quarterly", "source", "announced"}
     values = [c for c in reports.collect_schema().names() if c not in fixed]
-    interval = year_month("datadate") - year_month("datadate").shift(1).over(
-        by, order_by="datadate"
-    )
+    interval = months_between("datadate", pl.col("datadate").shift(1).over(by, order_by="datadate"))
     cap_months = pl.coalesce(
         interval.clip(upper_bound=12), pl.when("quarterly").then(3).otherwise(12)
     )
@@ -12288,7 +12299,9 @@ def compute_hxz_us_quarterly_roe(paths: DataPaths) -> pl.DataFrame:
     )
 
 
-def _hxz_us_class_fill(crsp: pl.DataFrame, firms: pl.DataFrame, period: str) -> pl.DataFrame:
+def _hxz_us_class_fill(
+    crsp: pl.DataFrame | pl.LazyFrame, firms: pl.DataFrame | pl.LazyFrame, period: str
+) -> pl.DataFrame | pl.LazyFrame:
     """
     Description:
         Gives a US share class without its own linked record its company's
@@ -12304,7 +12317,8 @@ def _hxz_us_class_fill(crsp: pl.DataFrame, firms: pl.DataFrame, period: str) -> 
         Rows whose id has no firm in `firms` (Compustat securities, every security
         outside the US) pass through unchanged.
     Output:
-        crsp plus the filled rows, same columns, keyed by (id = permno, period).
+        crsp plus the filled rows, same columns, keyed by (id = permno, period);
+        eager or lazy as the inputs (both the same kind).
     """
     source = (
         crsp.join(firms, on=["id", period])
@@ -12316,7 +12330,7 @@ def _hxz_us_class_fill(crsp: pl.DataFrame, firms: pl.DataFrame, period: str) -> 
         firms.drop("me")
         .join(source, on=["firm", period])
         .join(crsp, on=["id", period], how="anti")
-        .select(crsp.columns)
+        .select(crsp.collect_schema().names())
     )
     return pl.concat([crsp, filled], how="vertical_relaxed")
 
@@ -12490,8 +12504,9 @@ def compute_hxz_roe_by_month(
     )
     has_fallback = ~pl.col("crsp") & pl.col("global_filer").fill_null(False)
     return (
-        security_months.join(us.collect(), on=["gvkey", "eom"], how="left")
-        .join(ex_us.collect(), on=["gvkey", "eom"], how="left")
+        security_months.lazy()
+        .join(us, on=["gvkey", "eom"], how="left")
+        .join(ex_us, on=["gvkey", "eom"], how="left")
         .filter(
             pl.when("us")
             .then(pl.col("has_us").fill_null(False) | has_fallback)
@@ -12504,13 +12519,14 @@ def compute_hxz_roe_by_month(
         )
         .pipe(
             _hxz_us_class_fill,
-            security_months.filter(pl.col("firm").is_not_null()).select(
-                "id", "eom", "firm", me="me_lag1"
-            ),
+            security_months.lazy()
+            .filter(pl.col("firm").is_not_null())
+            .select("id", "eom", "firm", me="me_lag1"),
             "eom",
         )
         .filter(pl.col("roe").is_not_null())
         .sort("id", "eom")
+        .collect()
     )
 
 
