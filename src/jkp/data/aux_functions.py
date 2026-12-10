@@ -10009,19 +10009,21 @@ def _add_ff_contiguous(
         country's previous date, so a market-wide closure is not a gap.
     Steps:
         1) Country period: the dense rank of the date within excntry.
-        2) contiguous; null on the first row in `by`. Rows must be sorted by date
-           within `by`.
+        2) contiguous, in date order within `by`; null on the first row in `by`.
     Output:
         lf with a `contiguous` column.
     """
     if freq == "monthly":
-        in_reach = year_month() - year_month().shift(1).over(by) == 1
+        in_reach = year_month() - year_month().shift(1).over(by, order_by="date") == 1
     else:
-        prev = pl.col("date").shift(1).over(by)
+        prev = pl.col("date").shift(1).over(by, order_by="date")
         in_reach = (pl.col("date") - prev).dt.total_days() <= _max_return_gap(freq)
     return (
         lf.with_columns(_cp=pl.col("date").rank("dense").over("excntry"))
-        .with_columns(contiguous=in_reach | (pl.col("_cp") - pl.col("_cp").shift(1).over(by) == 1))
+        .with_columns(
+            contiguous=in_reach
+            | (pl.col("_cp") - pl.col("_cp").shift(1).over(by, order_by="date") == 1)
+        )
         .drop("_cp")
     )
 
@@ -10184,7 +10186,9 @@ def load_factor_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) ->
         .sort("id", "date")
         .pipe(_add_ff_contiguous, freq, ["id"])
         .with_columns(
-            w_cls=pl.when(is_us & pl.col("contiguous")).then(pl.col("me").shift(1).over("id"))
+            w_cls=pl.when(is_us & pl.col("contiguous")).then(
+                pl.col("me").shift(1).over("id", order_by="date")
+            )
         )
         .join(
             raw.filter(in_sample_at_period_start_or_end(pl.col("usincflg") == "Y", freq, "permno"))
@@ -10894,9 +10898,9 @@ def compute_ff_momentum_filter(
     """
     by = ["excntry", "id"]
     s = src.sort([*by, "idx"]).with_columns(
-        rn=pl.int_range(pl.len()).over(by),
-        cum_log=pl.col("log_ret").cum_sum().over(by),
-        cum_wipe=pl.col("wipe").cum_sum().over(by),
+        rn=pl.int_range(pl.len()).over(by, order_by="idx"),
+        cum_log=pl.col("log_ret").cum_sum().over(by, order_by="idx"),
+        cum_wipe=pl.col("wipe").cum_sum().over(by, order_by="idx"),
     )
 
     n_rows = pl.col("rn_end") - pl.col("rn_start")
@@ -11084,18 +11088,18 @@ def build_ff_return_data(paths: DataPaths) -> pl.DataFrame:
         .pipe(_add_ff_contiguous, "monthly", k)
         .with_columns(
             period=july_june_year(),
-            lag_me=pl.col("me").shift(1).over(k),
+            lag_me=pl.col("me").shift(1).over(k, order_by="date"),
         )
         .with_columns(
-            me_base=pl.col("lag_me").first().over(yp),
-            cum=(1.0 + pl.col("ret").fill_null(0.0)).cum_prod().over(yp),
+            me_base=pl.col("lag_me").first().over(yp, order_by="date"),
+            cum=(1.0 + pl.col("ret").fill_null(0.0)).cum_prod().over(yp, order_by="date"),
         )
         .select(
             *k,
             "date",
             "ret",
             w=pl.when(pl.col("contiguous") & (pl.col("lag_me") > 0)).then(
-                pl.col("me_base") * pl.col("cum").shift(1).over(yp).fill_null(1.0)
+                pl.col("me_base") * pl.col("cum").shift(1).over(yp, order_by="date").fill_null(1.0)
             ),
         )
         .collect()
@@ -11230,7 +11234,9 @@ def compute_ff_june_exits(monthly_return_data: pl.DataFrame) -> pl.DataFrame:
         .pipe(_add_ff_contiguous, "monthly", k)
         .with_columns(
             exit_eom=pl.when(missed)
-            .then(pl.col("date").shift(1).over(k).dt.offset_by("1mo").dt.month_end())
+            .then(
+                pl.col("date").shift(1).over(k, order_by="date").dt.offset_by("1mo").dt.month_end()
+            )
             .otherwise(pl.col("date"))
         )
         .filter(missed | pl.col("ret").is_null() | pl.col("w").is_null())
