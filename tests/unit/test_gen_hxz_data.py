@@ -20,7 +20,7 @@ import pytest
 
 from jkp.data.aux_functions import (
     _hxz_us_class_fill,
-    announcement_dates,
+    build_announcement_dates,
     build_hxz_june_assignments,
     build_hxz_panel,
     build_hxz_return_data,
@@ -283,7 +283,7 @@ class TestComputeHxzUsQuarterlyRoe:
             test_paths.interim_dir / "acc_std_qtr.parquet"
         )
         write_empty_ibes_inputs(test_paths.raw_tables_dir)
-        announcement_dates(test_paths)
+        build_announcement_dates(test_paths)
 
     def test_dedup_screens_and_sort(self, test_paths):
         self._write(

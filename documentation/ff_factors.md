@@ -18,16 +18,17 @@ code follows and where they differ from Fama and French.
 ## Structure
 
 One code path serves every country. The functions appear in build order in
-aux_functions.py: the firm panel and its weights, the annual characteristics,
-the breakpoints, the portfolio assignments, the momentum signal and the factor
-returns, then `gen_ff_data`. The universe and weight rules that differ between the US and other
-countries are row columns set in `load_ff_universe`; the CRSP-only rules (the DFF
-BE and the early-link rule in `link_accounting_to_securities`, the permco unit in
+aux_functions.py, the order `gen_ff_data` runs them: the universe and the firm
+panel, the annual characteristics, the breakpoints and portfolio assignments (the
+June sorts, then the momentum signal and sort), the return data with its weights,
+and the factor returns, then `gen_ff_data`. The universe and weight rules that differ between the US and other
+countries are row columns set in `load_factor_universe`; the CRSP-only rules (the
+early-link rule in `link_accounting_to_securities`, the DFF BE and the permco unit in
 `compute_ff_annual_characteristics`) sit in those functions. Each
 characteristic is built once, in `compute_ff_annual_characteristics`, for the
 June sorts; the sample screens decide only which stocks enter a sort.
 `gen_ff_data` reads the announcement dates of the fiscal reports
-(interim/announcement_dates.parquet), so `announcement_dates` must run before it,
+(interim/announcement_dates.parquet), so `build_announcement_dates` must run before it,
 as it does in main.py.
 
 ## Rules
@@ -47,7 +48,7 @@ as it does in main.py.
   CRSP's delisting return (-30% where a bad delisting has none).
 - **Weights, every country:** buy-and-hold from June, as Fama and French hold
   the portfolios from July to June. A security's weight is its end-of-June ME grown
-  by its total return since then (`add_ff_buy_and_hold_weights`), so dividends
+  by its total return since then (`build_ff_return_data`), so dividends
   are reinvested in the stock; UMD, re-sorted every period, weights by ME at t-1.
   Each portfolio return rescales the weights of the stocks with a return to sum
   to one.
@@ -75,7 +76,7 @@ as it does in main.py.
   library state no such rule.
 - **Fiscal records, every country:** JKP's annual records, Global over North
   America at the same datadate, the latest per calendar year with a BE, OP or
-  INV (`select_ff_fiscal_records`). A US CRSP security reaches its record through
+  INV (`select_fiscal_records`). A US CRSP security reaches its record through
   the gvkey JKP attaches to it in world_msf, on its June row, or, when that
   gvkey has no record, on its row in the fiscal year-end month, with an
   early-link rule for the June 1963-66 formations (`link_accounting_to_securities`). For a US
@@ -88,7 +89,7 @@ as it does in main.py.
   not used that year, as if it were missing: the stock takes the latest record
   of fiscal year t-1 that was public by then (after a change of fiscal year-end,
   the earlier record of the year), and otherwise gets no BE, OP or INV that year
-  (`drop_late_reports`). The announcement is the earliest date in announcement_dates
+  (`add_known_at_june`). The announcement is the earliest date in announcement_dates
   (Compustat's rdq or IBES's announcement date, any periodicity) for the gvkey's
   period ending in the fiscal year-end month, after that month-end
   (`_report_announcements`). A date more than `ANNOUNCEMENT_MAX_LAG_MONTHS` (12)

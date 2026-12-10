@@ -253,8 +253,9 @@ ROLLING_DAILY_SPECS: list[tuple[str, int, list[str]]] = [
 # FF factor pipeline (gen_ff_data)
 # ============================================================================
 
-# ISO-3 code for the United States; load_ff_universe uses it to keep the US out of
-# the main-sample branch, which covers the other countries.
+# ISO-3 code for the United States. The factor builders keep only the CRSP rows of US
+# securities (load_factor_universe) and give a US security, from CRSP or not, French's
+# fiscal-record timing (link_accounting_to_securities).
 US_EXCNTRY = "USA"
 
 # Minimums of the factor builders: min firms per (excntry, formation date) for
@@ -267,20 +268,19 @@ FACTOR_MIN_STOCKS_PF = 3
 FF_JUNE_SORTS = ["bm", "op", "inv"]
 
 # UMD signal window, in periods before the holding period t: the signal compounds the
-# returns from t-250 to t-21 (daily, trading days) and t-12 to t-2 (monthly). The daily
-# constants are the offsets of the opening price and the last return; the monthly ones
-# are one less (compute_ff_momentum_signal adds 1).
+# returns from t-250 to t-21 (daily, trading days) and t-12 to t-2 (monthly). Each
+# constant is the offset of the opening price (LOOKBACK) or of the last return (SKIP).
 FF_UMD_DAILY_SKIP = 21
 FF_UMD_DAILY_LOOKBACK = 251
-FF_UMD_MONTHLY_LOOKBACK = 12
-FF_UMD_MONTHLY_SKIP = 1
+FF_UMD_MONTHLY_LOOKBACK = 13
+FF_UMD_MONTHLY_SKIP = 2
 
 # UMD minimum rows a stock needs in its momentum window (monthly t-12..t-2, daily
 # t-250..t-21), instead of a row in every period; a trading halt shows up as missing rows.
 FF_UMD_MIN_MONTHS = 6
 FF_UMD_MIN_DAYS = 115
 
-# US NYSE breakpoint-pool screens of the FF builder (load_ff_universe), chosen to match
+# US NYSE breakpoint-pool screens of the FF builder (load_factor_universe), chosen to match
 # French's NYSE ME breakpoints (ME_Breakpoints.csv); French documents none of them. A class
 # leaves the pool on a date when its NAICS starts with one of FF_US_BP_EXCLUDE_NAICS (5259
 # pooled funds and trusts; 523910 miscellaneous intermediation, most SPACs) or its SIC is in
