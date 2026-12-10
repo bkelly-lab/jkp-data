@@ -11678,7 +11678,7 @@ def compute_announcement_returns(paths: DataPaths) -> None:
            without CRSP data has both rules: it keeps its US-rule (Compustat) abr,
            and where that is missing and the announcement in force under the ex-US
            rule (IBES) is of a Compustat Global report (acc_std_ann or acc_std_qtr),
-           takes the ex-US-rule abr.
+           takes the ex-US-rule abr (global_filer_fallback).
         2) abr of an announcement: the sum of ret - mkt_vw (market_returns_daily) over the
            days ABR_WINDOW around it on its country's calendar (_abr_calendar; an
            announcement on a day off takes the day before), from world_dsf returns at most
@@ -11816,18 +11816,15 @@ def compute_announcement_returns(paths: DataPaths) -> None:
     month = pl.col("eom").dt.year() * 12 + pl.col("eom").dt.month()
     period = pl.col("datadate").dt.year() * 12 + pl.col("datadate").dt.month()
     unit = ["id", "us_rule"]
+    us_rule = pl.col("us_rule")
     carried = ["datadate", "max_age", "abr", "global_filer"]
-    months = pl.scan_parquet(interim / "world_msf.parquet").select(
-        "id", "eom", us=pl.col("excntry") == US_EXCNTRY, crsp=pl.col("source_crsp") == 1
-    )
     in_force = (
-        pl.concat(
-            [
-                months.filter("us").with_columns(us_rule=pl.lit(True)),
-                months.filter(~pl.col("crsp")).with_columns(us_rule=pl.lit(False)),
-            ]
-        )
-        .select(*unit, "us", "eom")
+        pl.scan_parquet(interim / "world_msf.parquet")
+        .select("id", "eom", us=pl.col("excntry") == US_EXCNTRY, crsp=pl.col("source_crsp") == 1)
+        # the US rule for every US security, the ex-US rule for every one without
+        # CRSP data
+        .join(pl.LazyFrame({"us_rule": [True, False]}), how="cross")
+        .filter(pl.when(us_rule).then("us").otherwise(~pl.col("crsp")))
         .join(
             announcements.join(abr, on=["id", "rdq"])
             .sort(*unit, "eom", "datadate", "rdq")
@@ -11835,33 +11832,29 @@ def compute_announcement_returns(paths: DataPaths) -> None:
             .agg(pl.col(carried).last())
             # a later announcement of an earlier fiscal period does not replace one
             .filter(
-                (pl.col("datadate") > pl.col("datadate").cum_max().shift(1).over(unit)).fill_null(
-                    True
-                )
+                (
+                    pl.col("datadate")
+                    > pl.col("datadate").cum_max().shift(1).over(unit, order_by="eom")
+                ).fill_null(True)
             ),
             on=[*unit, "eom"],
             how="left",
         )
         .sort(*unit, "eom")
-        .with_columns(pl.col(carried).forward_fill().over(unit))
+        .with_columns(pl.col(carried).forward_fill().over(unit, order_by="eom"))
         # none once the next month is too long after the period end
         .filter(month + 1 - period <= pl.col("max_age"))
     )
-    # a US security without CRSP data keeps its US-rule abr; where that is missing and
-    # the announcement in force under the ex-US rule is of a Compustat Global report
-    # (a firm filing outside North America), it takes the ex-US-rule abr. CRSP
-    # securities take only the US rule
-    ex_us = in_force.filter(~pl.col("us_rule") & (~pl.col("us") | pl.col("global_filer")))
     (
-        in_force.filter("us_rule")
-        .select("id", "eom", "abr")
-        .join(
-            ex_us.select("id", "eom", abr_ex_us="abr"),
-            on=["id", "eom"],
-            how="full",
-            coalesce=True,
+        in_force.group_by("id", "eom")
+        .agg(
+            pl.col("us", "crsp").first(),
+            abr_us=pl.col("abr").filter(us_rule).first(),
+            abr_ex_us=pl.col("abr").filter(~us_rule).first(),
+            global_filer=pl.col("global_filer").filter(~us_rule).first(),
         )
-        .select("id", "eom", abr=pl.coalesce("abr", "abr_ex_us"))
+        .select("id", "eom", abr=global_filer_fallback("abr_us", "abr_ex_us", 1))
+        .filter(pl.col("abr").is_not_null())
         .sort("id", "eom")
         .sink_parquet(interim / "announcement_return.parquet")
     )
@@ -11981,7 +11974,7 @@ def is_financial() -> pl.Expr:
     )
 
 
-def global_filer_fallback(us_value: str, ex_us_value: str) -> pl.Expr:
+def global_filer_fallback(us_value: str, ex_us_value: str, scale: float) -> pl.Expr:
     """
     Description:
         A security-month's value when a characteristic has a US and an ex-US rule.
@@ -11989,8 +11982,9 @@ def global_filer_fallback(us_value: str, ex_us_value: str) -> pl.Expr:
         security without CRSP data (crsp false: an ADR or over-the-counter line)
         whose firm's report in force under the ex-US rule is from Compustat Global
         (global_filer: the firm files outside North America) takes the ex-US value
-        divided by QTR_TO_ANNUAL_SCALE, to the US quarterly scale. Every other
-        security takes the ex-US value.
+        divided by scale (HXZ's Roe: QTR_TO_ANNUAL_SCALE, to the US quarterly scale;
+        1 for a value on the same scale under both rules). Every other security
+        takes the ex-US value.
     Steps:
         1) pl.when(us): coalesce(us_value, the scaled fallback); otherwise ex_us_value.
     Output:
@@ -12002,9 +11996,7 @@ def global_filer_fallback(us_value: str, ex_us_value: str) -> pl.Expr:
         .then(
             pl.coalesce(
                 us_value,
-                pl.when(fallback).then(
-                    safe_div(ex_us_value, pl.lit(QTR_TO_ANNUAL_SCALE), "fallback")
-                ),
+                pl.when(fallback).then(safe_div(ex_us_value, pl.lit(scale), "fallback")),
             )
         )
         .otherwise(ex_us_value)
@@ -12409,7 +12401,7 @@ def compute_hxz_roe_by_month(
         .select(
             "id",
             "eom",
-            roe=global_filer_fallback("roe_us", "roe_row"),
+            roe=global_filer_fallback("roe_us", "roe_row", QTR_TO_ANNUAL_SCALE),
         )
         .pipe(
             _hxz_us_class_fill,
