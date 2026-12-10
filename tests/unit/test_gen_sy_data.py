@@ -705,7 +705,17 @@ def _roa_inputs(
     paths: DataPaths, rows: pl.DataFrame, quarterly: list[tuple] = (), annual: list[tuple] = ()
 ) -> None:
     """quarterly: (gvkey, datadate, niq_at_qitem); annual: (gvkey, datadate, ni_atl1)."""
-    _windows_inputs(paths, [(g, e, c) for _, g, c, e in rows.iter_rows() if g is not None])
+    _windows_inputs(paths, [(g, e, c) for _, g, c, e, *_ in rows.iter_rows() if g is not None])
+    # world_msf with the security ids, for load_security_gvkeys.
+    _write(
+        paths,
+        "world_msf.parquet",
+        rows.with_columns(
+            common=pl.lit(1),
+            exch_main=pl.lit(1),
+            source_crsp=pl.col("source_crsp") if "source_crsp" in rows.columns else pl.lit(0),
+        ),
+    )
     _write(
         paths,
         "qchars_world.parquet",
@@ -741,7 +751,7 @@ def _roa_inputs(
 def _roa(paths: DataPaths, rows: pl.DataFrame) -> dict[tuple[int, date], float]:
     if "source_crsp" not in rows.columns:
         rows = rows.with_columns(source_crsp=pl.lit(0))
-    out = compute_sy_roa(paths, rows, compute_sy_us_quarterly_roa(paths, rows)).collect()
+    out = compute_sy_roa(paths, rows, compute_sy_us_quarterly_roa(paths)).collect()
     assert out.select("id", "eom").is_unique().all(), "duplicate (id, eom)"
     return {(i, e): r for i, e, r in out.iter_rows()}
 
@@ -1031,7 +1041,7 @@ class TestComputeSyAnnouncedAnomalies:
                 schema={"id": pl.Int64, "eom": T, "ROA": pl.Float64}
             ),
         )
-        monkeypatch.setattr(af, "compute_sy_us_quarterly_roa", lambda paths, security_months: None)
+        monkeypatch.setattr(af, "compute_sy_us_quarterly_roa", lambda paths: None)
         # Both securities carry G1 in June, each with 12 months of history; only id 1
         # carried it in the period-end month (id 2 carried G2 before June).
         months = (
@@ -1051,6 +1061,11 @@ class TestComputeSyAnnouncedAnomalies:
                 "main_sample": pl.Boolean,
             },
             orient="row",
-        ).lazy()
-        out = compute_sy_announced_anomalies(test_paths, universe)
+        )
+        _write(
+            test_paths,
+            "world_msf.parquet",
+            universe.select("id", "gvkey", "excntry", "eom", "source_crsp"),
+        )
+        out = compute_sy_announced_anomalies(test_paths, universe.lazy())
         assert out.filter(pl.col("DISTRESS").is_not_null()).select("id", "eom").rows() == [(1, jun)]
