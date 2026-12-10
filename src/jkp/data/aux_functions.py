@@ -10816,7 +10816,7 @@ def add_ff_buy_and_hold_weights(holdings: pl.LazyFrame | pl.DataFrame) -> pl.Dat
 def build_ff_daily_holdings(
     paths: DataPaths,
     monthly_return_data: pl.DataFrame,
-    weight: Literal["grown", "prior_day_me"] = "grown",
+    weight: Literal["grown", "prior_day_me", "month"] = "grown",
 ) -> pl.DataFrame:
     """
     Description:
@@ -10830,6 +10830,9 @@ def build_ff_daily_holdings(
           previous trading day (world_dsf me); on the month's first trading day,
           or before the holding has a daily ME that month, the monthly weight. A
           day without a positive ME keeps the last one.
+        - "month" (Stambaugh and Yuan): the monthly weight on every day of the
+          month, so the daily portfolio returns need not compound to the monthly
+          ones.
         The returns are the security's world_dsf rows, whatever its daily
         flags: the monthly holdings already decide what is held, and a US class kept
         on its previous month's flags (in_sample_at_period_start_or_end) earns its
@@ -10850,8 +10853,8 @@ def build_ff_daily_holdings(
         4) The held rows on each trading day of their month, with that return (0
            when missing).
         5) w = the monthly weight x the month's cumulative (1 + ret) up to the
-           previous trading day ("grown"), or the last daily ME before the day,
-           else the monthly weight ("prior_day_me").
+           previous trading day ("grown"), the last daily ME before the day, else
+           the monthly weight ("prior_day_me"), or the monthly weight ("month").
     Output:
         Eager [excntry, id, sec, date, ret, w].
     """
@@ -10901,6 +10904,8 @@ def build_ff_daily_holdings(
     w = (
         pl.col("w_month") * (1.0 + pl.col("ret")).cum_prod().shift(1).over(**over).fill_null(1.0)
         if weight == "grown"
+        else pl.col("w_month")
+        if weight == "month"
         else pl.when(pl.col("me") > 0)
         .then(pl.col("me"))
         .forward_fill()
@@ -15800,15 +15805,14 @@ def build_sy_daily_holdings(
 ) -> pl.LazyFrame:
     """
     Description:
-        The daily rows of the SY portfolios, as the DHS factors build them: each stock a
-        month's sort holds is held on every trading day of its country that month
-        (build_ff_daily_holdings), weighted by its mktcap grown by its daily returns since
-        the start of the month, so the daily portfolio returns compound to the monthly
-        ones. A day without a return earns 0.
+        The daily rows of the SY portfolios: each stock a month's sort holds is held on
+        every trading day of its country that month (build_ff_daily_holdings), weighted by
+        its mktcap (ME at the end of the previous month) on every day, as Stambaugh and
+        Yuan's daily factors. A day without a return earns 0.
     Steps:
         1) Monthly holdings: the stocks with a portfolio in some leg, with the panel's
            sample return and mktcap.
-        2) build_ff_daily_holdings with grown weights.
+        2) build_ff_daily_holdings with the monthly weight on every day.
     Output:
         Lazy [id, eom, date, ret, w]. Inputs: assignments from assign_sy_portfolios; panel
         from build_sy_panel.
@@ -15821,7 +15825,7 @@ def build_sy_daily_holdings(
         .select("excntry", "id", "ret", sec="id", date="eom", w="mktcap")
     )
     return (
-        build_ff_daily_holdings(paths, holdings, "grown")
+        build_ff_daily_holdings(paths, holdings, "month")
         .lazy()
         .select("id", "date", "ret", "w", eom=pl.col("date").dt.month_end())
     )
@@ -15921,8 +15925,7 @@ def gen_sy_data(
            (assign_sy_portfolios).
         4) Factor returns (compute_sy_factor_returns), monthly on the panel's sample
            returns weighted by mktcap, and daily on the daily holdings of each month's
-           sort (build_sy_daily_holdings), weighted by mktcap grown by the stock's daily
-           returns since the start of the month.
+           sort (build_sy_daily_holdings), weighted by mktcap on every day of the month.
     Output:
         scores_path [id, eom, mispricing_mgmt, mispricing_perf]; monthly_factors_path
         [excntry, eom, smb_sy, mgmt_sy, perf_sy]; daily_factors_path the same by date.

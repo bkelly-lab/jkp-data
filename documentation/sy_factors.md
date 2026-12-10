@@ -248,13 +248,14 @@ aux_functions.py:
   the period, and a period needs all three factors. For the US this is SY's rule
   of dropping the month when any portfolio is thin, so one rule serves every
   country.
-- **Daily factors:** as the DHS and Fama-French factors, each stock a month's
-  sort holds is held on every trading day of its country that month (JKP's
-  daily market-return calendar), weighted by its ME at the end of the previous
-  month grown by its daily returns since the start of the month. A day without a
-  return earns 0 and a return on a non-trading date is moved to the next trading
-  day, so the daily portfolio returns compound to the monthly ones. A portfolio
-  on a day needs the same minimum number of stocks as in the month.
+- **Daily factors:** each stock a month's sort holds is held on every trading
+  day of its country that month (JKP's daily market-return calendar), weighted
+  by its ME at the end of the previous month on every day, as Stambaugh and Yuan
+  weight their daily factors (the Fama-French and DHS factors instead grow the
+  weight by the stock's daily returns). A day without a return earns 0 and a
+  return on a non-trading date is moved to the next trading day. With a fixed
+  weight, the daily portfolio returns need not compound to the monthly ones. A
+  portfolio on a day needs the same minimum number of stocks as in the month.
 - **Scored rows:** anomalies and scores are computed for every stock-month
   that can carry them, not only those in the ranking sample, so that the
   published characteristics cover stocks the factors exclude (in the US, a
