@@ -133,6 +133,8 @@ def _panel(rows: list[tuple], months: list[date]) -> pl.DataFrame:
                 "TLMTA": 0.5,
                 "CASHMTA": 0.1,
                 "MB": mb,
+                "datadate": date(1999, 12, 31),
+                "stale": False,
             }
             for g, us, base, nimta, mb in rows
             for m in months
@@ -197,7 +199,10 @@ class TestScore:
         return pl.DataFrame(
             {
                 "gvkey": [str(i) for i in range(total)],
+                "id": list(range(total)),
                 "us_rule": False,
+                "datadate": date(1999, 12, 31),
+                "stale": False,
                 "own_rule": [i < n for i in range(total)],
                 "excntry": "DEU",
                 "eom": _eom(2000, 1),
@@ -209,7 +214,7 @@ class TestScore:
         n = 40
         out = af._distress_score(self._inputs(n)).sort("gvkey")
         top = out.filter(pl.col("gvkey") == str(n - 1))["distress"].item()
-        # quantile_disc(0.95) of 0..39 is 37 (polars SQL); PRICE is not winsorized.
+        # The equiprobable 0.95 quantile of 0..39 is 37; PRICE is not winsorized.
         hi = 37.0
         wins = sum(DISTRESS_BETAS[c] for c in DISTRESS_BETAS if c not in ("intercept", "PRICE"))
         expected = DISTRESS_BETAS["intercept"] + wins * hi + DISTRESS_BETAS["PRICE"] * (n - 1)

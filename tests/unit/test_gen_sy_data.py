@@ -75,7 +75,7 @@ def _pct(
         ]
     )
     panel = pl.DataFrame({"id": ids, "date": [EOM] * n, "ranked": sample})
-    out = compute_sy_percentiles(panel, anomalies)
+    out = compute_sy_percentiles(panel, anomalies).collect()
     return dict(zip(out["id"], out["pct"], strict=True))
 
 
@@ -89,7 +89,7 @@ class TestPercentiles:
 
     def test_dtype_and_columns(self) -> None:
         anomalies = _anomalies([{"id": i, "excntry": XX, "eom": EOM, "NOA": i} for i in range(10)])
-        out = compute_sy_percentiles(_panel(list(range(10)), EOM), anomalies)
+        out = compute_sy_percentiles(_panel(list(range(10)), EOM), anomalies).collect()
         assert out.columns == ["id", "excntry", "eom", "anomaly", "pct"]
         assert out.schema["pct"].is_integer()
 
@@ -117,7 +117,7 @@ class TestPercentiles:
         panel = pl.DataFrame(
             {"id": list(range(1, 12)), "date": [EOM] * 11, "ranked": [True] * 10 + [False]}
         )
-        out = compute_sy_percentiles(panel, _anomalies(sample_rows + extra))
+        out = compute_sy_percentiles(panel, _anomalies(sample_rows + extra)).collect()
         pct = dict(zip(out["id"], out["pct"], strict=True))
         assert pct[11] == 1  # below every sample value
         assert pct[12] == 51  # five sample values below it
@@ -147,7 +147,7 @@ class TestPercentiles:
             for i, v in enumerate(range(base, base + n), start=1 if c == "AAA" else 101)
         ]
         panel = _panel([r["id"] for r in rows], EOM)
-        out = compute_sy_percentiles(panel, _anomalies(rows))
+        out = compute_sy_percentiles(panel, _anomalies(rows)).collect()
         by_country = out.group_by("excntry").agg(pl.col("pct").sort())
         pcts = {r["excntry"]: r["pct"] for r in by_country.iter_rows(named=True)}
         assert pcts["AAA"] == pcts["BBB"]

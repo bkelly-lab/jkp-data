@@ -7161,24 +7161,16 @@ def _distress_sigma(dsf: pl.LazyFrame) -> pl.LazyFrame:
         .group_by("id", "eom")
         .agg(sum_sq_ret=(pl.col("ret") ** 2).sum(), n_days=pl.col("ret").is_not_null().sum())
     )
-    window = (
-        pl.concat(
-            monthly.with_columns(pl.col("eom").dt.offset_by(f"{k}mo").dt.month_end())
-            for k in (1, 2, 3)
-        )
-        .group_by("id", "eom")
-        .agg(pl.col("sum_sq_ret").sum(), pl.col("n_days").sum())
-    )
-    return (
-        monthly.select("id", "eom")
-        .join(window, on=["id", "eom"], how="left")
-        .select(
-            "id",
-            "eom",
-            SIGMA=safe_div(
-                DISTRESS_DAYS_PER_YEAR * pl.col("sum_sq_ret"), pl.col("n_days"), "SIGMA"
-            ).sqrt(),
-        )
+    window = {
+        c: pl.col(c).rolling_sum_by("eom", "3mo", closed="left").over("id")
+        for c in ["sum_sq_ret", "n_days"]
+    }
+    return monthly.select(
+        "id",
+        "eom",
+        SIGMA=safe_div(
+            DISTRESS_DAYS_PER_YEAR * window["sum_sq_ret"], window["n_days"], "SIGMA"
+        ).sqrt(),
     )
 
 
@@ -7215,9 +7207,15 @@ def _report_windows_by_rule(
         reports.filter(pl.any_horizontal(pl.col(value_cols).is_not_null()))
         .join(pl.LazyFrame({"us_rule": [True, False]}), how="cross")
         .filter(~pl.col("us_rule") | (pl.col("quarterly") & (pl.col("source") == "NA")))
-        .sort("gvkey", "us_rule", "datadate", "quarterly", "public_date", "source")
-        .unique(["gvkey", "us_rule", "datadate", "quarterly"], keep="first", maintain_order=True)
-        .sort("gvkey", "us_rule", "datadate", "quarterly", descending=[False, False, False, True])
+        .sort(
+            "gvkey",
+            "us_rule",
+            "datadate",
+            "quarterly",
+            "public_date",
+            "source",
+            descending=[False, False, False, True, False, False],
+        )
         .unique(["gvkey", "us_rule", "datadate"], keep="first", maintain_order=True)
         .with_columns(fye=pl.col("datadate").dt.month_end())
         .join(rdq, on=["gvkey", "datadate"], how="left", maintain_order="left")
@@ -7235,39 +7233,20 @@ def _report_windows_by_rule(
     )
 
 
-def _distress_cross_section_mean(inputs: pl.DataFrame, value: str) -> pl.DataFrame:
+def _distress_cross_section_mean(value: str) -> pl.Expr:
     """
     Description:
         The cross-sectional mean of a distress input per country and month, over each
         firm's own-rule row, where at least DISTRESS_MIN_STOCKS stocks have it.
     Steps:
         1) Mean and count of `value` per (excntry, eom) over own_rule rows with a value;
-           keep months with DISTRESS_MIN_STOCKS or more.
+           null where the count is below DISTRESS_MIN_STOCKS.
     Output:
-        Eager [excntry, eom, {value}_cs_mean].
+        A Float64 expression.
     """
-    return (
-        inputs.filter(pl.col("own_rule") & pl.col(value).is_not_null())
-        .group_by("excntry", "eom")
-        .agg(pl.col(value).mean().alias(f"{value}_cs_mean"), n_stocks=pl.len())
-        .filter(pl.col("n_stocks") >= DISTRESS_MIN_STOCKS)
-        .drop("n_stocks")
-    )
-
-
-def _distress_fill_cross_section_mean(inputs: pl.DataFrame, value: str) -> pl.DataFrame:
-    """
-    Description:
-        A missing distress input takes its country-month cross-sectional mean.
-    Steps:
-        1) Join _distress_cross_section_mean; coalesce.
-    Output:
-        inputs with `value` filled.
-    """
-    return (
-        inputs.join(_distress_cross_section_mean(inputs, value), on=["excntry", "eom"], how="left")
-        .with_columns(pl.coalesce(value, f"{value}_cs_mean").alias(value))
-        .drop(f"{value}_cs_mean")
+    own = pl.col(value).filter("own_rule")
+    return pl.when(own.count().over("excntry", "eom") >= DISTRESS_MIN_STOCKS).then(
+        own.mean().over("excntry", "eom")
     )
 
 
@@ -7309,12 +7288,14 @@ def _distress_inputs(panel: pl.DataFrame, sigma: pl.DataFrame) -> pl.DataFrame:
         3) MB, TLMTA and CASHMTA from the previous row, null after a gap of
            DISTRESS_LAG_MAX_GAP_MONTHS or more.
     Output:
-        Eager [gvkey, us_rule, own_rule, excntry, eom, NIMTAAVG, TLMTA, EXRETAVG, SIGMA,
-        RSIZE, CASHMTA, MB, PRICE].
+        Eager [gvkey, us_rule, own_rule, excntry, eom, id, datadate, stale, NIMTAAVG, TLMTA,
+        EXRETAVG, SIGMA, RSIZE, CASHMTA, MB, PRICE]; id is the market security, datadate
+        and stale the report's.
     """
-    panel = panel.join(sigma.with_columns(has_daily=pl.lit(True)), on=["id", "eom"], how="left")
-    panel = _distress_fill_cross_section_mean(
-        _distress_fill_cross_section_mean(panel, "NIMTA"), "EXRET"
+    panel = panel.join(
+        sigma.with_columns(has_daily=pl.lit(True)), on=["id", "eom"], how="left"
+    ).with_columns(
+        pl.coalesce(c, _distress_cross_section_mean(c)).alias(c) for c in ["NIMTA", "EXRET"]
     )
     nimta_avg_scale = (1 - DISTRESS_DECAY**3) / (1 - DISTRESS_DECAY**12)
     exret_avg_scale = (1 - DISTRESS_DECAY) / (1 - DISTRESS_DECAY**12)
@@ -7323,12 +7304,13 @@ def _distress_inputs(panel: pl.DataFrame, sigma: pl.DataFrame) -> pl.DataFrame:
         pl.col("eom") < previous_eom.dt.offset_by(f"{DISTRESS_LAG_MAX_GAP_MONTHS}mo").dt.month_end()
     )
     return (
-        panel.join(_distress_cross_section_mean(panel, "SIGMA"), on=["excntry", "eom"], how="left")
-        .sort("gvkey", "us_rule", "eom")
+        panel.sort("gvkey", "us_rule", "eom")
         .with_columns(
             NIMTAAVG=_distress_decayed_average("NIMTA", [0, 3, 6, 9], nimta_avg_scale),
             EXRETAVG=_distress_decayed_average("EXRET", list(range(12)), exret_avg_scale),
-            SIGMA=pl.when(pl.col("has_daily")).then(pl.coalesce("SIGMA", "SIGMA_cs_mean")),
+            SIGMA=pl.when(pl.col("has_daily")).then(
+                pl.coalesce("SIGMA", _distress_cross_section_mean("SIGMA"))
+            ),
             **{
                 c: pl.when(recent).then(pl.col(c).shift(1).over("gvkey", "us_rule", order_by="eom"))
                 for c in ["MB", "TLMTA", "CASHMTA"]
@@ -7340,6 +7322,9 @@ def _distress_inputs(panel: pl.DataFrame, sigma: pl.DataFrame) -> pl.DataFrame:
             "own_rule",
             "excntry",
             "eom",
+            "id",
+            "datadate",
+            "stale",
             "NIMTAAVG",
             "TLMTA",
             "EXRETAVG",
@@ -7358,50 +7343,44 @@ def _distress_score(inputs: pl.DataFrame) -> pl.DataFrame:
         Winsorize and score the distress inputs (_distress_inputs).
     Steps:
         1) Per (excntry, eom), the DISTRESS_WINSOR percentiles of every input except PRICE
-           over the firms' own-rule rows (QUANTILE_DISC, as in Stambaugh and Yuan's code); a
+           over the firms' own-rule rows (the equiprobable quantile, SQL's QUANTILE_DISC as in
+           Stambaugh and Yuan's code); a
            bound needs DISTRESS_MIN_STOCKS values of that input. (country_breakpoints counts
            pool rows, not each input's non-null values, so it cannot give these bounds.)
         2) Clip each input to its bounds; keep rows with every input and every bound.
         3) distress = DISTRESS_BETAS["intercept"] + sum of DISTRESS_BETAS[input] * input.
     Output:
-        Eager [gvkey, us_rule, eom, distress].
+        Eager [gvkey, us_rule, eom, id, datadate, stale, distress].
     """
     winsorized = ["NIMTAAVG", "TLMTA", "EXRETAVG", "SIGMA", "RSIZE", "CASHMTA", "MB"]
-    lo, hi = DISTRESS_WINSOR
-    bounds = (
-        pl.SQLContext(src=inputs.lazy())
-        .execute(
-            "SELECT excntry, eom, "
-            + ", ".join(
-                f"quantile_disc({c}, {lo}) AS {c}_lo, quantile_disc({c}, {hi}) AS {c}_hi, "
-                f"count({c}) AS {c}_n"
-                for c in winsorized
-            )
-            + " FROM src WHERE own_rule GROUP BY excntry, eom"
+    by = ["excntry", "eom"]
+
+    own = {c: pl.col(c).filter("own_rule") for c in winsorized}
+    bounds = {
+        f"{c}_{b}": pl.when(own[c].count().over(by) >= DISTRESS_MIN_STOCKS).then(
+            own[c].quantile(q, "equiprobable").over(by)
         )
-        .collect()
-        .with_columns(
-            pl.when(pl.col(f"{c}_n") >= DISTRESS_MIN_STOCKS)
-            .then(pl.col(f"{c}_{b}"))
-            .alias(f"{c}_{b}")
-            for c in winsorized
-            for b in ("lo", "hi")
-        )
-    )
-    complete = pl.all_horizontal(
-        [pl.col(c).is_not_null() for c in [*winsorized, "PRICE"]]
-        + [pl.col(f"{c}_{b}").is_not_null() for c in winsorized for b in ("lo", "hi")]
-    )
+        for c in winsorized
+        for b, q in zip(("lo", "hi"), DISTRESS_WINSOR, strict=True)
+    }
     return (
-        inputs.join(bounds, on=["excntry", "eom"], how="left")
-        .filter(complete)
-        .with_columns(pl.col(c).clip(pl.col(f"{c}_lo"), pl.col(f"{c}_hi")) for c in winsorized)
+        inputs.with_columns(**bounds)
+        .filter(pl.all_horizontal(pl.col([*winsorized, "PRICE", *bounds]).is_not_null()))
         .select(
             "gvkey",
             "us_rule",
             "eom",
+            "id",
+            "datadate",
+            "stale",
             distress=pl.lit(DISTRESS_BETAS["intercept"])
-            + pl.sum_horizontal([DISTRESS_BETAS[c] * pl.col(c) for c in [*winsorized, "PRICE"]]),
+            + pl.sum_horizontal(
+                [
+                    DISTRESS_BETAS[c] * pl.col(c).clip(pl.col(f"{c}_lo"), pl.col(f"{c}_hi"))
+                    for c in winsorized
+                ]
+                + [DISTRESS_BETAS["PRICE"] * pl.col("PRICE")]
+            ),
         )
     )
 
@@ -7479,20 +7458,15 @@ def compute_distress(paths: DataPaths) -> None:
     report_cols = ["distress", "distress_datadate", "distress_market_id"]
     score_by_rule = (
         _distress_score(_distress_inputs(market, sigma))
-        .join(
-            market.select(
-                "gvkey",
-                "us_rule",
-                "eom",
-                "stale",
-                distress_datadate="datadate",
-                distress_market_id="id",
-            ),
-            on=["gvkey", "us_rule", "eom"],
-            how="left",
-        )
         .filter(~pl.col("stale").fill_null(False))
-        .select("gvkey", "us_rule", "eom", *report_cols)
+        .select(
+            "gvkey",
+            "us_rule",
+            "eom",
+            "distress",
+            distress_datadate="datadate",
+            distress_market_id="id",
+        )
         .lazy()
     )
     global_filer = market.filter(~pl.col("us_rule")).select(
@@ -15333,7 +15307,10 @@ def compute_sy_annual_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
            us_items_reported; ASSET_GROWTH, INVASSET, NOA, STOCK_ISSUE linked_year_before;
            OSCORE act_lct_reported and linked_year_before. Other securities keep JKP's
            values.
-        4) Per security-month and anomaly, the value of the latest report (ties: lowest gvkey).
+        4) Per security-month and anomaly, the value of the latest report with one whose
+           window holds the month (ties: lowest gvkey): a backward as-of join from the month
+           to the reports' first sorting month, the report's months running to SY_LAG_M + 12
+           after its fiscal year-end.
     Output:
         Eager [id, eom, ACCRUAL_ADJ, ASSET_GROWTH, GP_ADJ, INVASSET, NOA, OSCORE,
         STOCK_ISSUE], one row per security-month of the universe frame (in or out of SY's
@@ -15376,41 +15353,40 @@ def compute_sy_annual_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
         "OSCORE": pl.col("act_lct_reported") & pl.col("linked_year_before"),
         "STOCK_ISSUE": pl.col("linked_year_before"),
     }
-    values = (
+    reports = (
         select_sy_annual_reports(paths)
         .join(linked_year_before, on=["gvkey", "fye"], how="left")
-        .with_columns(
-            pl.col("linked_year_before").fill_null(False),
-            months_after_fye=pl.int_ranges(SY_LAG_M + 1, SY_LAG_M + 13),
-        )
-        .explode("months_after_fye")
-        .with_columns(
-            eom=pl.col("datadate")
-            .dt.offset_by(pl.format("{}mo", pl.col("months_after_fye")))
-            .dt.month_end()
-        )
+        .with_columns(pl.col("linked_year_before").fill_null(False))
         .join(security_gvkeys, left_on=["gvkey", period_end], right_on=["gvkey", "eom"])
-        .with_columns(
-            pl.when(~(pl.col("us") & pl.col("crsp")).fill_null(False) | us_screen[a])
-            .then(pl.col(a))
-            .alias(a)
-            for a in annual
-        )
-        .group_by("id", "eom")
-        .agg(
-            pl.col(a)
-            .sort_by("datadate", "gvkey", descending=[True, False], nulls_last=True)
-            .drop_nulls()
-            .first()
-            for a in annual
+        .select(
+            "id",
+            "gvkey",
+            "datadate",
+            pl.col("datadate").dt.offset_by(f"{SY_LAG_M + 1}mo").dt.month_end().alias("start"),
+            pl.col("datadate").dt.offset_by(f"{SY_LAG_M + 12}mo").dt.month_end().alias("end"),
+            *(
+                pl.when(~(pl.col("us") & pl.col("crsp")).fill_null(False) | us_screen[a])
+                .then(pl.col(a))
+                .alias(a)
+                for a in annual
+            ),
         )
     )
-    return (
-        universe.select("id", "eom")
-        .join(values, on=["id", "eom"], how="left")
-        .filter(pl.any_horizontal(pl.exclude("id", "eom").is_not_null()))
-        .collect()
-    )
+    months = universe.select("id", "eom").sort("eom")
+    for a in annual:
+        latest = (
+            reports.filter(pl.col(a).is_not_null())
+            .sort("id", "start", "datadate", "gvkey", descending=[False, False, True, False])
+            .unique(["id", "start"], keep="first", maintain_order=True)
+            .select("id", "start", "end", a)
+            .sort("start")
+        )
+        months = months.join_asof(
+            latest, left_on="eom", right_on="start", by="id", strategy="backward"
+        ).select(
+            pl.exclude("start", "end", a), pl.when(pl.col("eom") <= pl.col("end")).then(a).alias(a)
+        )
+    return months.filter(pl.any_horizontal(pl.exclude("id", "eom").is_not_null())).collect()
 
 
 def compute_sy_market_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.DataFrame:
@@ -15442,14 +15418,8 @@ def compute_sy_market_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
             "id",
             source_eom="eom",
             full_momentum_window=(
-                (
-                    pl.col("eom").shift(SY_MOM_RETURNS).over("id", order_by="eom")
-                    == pl.col("eom").dt.offset_by(f"-{SY_MOM_RETURNS}mo").dt.month_end()
-                )
-                & (
-                    has_ret.rolling_sum(SY_MOM_RETURNS).shift(1).over("id", order_by="eom")
-                    == SY_MOM_RETURNS
-                )
+                has_ret.rolling_sum_by("eom", f"{SY_MOM_RETURNS}mo", closed="left").over("id")
+                == SY_MOM_RETURNS
             ).fill_null(False),
             momentum="ret_12_1",
             composite_issue=-pl.col("eqnpo_12m"),
@@ -15789,7 +15759,7 @@ def compute_sy_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.DataFra
     )
 
 
-def compute_sy_percentiles(panel: pl.DataFrame, anomalies: pl.DataFrame) -> pl.DataFrame:
+def compute_sy_percentiles(panel: pl.DataFrame, anomalies: pl.DataFrame) -> pl.LazyFrame:
     """
     Description:
         Percentile (1 to 100) of every anomaly value within its country-month, from the 99
@@ -15804,13 +15774,14 @@ def compute_sy_percentiles(panel: pl.DataFrame, anomalies: pl.DataFrame) -> pl.D
         1) Long frame of the non-null anomaly values [id, excntry, eom, *SY_ANOMALIES],
            sign-flipped for positive anomalies, with the panel's ranked flag (the ranking
            sample; false where the security-month is not in the panel).
-        2) Per (excntry, eom, anomaly): n sample values and, per distinct sample value, the
-           cumulative count of sample values at or below it.
+        2) Per (excntry, eom, anomaly): n sample values; keep groups with n >= SY_MIN_STKS_US
+           (US) or SY_MIN_STKS_EXUS (ex US). Per distinct sample value, the cumulative count
+           of sample values at or below it.
         3) As-of join each value to the largest sample value at or below it (c, 0 if none).
-        4) pct = 1 + min(99, 100 * c // n) where n >= SY_MIN_STKS_US (US) or
-           SY_MIN_STKS_EXUS (ex US); null otherwise.
+        4) pct = 1 + min(99, 100 * c // n).
     Output:
-        [id, excntry, eom, anomaly, pct] (pct an integer, nulls dropped).
+        Lazy [id, excntry, eom, anomaly, pct] (pct an integer; anomaly an Enum of
+        SY_ANOMALIES).
     """
     group = ["excntry", "eom", "anomaly"]
     min_stks = (
@@ -15821,21 +15792,22 @@ def compute_sy_percentiles(panel: pl.DataFrame, anomalies: pl.DataFrame) -> pl.D
         .unpivot(SY_ANOMALIES, index=["id", "excntry", "eom"], variable_name="anomaly")
         .filter(pl.col("value").is_not_null())
         .with_columns(
+            pl.col("anomaly").cast(pl.Enum(SY_ANOMALIES)),
             value=pl.when(pl.col("anomaly").is_in(SY_POSITIVE_ANOMALIES))
             .then(-pl.col("value"))
-            .otherwise(pl.col("value"))
+            .otherwise(pl.col("value")),
         )
         .join(panel.lazy().select("id", "ranked", eom="date"), on=["id", "eom"], how="left")
         .with_columns(pl.col("ranked").fill_null(False))
+        .with_columns(n=pl.col("ranked").sum().over(group))
+        .filter(pl.col("n") >= min_stks)
     )
     cum_counts = (
         values.filter(pl.col("ranked"))
         .group_by(*group, "value")
         .agg(n_at=pl.len())
         .with_columns(n_le=pl.col("n_at").cum_sum().over(group, order_by="value"))
-        .with_columns(n=pl.col("n_at").sum().over(group))
     )
-    sizes = cum_counts.group_by(group).agg(pl.col("n").first())
     return (
         values.sort("value")
         .join_asof(
@@ -15845,8 +15817,6 @@ def compute_sy_percentiles(panel: pl.DataFrame, anomalies: pl.DataFrame) -> pl.D
             strategy="backward",
             check_sortedness=False,
         )
-        .join(sizes, on=group, how="inner")
-        .filter(pl.col("n") >= min_stks)
         .select(
             "id",
             "excntry",
@@ -15854,7 +15824,6 @@ def compute_sy_percentiles(panel: pl.DataFrame, anomalies: pl.DataFrame) -> pl.D
             "anomaly",
             pct=1 + pl.min_horizontal(99, (100 * pl.col("n_le").fill_null(0)) // pl.col("n")),
         )
-        .collect()
     )
 
 
@@ -15871,8 +15840,8 @@ def compute_sy_scores(panel: pl.DataFrame, anomalies: pl.DataFrame) -> pl.DataFr
         1) Anomalies (compute_sy_anomalies, dated by the month whose return they sort)
            dated one month earlier; percentiles (compute_sy_percentiles) among the panel's
            ranked stocks.
-        2) Per security-month and leg: sum and count of percentiles; score = sum / count
-           where count >= SY_MIN_ANOMALIES.
+        2) Per security-month and leg: the mean of the leg's percentiles where it has
+           SY_MIN_ANOMALIES or more.
     Output:
         [id, excntry, eom, mispricing_mgmt, mispricing_perf], one row per security-month
         with a score.
@@ -15888,19 +15857,14 @@ def compute_sy_scores(panel: pl.DataFrame, anomalies: pl.DataFrame) -> pl.DataFr
             panel,
             anomalies.with_columns(pl.col("eom").dt.offset_by("-1mo").dt.month_end()),
         )
-        .lazy()
-        .group_by(*keys, leg.alias("leg"))
-        .agg(pct_sum=pl.col("pct").sum().cast(pl.Float64), n=pl.len())
-        .filter(pl.col("n") >= SY_MIN_ANOMALIES)
         .group_by(keys)
         .agg(
-            safe_div(
-                pl.col("pct_sum").filter(pl.col("leg") == name).first(),
-                pl.col("n").filter(pl.col("leg") == name).first(),
-                name,
-            )
+            pl.when((leg == name).sum() >= SY_MIN_ANOMALIES)
+            .then(pl.col("pct").filter(leg == name).mean())
+            .alias(name)
             for name in ("mispricing_mgmt", "mispricing_perf")
         )
+        .filter(pl.any_horizontal(pl.col("mispricing_mgmt", "mispricing_perf").is_not_null()))
         .sort("id", "eom")
         .collect()
     )
