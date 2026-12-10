@@ -58,7 +58,7 @@ def _anomalies(rows: list[dict]) -> pl.DataFrame:
 
 
 def _panel(ids: list[int], eom: date, sample: bool = True) -> pl.DataFrame:
-    return pl.DataFrame({"id": ids, "eom": [eom] * len(ids), "ranked": [sample] * len(ids)})
+    return pl.DataFrame({"id": ids, "date": [eom] * len(ids), "ranked": [sample] * len(ids)})
 
 
 def _pct(
@@ -74,7 +74,7 @@ def _pct(
             for i, v in zip(ids, values, strict=True)
         ]
     )
-    panel = pl.DataFrame({"id": ids, "eom": [EOM] * n, "ranked": sample})
+    panel = pl.DataFrame({"id": ids, "date": [EOM] * n, "ranked": sample})
     out = compute_sy_percentiles(panel, anomalies)
     return dict(zip(out["id"], out["pct"], strict=True))
 
@@ -115,7 +115,7 @@ class TestPercentiles:
             {"id": 13, "excntry": XX, "eom": EOM, "NOA": 99.0},  # not in panel
         ]
         panel = pl.DataFrame(
-            {"id": list(range(1, 12)), "eom": [EOM] * 11, "ranked": [True] * 10 + [False]}
+            {"id": list(range(1, 12)), "date": [EOM] * 11, "ranked": [True] * 10 + [False]}
         )
         out = compute_sy_percentiles(panel, _anomalies(sample_rows + extra))
         pct = dict(zip(out["id"], out["pct"], strict=True))
@@ -188,7 +188,7 @@ class TestScores:
             | {"NOA": 5.0, "INVASSET": 5.0, "DISTRESS": 5.0, "OSCORE": 5.0}
         )
         # Anomalies sort EOM's returns, so they are ranked among the rank sample of PREV.
-        panel = pl.DataFrame({"id": list(range(1, 11)), "eom": [PREV] * 10, "ranked": [True] * 10})
+        panel = pl.DataFrame({"id": list(range(1, 11)), "date": [PREV] * 10, "ranked": [True] * 10})
         return panel, _anomalies(rows)
 
     def test_leg_means_and_minimum_anomalies(self) -> None:
@@ -230,7 +230,7 @@ def _scores(rows: list[tuple]) -> tuple[pl.DataFrame, pl.DataFrame]:
     panel = pl.DataFrame(
         {
             "id": [r[0] for r in rows],
-            "eom": [EOM] * len(rows),
+            "date": [EOM] * len(rows),
             "held": [r[6] for r in rows],
             "me_lag1": [float(r[4]) for r in rows],
             "nyse_lag1": [r[5] for r in rows],
@@ -257,7 +257,7 @@ class TestAssignPortfolios:
         assert smb["id"].to_list() == [4, 5, 6, 7]
         assert smb["port_var"].to_list() == [2] * 4
         assert smb["port_size"].to_list() == [1, 2, 2, 2]
-        assert out.columns == ["id", "excntry", "eom", "leg", "port_size", "port_var"]
+        assert out.columns == ["id", "excntry", "date", "leg", "port_size", "port_var"]
 
     def test_exus_size_median_uses_small_large_and_mega_caps(self) -> None:
         # me_lag1 10 * id; ids 1-4 were micro caps, so the pool is me_lag1 50..100 and its
@@ -324,15 +324,15 @@ def _legs(
             next_id += 1
     df = pl.DataFrame(
         rows,
-        schema=["id", "excntry", "eom", "me_lag1", "leg", "port_size", "port_var", "ret"],
+        schema=["id", "excntry", "date", "me_lag1", "leg", "port_size", "port_var", "ret"],
         orient="row",
     )
-    return df.drop("ret", "me_lag1"), df.select("id", "eom", "ret", w="me_lag1")
+    return df.drop("ret", "me_lag1"), df.select("id", "date", "ret", w="me_lag1")
 
 
 def _return_data(assignments: pl.DataFrame, returns: pl.DataFrame) -> pl.DataFrame:
     """build_sy_return_data on a panel whose sample rows are the returns rows."""
-    panel = returns.select("id", "eom", "ret", me_lag1="w", held=pl.lit(True))
+    panel = returns.select("id", "date", "ret", me_lag1="w", held=pl.lit(True))
     return build_sy_return_data(assignments, panel)
 
 
@@ -441,7 +441,7 @@ class TestBuildPanel:
                 orient="row",
             )
             .lazy()
-            .with_columns(nyse=pl.lit(False))
+            .with_columns(nyse=pl.lit(False), us=pl.col("excntry") == "USA")
         )
 
     def test_lags_need_the_previous_calendar_month(self) -> None:
@@ -459,7 +459,7 @@ class TestBuildPanel:
                 (1, "USA", apr, 0.01, 300.0, 8.0, None, True),
             ]
         )
-        out = build_sy_panel(u).sort("eom")
+        out = build_sy_panel(u).sort("date")
         # Jan has no earlier universe month; Feb lags Jan (price 10 > 5); Mar is outside the
         # universe; Apr's previous universe month is Feb, not March, so it has no lags.
         assert out["me_lag1"].to_list() == [None, 100.0, None, None]
@@ -476,7 +476,7 @@ class TestBuildPanel:
                 (2, "USA", feb, 0.0, 100.0, 5.01, None, True),
             ]
         )
-        out = build_sy_panel(u).filter(pl.col("eom") == feb).sort("id")
+        out = build_sy_panel(u).filter(pl.col("date") == feb).sort("id")
         assert out["held"].to_list() == [False, True]
 
     def test_exus_screens_nano_caps_and_needs_positive_return_and_cap(self) -> None:
@@ -493,7 +493,7 @@ class TestBuildPanel:
                 (4, XX, feb, None, 100.0, 1.0, "small", True),  # no return
             ]
         )
-        out = build_sy_panel(u).filter(pl.col("eom") == feb).sort("id")
+        out = build_sy_panel(u).filter(pl.col("date") == feb).sort("id")
         assert out["held"].to_list() == [False, True, False, False]
         assert out["size_grp_lag1"].to_list() == ["nano", "small", "small", "small"]
 
@@ -922,7 +922,8 @@ def _msf_universe(paths: DataPaths) -> pl.LazyFrame:
         "gvkey",
         "eom",
         ret=pl.when(pl.col("ret_lag_dif") == 1).then("ret"),
-        us_crsp=(pl.col("excntry") == USA) & (pl.col("source_crsp") == 1),
+        us=pl.col("excntry") == USA,
+        crsp=pl.col("source_crsp") == 1,
     )
 
 

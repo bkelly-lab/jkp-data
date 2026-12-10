@@ -7104,7 +7104,7 @@ def _distress_market_inputs(msf: pl.LazyFrame, sp500: pl.LazyFrame) -> pl.LazyFr
            $ thousands, me in $ millions), PRICE = log(min(prc, DISTRESS_PRICE_CAP)), all in USD.
         4) Lag the three one month; null when the previous row is not the previous month.
     Output:
-        LazyFrame [gvkey, id, excntry, eom, EXRET, RSIZE, PRICE].
+        Lazy [gvkey, id, excntry, eom, EXRET, RSIZE, PRICE].
     """
     lagged = ["EXRET", "RSIZE", "PRICE"]
     sp500_monthly = sp500.select(
@@ -7112,7 +7112,6 @@ def _distress_market_inputs(msf: pl.LazyFrame, sp500: pl.LazyFrame) -> pl.LazyFr
         sprtrn=pl.col("sprtrn").cast(pl.Float64, strict=False),
         totval=pl.col("totval").cast(pl.Float64, strict=False),
     )
-    lag_ok = year_month("eom") - year_month("eom").shift(1).over("gvkey", order_by="eom") == 1
     return (
         msf.filter(
             pl.col("gvkey").is_not_null()
@@ -7133,10 +7132,7 @@ def _distress_market_inputs(msf: pl.LazyFrame, sp500: pl.LazyFrame) -> pl.LazyFr
             RSIZE=safe_div(pl.col("me") * 1000, pl.col("totval"), "RSIZE").log(),
             PRICE=pl.col("prc").clip(upper_bound=DISTRESS_PRICE_CAP).log(),
         )
-        .with_columns(
-            pl.when(lag_ok).then(pl.col(c).shift(1).over("gvkey", order_by="eom")).alias(c)
-            for c in lagged
-        )
+        .with_columns(previous_month_value(c, "gvkey", "eom").alias(c) for c in lagged)
         .select("gvkey", "id", "excntry", "eom", *lagged)
     )
 
@@ -7153,7 +7149,7 @@ def _distress_sigma(dsf: pl.LazyFrame) -> pl.LazyFrame:
            SIGMA = sqrt(DISTRESS_DAYS_PER_YEAR * sum / count), null without returns in the
            window.
     Output:
-        LazyFrame [id, eom, SIGMA], one row per (id, eom) with daily data.
+        Lazy [id, eom, SIGMA], one row per (id, eom) with daily data.
     """
     monthly = (
         dsf.filter(
@@ -7206,7 +7202,7 @@ def _report_windows_by_rule(
         3) The months each report is in force per firm and rule, and stale
            (report_windows, by gvkey and us_rule).
     Output:
-        LazyFrame [gvkey, us_rule, datadate, eom, source, *value_cols, stale]; datadate and
+        Lazy [gvkey, us_rule, datadate, eom, source, *value_cols, stale]; datadate and
         source (Compustat "NA" or "GLOBAL") are those of the report in force.
     """
     rdq = (
@@ -7217,8 +7213,7 @@ def _report_windows_by_rule(
     )
     return report_windows(
         reports.filter(pl.any_horizontal(pl.col(value_cols).is_not_null()))
-        .with_columns(us_rule=pl.lit([True, False]))
-        .explode("us_rule")
+        .join(pl.LazyFrame({"us_rule": [True, False]}), how="cross")
         .filter(~pl.col("us_rule") | (pl.col("quarterly") & (pl.col("source") == "NA")))
         .sort("gvkey", "us_rule", "datadate", "quarterly", "public_date", "source")
         .unique(["gvkey", "us_rule", "datadate", "quarterly"], keep="first", maintain_order=True)
@@ -7249,7 +7244,7 @@ def _distress_cross_section_mean(inputs: pl.DataFrame, value: str) -> pl.DataFra
         1) Mean and count of `value` per (excntry, eom) over own_rule rows with a value;
            keep months with DISTRESS_MIN_STOCKS or more.
     Output:
-        DataFrame [excntry, eom, {value}_cs_mean].
+        Eager [excntry, eom, {value}_cs_mean].
     """
     return (
         inputs.filter(pl.col("own_rule") & pl.col(value).is_not_null())
@@ -7315,7 +7310,7 @@ def _distress_inputs(panel: pl.DataFrame, sigma: pl.DataFrame) -> pl.DataFrame:
         3) MB, TLMTA and CASHMTA from the previous row, null after a gap of
            DISTRESS_LAG_MAX_GAP_MONTHS or more.
     Output:
-        DataFrame [gvkey, us_rule, own_rule, excntry, eom, NIMTAAVG, TLMTA, EXRETAVG, SIGMA,
+        Eager [gvkey, us_rule, own_rule, excntry, eom, NIMTAAVG, TLMTA, EXRETAVG, SIGMA,
         RSIZE, CASHMTA, MB, PRICE].
     """
     panel = panel.join(sigma.with_columns(has_daily=pl.lit(True)), on=["id", "eom"], how="left")
@@ -7369,7 +7364,7 @@ def _distress_score(inputs: pl.DataFrame) -> pl.DataFrame:
         2) Clip each input to its bounds; keep rows with every input and every bound.
         3) distress = DISTRESS_BETAS["intercept"] + sum of DISTRESS_BETAS[input] * input.
     Output:
-        DataFrame [gvkey, us_rule, eom, distress].
+        Eager [gvkey, us_rule, eom, distress].
     """
     winsorized = ["NIMTAAVG", "TLMTA", "EXRETAVG", "SIGMA", "RSIZE", "CASHMTA", "MB"]
     lo, hi = DISTRESS_WINSOR
@@ -7458,11 +7453,13 @@ def compute_distress(paths: DataPaths) -> None:
     msf = pl.scan_parquet(paths.interim_dir / "world_msf.parquet").filter(
         pl.col("gvkey").is_not_null()
     )
-    is_us = (pl.col("excntry") == US_EXCNTRY).fill_null(False)
+    us = (pl.col("excntry") == US_EXCNTRY).fill_null(False)
     gvkey = pl.col("gvkey").cast(pl.Utf8)
-    firm_rules = pl.concat(
-        [msf.select(gvkey, us_rule=is_us), msf.select(gvkey, us_rule=pl.lit(False))]
-    ).unique()
+    firm_rules = (
+        _expand_to_rules(load_security_gvkeys(paths).filter(pl.col("gvkey").is_not_null()))
+        .select("gvkey", "us_rule")
+        .unique()
+    )
     acc = _report_windows_by_rule(paths, reports, list(names.values()))
     market = (
         _distress_market_inputs(
@@ -7470,7 +7467,7 @@ def compute_distress(paths: DataPaths) -> None:
         )
         .with_columns(pl.col("gvkey").cast(pl.Utf8))
         .join(firm_rules, on="gvkey")
-        .with_columns(own_rule=pl.col("us_rule") == is_us)
+        .with_columns(own_rule=pl.col("us_rule") == us)
         .join(acc, on=["gvkey", "us_rule", "eom"], how="left")
         .collect()
     )
@@ -7503,7 +7500,7 @@ def compute_distress(paths: DataPaths) -> None:
     )
     has_us_score = pl.col("us") & pl.col("distress").is_not_null()
     (
-        msf.select("id", "eom", gvkey, us=is_us, crsp=pl.col("source_crsp") == 1)
+        msf.select("id", "eom", gvkey, us=us, crsp=pl.col("source_crsp") == 1)
         .join(global_filer.lazy(), on=["gvkey", "eom"], how="left")
         .join(score_by_rule.filter("us_rule").drop("us_rule"), on=["gvkey", "eom"], how="left")
         .join(
@@ -15143,15 +15140,15 @@ def load_sy_universe(paths: DataPaths) -> pl.LazyFrame:
         from SY_EXUS_START.
     Steps:
         1) World rows, the load_factor_universe rows of the month joined on (sec, eom).
-        2) sy_univ per row from is_us; nyse is a US NYSE listing; us_crsp, a US
-           security with CRSP data, the securities SY's US screens apply to; main_sample,
+        2) sy_univ per row from us (excntry USA); crsp, a CRSP row (with us, the
+           securities SY's US screens apply to); nyse, a US NYSE listing; main_sample,
            JKP's main sample; scored, a row that can carry anomaly values and scores (US:
            price, return and positive ME; elsewhere from SY_EXUS_START, with a country).
     Output:
-        Lazy [id, gvkey, excntry, eom, size_grp, source_crsp, ret, me, prc, us_crsp,
+        Lazy [id, gvkey, excntry, eom, size_grp, source_crsp, ret, me, prc, us, crsp,
         sy_univ, main_sample, scored, nyse].
     """
-    is_us = pl.col("excntry") == US_EXCNTRY
+    us = pl.col("excntry") == US_EXCNTRY
     factor_universe = load_factor_universe(paths, "monthly").select(
         "active_rw", id="sec", eom="date", in_ff=pl.lit(True)
     )
@@ -15173,10 +15170,11 @@ def load_sy_universe(paths: DataPaths) -> pl.LazyFrame:
             ret=pl.when(pl.col("ret_lag_dif") == 1).then(pl.col("ret")).cast(pl.Float64),
             me=pl.col("me").cast(pl.Float64),
             prc=pl.col("prc").cast(pl.Float64).abs(),
-            us_crsp=(is_us & (pl.col("source_crsp") == 1)).fill_null(False),
+            us=us.fill_null(False),
+            crsp=(pl.col("source_crsp") == 1).fill_null(False),
             sy_univ=(
                 in_ff
-                & pl.when(is_us)
+                & pl.when(us)
                 .then(pl.col("active_rw") & has_price_ret_me)
                 .otherwise(pl.col("eom") >= SY_EXUS_START)
             ).fill_null(False),
@@ -15186,11 +15184,11 @@ def load_sy_universe(paths: DataPaths) -> pl.LazyFrame:
                 & (pl.col("obs_main") == 1)
                 & (pl.col("exch_main") == 1)
             ).fill_null(False),
-            scored=pl.when(is_us)
+            scored=pl.when(us)
             .then(has_price_ret_me)
             .otherwise((pl.col("eom") >= SY_EXUS_START) & pl.col("excntry").is_not_null())
             .fill_null(False),
-            nyse=(is_us & (pl.col("primaryexch") == "N")).fill_null(False),
+            nyse=(us & (pl.col("primaryexch") == "N")).fill_null(False),
         )
     )
 
@@ -15201,44 +15199,36 @@ def build_sy_panel(universe: pl.LazyFrame) -> pl.DataFrame:
         The monthly panel SY rank and sort on: each universe month carries the security's
         ME (me_lag1), absolute price, size group and NYSE listing of the previous calendar
         month when the security was in the universe then (null after a gap), and two
-        sample flags. held, the stocks the portfolios of month eom hold: a universe month
+        sample flags, keyed on date (the universe's eom). held, the stocks the portfolios
+        of month date hold: a universe month
         with a return and a positive me_lag1 whose previous universe month had a price
         above $5 (US) or was not a nano cap (elsewhere). ranked, the stocks the
-        percentiles of a score dated eom are ranked among, known at the end of eom: a
+        percentiles of a score dated date are ranked among, known at its end: a
         universe month with a positive ME and a price, the price above $5 (US) or the
         stock not a nano cap (elsewhere), all in that month.
     Steps:
-        1) Lags within (id, sy_univ), in eom order, kept when the previous row is the
-           previous calendar month; null outside the universe.
+        1) Lags within (id, sy_univ) (previous_month_value); null outside the universe.
         2) held and ranked.
     Output:
-        The universe columns plus me_lag1, prc_lag1, size_grp_lag1, nyse_lag1, held and
-        ranked.
+        Eager: the universe columns, eom renamed date, plus me_lag1, prc_lag1,
+        size_grp_lag1, nyse_lag1, held and ranked.
     """
     by = ["id", "sy_univ"]
-    lag_ok = pl.col("sy_univ") & (
-        pl.col("eom").shift(1).over(by, order_by="eom")
-        == pl.col("eom").dt.offset_by("-1mo").dt.month_end()
-    )
-    is_us = pl.col("excntry") == US_EXCNTRY
     passes_screen_lag1 = (
-        pl.when(is_us)
+        pl.when("us")
         .then(pl.col("prc_lag1") > SY_US_MIN_PRC)
         .otherwise(pl.col("size_grp_lag1") != SY_EXUS_EXCLUDED_SIZE_GRP)
     )
     passes_screen = (
-        pl.when(is_us)
+        pl.when("us")
         .then(pl.col("prc") > SY_US_MIN_PRC)
         .otherwise(pl.col("size_grp") != SY_EXUS_EXCLUDED_SIZE_GRP)
     )
     return (
-        universe.with_columns(
-            me_lag1=pl.when(lag_ok).then(pl.col("me").shift(1).over(by, order_by="eom")),
-            prc_lag1=pl.when(lag_ok).then(pl.col("prc").shift(1).over(by, order_by="eom")),
-            size_grp_lag1=pl.when(lag_ok).then(
-                pl.col("size_grp").shift(1).over(by, order_by="eom")
-            ),
-            nyse_lag1=pl.when(lag_ok).then(pl.col("nyse").shift(1).over(by, order_by="eom")),
+        universe.rename({"eom": "date"})
+        .with_columns(
+            pl.when("sy_univ").then(previous_month_value(c, by)).alias(f"{c}_lag1")
+            for c in ("me", "prc", "size_grp", "nyse")
         )
         .with_columns(
             held=(
@@ -15269,26 +15259,26 @@ def select_sy_annual_reports(paths: DataPaths) -> pl.LazyFrame:
            if it holds in any of its currencies; false without an acc_std_ann row.
         2) The first public_date's values per report, with fye, its fiscal year-end month.
     Output:
-        LazyFrame [gvkey, datadate, *SY_ANNUAL_JKP_CHAR, fye, us_items_reported,
+        Lazy [gvkey, datadate, *SY_ANNUAL_JKP_CHAR, fye, us_items_reported,
         act_lct_reported].
     """
     items = ["act", "che", "lct", "dlc", "txp"]
     by = ["gvkey", "curcd"]
     us_screens = (
         pl.scan_parquet(paths.interim_dir / "acc_std_ann.parquet")
-        .sort("gvkey", "curcd", "datadate")
         .select(
             pl.col("gvkey").cast(pl.Utf8),
             "datadate",
             us_items_reported=pl.col("source").is_not_null()
             & pl.all_horizontal(
                 *[
-                    pl.col(c).is_not_null() & pl.col(c).shift(12).over(by).is_not_null()
+                    pl.col(c).is_not_null()
+                    & pl.col(c).shift(12).over(by, order_by="datadate").is_not_null()
                     for c in items
                 ],
                 pl.col("dp").is_not_null(),
                 pl.col("at") > 0,
-                pl.col("at").shift(12).over(by) > 0,
+                pl.col("at").shift(12).over(by, order_by="datadate") > 0,
             ),
             act_lct_reported=pl.col("act").is_not_null() & pl.col("lct").is_not_null(),
         )
@@ -15330,21 +15320,24 @@ def compute_sy_annual_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
            values.
         4) Per security-month and anomaly, the value of the latest report (ties: lowest gvkey).
     Output:
-        DataFrame [id, eom, ACCRUAL_ADJ, ASSET_GROWTH, GP_ADJ, INVASSET, NOA, OSCORE,
+        Eager [id, eom, ACCRUAL_ADJ, ASSET_GROWTH, GP_ADJ, INVASSET, NOA, OSCORE,
         STOCK_ISSUE], one row per security-month of the universe frame (in or out of SY's
         universe) with at least one value.
     """
     annual = list(SY_ANNUAL_JKP_CHAR)
+    period_end = pl.col("datadate").dt.month_end()
     security_gvkeys = (
         load_security_gvkeys(paths)
         .filter(pl.col("gvkey").is_not_null())
-        .select("id", "eom", "gvkey", us_crsp=(pl.col("us") & pl.col("crsp")).fill_null(False))
+        .select("id", "eom", "gvkey", "us", "crsp")
     )
-    crsp_security_gvkeys = security_gvkeys.filter("us_crsp").select("gvkey", "id", fye="eom")
+    crsp_security_gvkeys = security_gvkeys.filter(pl.col("us") & pl.col("crsp")).select(
+        "gvkey", "id", fye="eom"
+    )
     reported_months = (
         pl.scan_parquet(paths.interim_dir / "acc_std_ann.parquet")
         .filter(pl.col("source").is_not_null())
-        .select(pl.col("gvkey").cast(pl.Utf8), fye=pl.col("datadate").dt.month_end())
+        .select(pl.col("gvkey").cast(pl.Utf8), fye=period_end)
         .join(crsp_security_gvkeys, on=["gvkey", "fye"])
         .select("id", "fye")
         .unique()
@@ -15381,9 +15374,12 @@ def compute_sy_annual_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
             .dt.offset_by(pl.format("{}mo", pl.col("months_after_fye")))
             .dt.month_end()
         )
-        .join(security_gvkeys, left_on=["gvkey", "fye"], right_on=["gvkey", "eom"])
+        .join(security_gvkeys, left_on=["gvkey", period_end], right_on=["gvkey", "eom"])
         .with_columns(
-            pl.when(~pl.col("us_crsp") | us_screen[a]).then(pl.col(a)).alias(a) for a in annual
+            pl.when(~(pl.col("us") & pl.col("crsp")).fill_null(False) | us_screen[a])
+            .then(pl.col(a))
+            .alias(a)
+            for a in annual
         )
         .group_by("id", "eom")
         .agg(
@@ -15415,9 +15411,8 @@ def compute_sy_market_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
         2) Join the source month eom - 1 (MOMENTUM) and eom - 5 (COMPOSITE_ISSUE); US CRSP
            MOMENTUM needs full_momentum_window (SY).
     Output:
-        DataFrame [id, eom, MOMENTUM, COMPOSITE_ISSUE] on the universe rows.
+        Eager [id, eom, MOMENTUM, COMPOSITE_ISSUE] on the universe rows.
     """
-    month = pl.col("eom").dt.year() * 12 + pl.col("eom").dt.month()
     has_ret = pl.col("ret").is_not_null().cast(pl.Int32)
     market_chars = (
         universe.select("id", "eom", "ret")
@@ -15428,13 +15423,18 @@ def compute_sy_market_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
             on=["id", "eom"],
             how="left",
         )
-        .sort("id", "eom")
         .select(
             "id",
             source_eom="eom",
             full_momentum_window=(
-                (month.shift(SY_MOM_RETURNS).over("id") == month - SY_MOM_RETURNS)
-                & (has_ret.rolling_sum(SY_MOM_RETURNS).shift(1).over("id") == SY_MOM_RETURNS)
+                (
+                    year_month("eom").shift(SY_MOM_RETURNS).over("id", order_by="eom")
+                    == year_month("eom") - SY_MOM_RETURNS
+                )
+                & (
+                    has_ret.rolling_sum(SY_MOM_RETURNS).shift(1).over("id", order_by="eom")
+                    == SY_MOM_RETURNS
+                )
             ).fill_null(False),
             momentum="ret_12_1",
             composite_issue=-pl.col("eqnpo_12m"),
@@ -15444,7 +15444,8 @@ def compute_sy_market_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
         universe.select(
             "id",
             "eom",
-            "us_crsp",
+            "us",
+            "crsp",
             momentum_eom=pl.col("eom").dt.offset_by("-1mo").dt.month_end(),
             composite_issue_eom=pl.col("eom").dt.offset_by("-5mo").dt.month_end(),
         )
@@ -15463,7 +15464,9 @@ def compute_sy_market_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
         .select(
             "id",
             "eom",
-            MOMENTUM=pl.when(~pl.col("us_crsp") | pl.col("full_momentum_window")).then("momentum"),
+            MOMENTUM=pl.when(
+                ~(pl.col("us") & pl.col("crsp")) | pl.col("full_momentum_window")
+            ).then("momentum"),
             COMPOSITE_ISSUE="composite_issue",
         )
         .collect()
@@ -15488,7 +15491,7 @@ def compute_sy_announced_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> 
            (load_security_gvkeys).
         4) ROA: compute_sy_roa on the US quarterly ROA (compute_sy_us_quarterly_roa).
     Output:
-        DataFrame [id, eom, DISTRESS, ROA]; rows with at least one value.
+        Eager [id, eom, DISTRESS, ROA]; rows with at least one value.
     """
     security_months = universe.select(
         "id",
@@ -15503,26 +15506,30 @@ def compute_sy_announced_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> 
         .fill_null(False),
     ).collect()
     gap = year_month("eom") - year_month("eom").shift(1)
+    in_sample = ["id", "in_history_sample"]
     history_months = (
         security_months.lazy()
         .select("id", "eom", "in_history_sample")
-        .sort("id", "eom")
         .with_columns(
-            run=(gap.over("id") != 1).fill_null(True).cum_sum().over("id"),
-            run_in_sample=(gap.over("id", "in_history_sample") != 1)
+            run=(gap.over("id", order_by="eom") != 1)
             .fill_null(True)
             .cum_sum()
-            .over("id", "in_history_sample"),
+            .over("id", order_by="eom"),
+            run_in_sample=(gap.over(in_sample, order_by="eom") != 1)
+            .fill_null(True)
+            .cum_sum()
+            .over(in_sample, order_by="eom"),
         )
         .select(
             distress_market_id="id",
             eom="eom",
             history_months=pl.when("in_history_sample")
-            .then(pl.int_range(1, pl.len() + 1).over("id", "in_history_sample", "run_in_sample"))
-            .otherwise(pl.int_range(1, pl.len() + 1).over("id", "run")),
+            .then(pl.int_range(1, pl.len() + 1).over([*in_sample, "run_in_sample"], order_by="eom"))
+            .otherwise(pl.int_range(1, pl.len() + 1).over(["id", "run"], order_by="eom")),
         )
     )
     scored = security_months.lazy().filter("scored").select("id", "gvkey", "eom")
+    period_end = pl.col("datadate").dt.month_end()
     distress = (
         pl.scan_parquet(paths.interim_dir / "distress.parquet")
         .join(history_months, on=["distress_market_id", "eom"], how="left")
@@ -15531,7 +15538,7 @@ def compute_sy_announced_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> 
         .join(scored, on=["id", "eom"])
         .join(
             load_security_gvkeys(paths),
-            left_on=["id", "gvkey", pl.col("datadate").dt.month_end()],
+            left_on=["id", "gvkey", period_end],
             right_on=["id", "gvkey", "eom"],
             how="semi",
         )
@@ -15567,8 +15574,9 @@ def compute_sy_us_quarterly_roa(paths: DataPaths) -> pl.LazyFrame:
            niq_at value and total assets (nonzero) in the quarter three months before; of
            overlapping quarters the latest datadate wins.
     Output:
-        LazyFrame [id, eom, us_roa].
+        Lazy [id, eom, us_roa].
     """
+    period_end = pl.col("datadate").dt.month_end()
     us_security_gvkeys = (
         load_security_gvkeys(paths)
         .filter(pl.col("us") & pl.col("gvkey").is_not_null())
@@ -15596,7 +15604,7 @@ def compute_sy_us_quarterly_roa(paths: DataPaths) -> pl.LazyFrame:
         .select(pl.col("gvkey").cast(pl.Utf8), "datadate", "fyearq", "fqtr", "rdq")
         .join(
             us_security_gvkeys,
-            left_on=["gvkey", pl.col("datadate").dt.month_end()],
+            left_on=["gvkey", period_end],
             right_on=["gvkey", "eom"],
         )
         .sort("id", "fyearq", "fqtr", "datadate", "rdq", nulls_last=False)
@@ -15613,10 +15621,9 @@ def compute_sy_us_quarterly_roa(paths: DataPaths) -> pl.LazyFrame:
             .dt.month_end()
         )
         .filter(pl.col("start").is_not_null())
-        .sort(["id", "start", "datadate"], descending=[False, True, True])
         .with_columns(
             next_start=pl.coalesce(
-                pl.col("start").shift(1).over("id"),
+                pl.col("start").shift(-1).over("id", order_by=["start", "datadate"]),
                 # The last day of the calendar quarter after start's.
                 pl.col("start")
                 .dt.offset_by("3mo")
@@ -15633,7 +15640,7 @@ def compute_sy_us_quarterly_roa(paths: DataPaths) -> pl.LazyFrame:
         .join(niq_at_reports.drop("public_date"), on=["gvkey", "datadate"])
         .join(
             at_reported,
-            left_on=["gvkey", pl.col("datadate").dt.month_end()],
+            left_on=["gvkey", period_end],
             right_on=["gvkey", "at_lag3_eom"],
             how="semi",
         )
@@ -15674,7 +15681,7 @@ def compute_sy_roa(
            at the end of its fiscal period (load_security_gvkeys).
         2) ROA = global_filer_fallback(us_roa, ex-US roa, QTR_TO_ANNUAL_SCALE).
     Output:
-        LazyFrame [id, eom, ROA].
+        Lazy [id, eom, ROA].
     """
     reports = pl.concat(
         [
@@ -15698,6 +15705,7 @@ def compute_sy_roa(
             ),
         ]
     )
+    period_end = pl.col("datadate").dt.month_end()
     windows = (
         _report_windows_by_rule(paths, reports, ["roa"]).filter(~pl.col("us_rule")).drop("us_rule")
     )
@@ -15707,7 +15715,7 @@ def compute_sy_roa(
         .join(windows.filter(~pl.col("stale")).drop("stale", "source"), on=["gvkey", "eom"])
         .join(
             load_security_gvkeys(paths),
-            left_on=["id", "gvkey", pl.col("datadate").dt.month_end()],
+            left_on=["id", "gvkey", period_end],
             right_on=["id", "gvkey", "eom"],
             how="semi",
         )
@@ -15748,7 +15756,7 @@ def compute_sy_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.DataFra
            announcement-timed (compute_sy_announced_anomalies) anomalies, joined on (id, eom).
         2) Scored rows only, with their country.
     Output:
-        DataFrame [id, excntry, eom, *SY_ANOMALIES]; rows with at least one value.
+        Eager [id, excntry, eom, *SY_ANOMALIES]; rows with at least one value.
     """
     return (
         universe.filter("scored")
@@ -15772,12 +15780,11 @@ def compute_sy_percentiles(panel: pl.DataFrame, anomalies: pl.DataFrame) -> pl.D
         the number of sample values at or below the value, that count is
         min(99, floor(100 * c / n)), so the percentile needs no breakpoint table. Values
         outside the sample are placed into the sample's breakpoints the same way. Anomalies
-        in SY_POSITIVE_ANOMALIES are ranked on the negated value. Inputs: panel [id, eom,
-        ranked], ranked marking the ranking sample; anomalies [id, excntry, eom,
-        *SY_ANOMALIES].
+        in SY_POSITIVE_ANOMALIES are ranked on the negated value.
     Steps:
-        1) Long frame of non-null anomaly values, sign-flipped for positive anomalies, with
-           the panel's ranked flag (false where the security-month is not in the panel).
+        1) Long frame of the non-null anomaly values [id, excntry, eom, *SY_ANOMALIES],
+           sign-flipped for positive anomalies, with the panel's ranked flag (the ranking
+           sample; false where the security-month is not in the panel).
         2) Per (excntry, eom, anomaly): n sample values and, per distinct sample value, the
            cumulative count of sample values at or below it.
         3) As-of join each value to the largest sample value at or below it (c, 0 if none).
@@ -15799,15 +15806,14 @@ def compute_sy_percentiles(panel: pl.DataFrame, anomalies: pl.DataFrame) -> pl.D
             .then(-pl.col("value"))
             .otherwise(pl.col("value"))
         )
-        .join(panel.lazy().select("id", "eom", "ranked"), on=["id", "eom"], how="left")
+        .join(panel.lazy().select("id", "ranked", eom="date"), on=["id", "eom"], how="left")
         .with_columns(pl.col("ranked").fill_null(False))
     )
     cum_counts = (
         values.filter(pl.col("ranked"))
         .group_by(*group, "value")
         .agg(n_at=pl.len())
-        .sort(*group, "value")
-        .with_columns(n_le=pl.col("n_at").cum_sum().over(group))
+        .with_columns(n_le=pl.col("n_at").cum_sum().over(group, order_by="value"))
         .with_columns(n=pl.col("n_at").sum().over(group))
     )
     sizes = cum_counts.group_by(group).agg(pl.col("n").first())
@@ -15841,11 +15847,11 @@ def compute_sy_scores(panel: pl.DataFrame, anomalies: pl.DataFrame) -> pl.DataFr
         dated eom uses only information known at the end of eom (JKP's convention): the
         anomalies of the month after eom, whose inputs end at eom, ranked among the
         panel's ranked stocks of eom. assign_sy_portfolios sorts the next month's stocks on
-        it. Inputs: panel [id, eom, ranked]; anomalies [id, excntry, eom, *SY_ANOMALIES]
-        dated by the month whose return they sort.
+        it.
     Steps:
-        1) Anomalies dated one month earlier; percentiles (compute_sy_percentiles) among
-           the panel's ranked stocks.
+        1) Anomalies (compute_sy_anomalies, dated by the month whose return they sort)
+           dated one month earlier; percentiles (compute_sy_percentiles) among the panel's
+           ranked stocks.
         2) Per security-month and leg: sum and count of percentiles; score = sum / count
            where count >= SY_MIN_ANOMALIES.
     Output:
@@ -15860,7 +15866,7 @@ def compute_sy_scores(panel: pl.DataFrame, anomalies: pl.DataFrame) -> pl.DataFr
     keys = ["id", "excntry", "eom"]
     return (
         compute_sy_percentiles(
-            panel.select("id", "eom", "ranked"),
+            panel,
             anomalies.with_columns(pl.col("eom").dt.offset_by("-1mo").dt.month_end()),
         )
         .lazy()
@@ -15881,7 +15887,7 @@ def compute_sy_scores(panel: pl.DataFrame, anomalies: pl.DataFrame) -> pl.DataFr
     )
 
 
-def assign_sy_portfolios(scores: pl.DataFrame, panel: pl.DataFrame) -> pl.DataFrame:
+def assign_sy_portfolios(scores: pl.DataFrame, monthly_panel: pl.DataFrame) -> pl.DataFrame:
     """
     Description:
         SY's 2x3 sorts of the ranking sample, per leg and country-month: size split at the
@@ -15892,31 +15898,37 @@ def assign_sy_portfolios(scores: pl.DataFrame, panel: pl.DataFrame) -> pl.DataFr
         discrete quantiles (country_breakpoints, QUANTILE_DISC). A value equal to a
         breakpoint goes to the upper group (strict <), as in SY's code, where FF and HXZ
         use the lower. SMB holds the stocks neutral (port_var 2) in both legs with the
-        same size group. Inputs: scores from compute_sy_scores (dated the month before
-        eom); panel [id, eom, held, me_lag1, nyse_lag1, size_grp_lag1].
+        same size group.
     Steps:
-        1) Scores dated one month earlier on the panel's held rows, one per
+        1) Scores (compute_sy_scores) moved to the month after their eom, on the panel's
+           held rows, one per
            (security-month, leg) with a score.
         2) Breakpoints per (excntry, eom, leg); port_size and port_var.
         3) SMB rows: mgmt-neutral stocks joined to perf-neutral stocks on (id, eom,
            port_size); tagged leg "smb", stacked under the two legs.
     Output:
-        [id, excntry, eom, leg ("mgmt" | "perf" | "smb"), port_size, port_var]
+        Eager [id, excntry, date, leg ("mgmt" | "perf" | "smb"), port_size, port_var]
         (port_var 2 for "smb"; port_size null where the month has no size median).
     """
-    group = ["excntry", "eom", "leg"]
+    group = ["excntry", "date", "leg"]
     scored_stocks = (
         scores.lazy()
-        .with_columns(pl.col("eom").dt.offset_by("1mo").dt.month_end())
+        .select(
+            "id",
+            "excntry",
+            "mispricing_mgmt",
+            "mispricing_perf",
+            date=pl.col("eom").dt.offset_by("1mo").dt.month_end(),
+        )
         .join(
-            panel.lazy()
+            monthly_panel.lazy()
             .filter("held")
-            .select("id", "eom", "me_lag1", "size_grp_lag1", pl.col("nyse_lag1").fill_null(False)),
-            on=["id", "eom"],
+            .select("id", "date", "me_lag1", "size_grp_lag1", pl.col("nyse_lag1").fill_null(False)),
+            on=["id", "date"],
         )
         .unpivot(
             ["mispricing_mgmt", "mispricing_perf"],
-            index=["id", "excntry", "eom", "me_lag1", "nyse_lag1", "size_grp_lag1"],
+            index=["id", "excntry", "date", "me_lag1", "nyse_lag1", "size_grp_lag1"],
             variable_name="leg",
             value_name="score",
         )
@@ -15932,46 +15944,53 @@ def assign_sy_portfolios(scores: pl.DataFrame, panel: pl.DataFrame) -> pl.DataFr
     )
     breakpoints = country_breakpoints(
         scored_stocks,
-        [("score", SY_SCORE_LOW_Q, "score_p20"), ("score", SY_SCORE_HIGH_Q, "score_p80")],
-        group_keys=group, pool=pl.lit(True), min_stocks=1,
+        [("score", SY_SCORE_LOW_Q, "score_lo"), ("score", SY_SCORE_HIGH_Q, "score_hi")],
+        group_keys=group,
+        pool=pl.lit(True),
+        min_stocks=1,
     ).join(
         country_breakpoints(
-            scored_stocks, [("me_lag1", SY_SIZE_Q, "size_median")], group_keys=group,
-            pool=size_pool, min_stocks=1,
+            scored_stocks,
+            [("me_lag1", SY_SIZE_Q, "sizemedn")],
+            group_keys=group,
+            pool=size_pool,
+            min_stocks=1,
         ),
         on=group,
         how="left",
-    )  # fmt: skip
+    )
     assigned = scored_stocks.join(breakpoints, on=group, how="left").select(
         "id",
         "excntry",
-        "eom",
+        "date",
         "leg",
-        port_size=pl.when((pl.col("me_lag1") > 0) & (pl.col("me_lag1") < pl.col("size_median")))
+        port_size=pl.when((pl.col("me_lag1") > 0) & (pl.col("me_lag1") < pl.col("sizemedn")))
         .then(1)
-        .when(pl.col("size_median") <= pl.col("me_lag1"))
+        .when(pl.col("sizemedn") <= pl.col("me_lag1"))
         .then(2),
-        port_var=pl.when(pl.col("score") < pl.col("score_p20"))
+        port_var=pl.when(pl.col("score") < pl.col("score_lo"))
         .then(1)
-        .when(pl.col("score") < pl.col("score_p80"))
+        .when(pl.col("score") < pl.col("score_hi"))
         .then(2)
-        .when(pl.col("score_p80") <= pl.col("score"))
+        .when(pl.col("score_hi") <= pl.col("score"))
         .then(3),
     )
     neutral = assigned.filter(pl.col("port_var") == 2)
     smb = (
         neutral.filter(pl.col("leg") == "mgmt")
         .join(
-            neutral.filter(pl.col("leg") == "perf").select("id", "eom", "port_size"),
-            on=["id", "eom", "port_size"],
+            neutral.filter(pl.col("leg") == "perf").select("id", "date", "port_size"),
+            on=["id", "date", "port_size"],
             how="inner",
         )
         .with_columns(leg=pl.lit("smb"))
     )
-    return pl.concat([assigned, smb]).sort("leg", "excntry", "eom", "id").collect()
+    return pl.concat([assigned, smb]).sort("leg", "excntry", "date", "id").collect()
 
 
-def build_sy_return_data(assignments: pl.DataFrame, panel: pl.DataFrame) -> pl.DataFrame:
+def build_sy_return_data(
+    leg_assignments: pl.DataFrame, monthly_panel: pl.DataFrame
+) -> pl.DataFrame:
     """
     Description:
         The monthly holdings of the SY factors: each held stock-month of the panel in a
@@ -15981,16 +16000,17 @@ def build_sy_return_data(assignments: pl.DataFrame, panel: pl.DataFrame) -> pl.D
         (build_daily_return_data with the monthly weight on every day, as Stambaugh and
         Yuan's daily factors).
     Steps:
-        1) Per security-month, the portfolio of each leg with port_size and port_var.
-        2) Join the panel's held rows.
+        1) Per security-month, the portfolio of each leg (assign_sy_portfolios) with
+           port_size and port_var.
+        2) Join the panel's held rows (build_sy_panel).
     Output:
-        Eager [excntry, id, date, ret, w, mgmt_port, perf_port, smb_port]. Inputs:
-        assignments from assign_sy_portfolios; panel from build_sy_panel.
+        Eager [excntry, id, date, ret, w, mgmt_port, perf_port, smb_port, sec]; sec = id,
+        each security its own stock (build_daily_return_data reads it).
     """
     return (
-        assignments.lazy()
+        leg_assignments.lazy()
         .filter(pl.col("port_size").is_not_null() & pl.col("port_var").is_not_null())
-        .group_by("excntry", "id", "eom")
+        .group_by("excntry", "id", "date")
         .agg(
             pl.format("{}{}", "port_size", "port_var")
             .filter(pl.col("leg") == leg)
@@ -15999,11 +16019,19 @@ def build_sy_return_data(assignments: pl.DataFrame, panel: pl.DataFrame) -> pl.D
             for leg in ("mgmt", "perf", "smb")
         )
         .join(
-            panel.lazy().filter("held").select("id", "eom", "ret", "me_lag1"),
-            on=["id", "eom"],
+            monthly_panel.lazy().filter("held").select("id", "date", "ret", "me_lag1"),
+            on=["id", "date"],
         )
         .select(
-            "excntry", "id", "ret", "mgmt_port", "perf_port", "smb_port", date="eom", w="me_lag1"
+            "excntry",
+            "id",
+            "date",
+            "ret",
+            pl.col("me_lag1").alias("w"),
+            "mgmt_port",
+            "perf_port",
+            "smb_port",
+            sec="id",
         )
         .collect()
     )
@@ -16021,12 +16049,13 @@ def compute_sy_factor_returns(return_data: pl.DataFrame) -> pl.DataFrame:
         portfolio and then requiring every portfolio equals the reference's US rule (drop
         the month when any portfolio is thin), so one rule serves all countries.
     Steps:
-        1) VW return per (excntry, date) and portfolio of each leg, null below the minimum.
+        1) VW return per (excntry, date) and portfolio of each leg, null below the
+           minimum, from build_sy_return_data's monthly rows or their daily rows
+           (build_daily_return_data).
         2) Long-minus-short per leg where all its portfolios have a return; keep periods
            with all three factors from SY_START_FACTOR.
     Output:
-        [excntry, date, smb_sy, mgmt_sy, perf_sy], sorted by excntry and date. Input:
-        build_sy_return_data's monthly rows, or their daily rows (build_daily_return_data).
+        Eager [excntry, date, smb_sy, mgmt_sy, perf_sy], sorted by excntry and date.
     """
     ports = {
         "mgmt": [f"{s}{v}" for s in (1, 2) for v in (1, 2, 3)],
@@ -16081,21 +16110,23 @@ def gen_sy_data(
            day of the month (build_daily_return_data).
         5) Factor returns (compute_sy_factor_returns), monthly and daily.
     Output:
-        scores_path [id, eom, mispricing_mgmt, mispricing_perf]; monthly_factors_path
-        [excntry, eom, smb_sy, mgmt_sy, perf_sy]; daily_factors_path the same by date.
+        - <scores_path> [id, eom, mispricing_mgmt, mispricing_perf]
+        - <monthly_factors_path> [excntry, eom, smb_sy, mgmt_sy, perf_sy]
+        - <daily_factors_path> [excntry, date, smb_sy, mgmt_sy, perf_sy]
     """
     universe = load_sy_universe(paths)
-    panel = build_sy_panel(universe)
-    scores = compute_sy_scores(panel, compute_sy_anomalies(paths, universe))
+    monthly_panel = build_sy_panel(universe)
+    scores = compute_sy_scores(monthly_panel, compute_sy_anomalies(paths, universe))
     scores.select("id", "eom", "mispricing_mgmt", "mispricing_perf").write_parquet(scores_path)
-    return_data = build_sy_return_data(assign_sy_portfolios(scores, panel), panel)
-    del universe, panel, scores
-    compute_sy_factor_returns(return_data).rename({"date": "eom"}).write_parquet(
+    leg_assignments = assign_sy_portfolios(scores, monthly_panel)
+    monthly_return_data = build_sy_return_data(leg_assignments, monthly_panel)
+    del universe, monthly_panel, scores, leg_assignments
+    compute_sy_factor_returns(monthly_return_data).rename({"date": "eom"}).write_parquet(
         monthly_factors_path
     )
     daily_return_data = build_daily_return_data(
         paths,
-        return_data.with_columns(sec=pl.col("id")),
+        monthly_return_data,
         pl.col("w_month"),
         label_cols=("mgmt_port", "perf_port", "smb_port"),
     )
