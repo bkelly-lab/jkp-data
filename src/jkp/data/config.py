@@ -269,6 +269,10 @@ FACTOR_MIN_STOCKS_PF = 3
 FACTOR_BP_LO_Q = 0.30
 FACTOR_BP_HI_Q = 0.70
 
+# DuckDB memory cap for build_trading_day_returns. Without it DuckDB sizes itself to
+# the node's RAM rather than the Slurm job's, and is killed instead of spilling.
+TRADING_DAYS_DUCKDB_MEMORY_LIMIT = "200GB"
+
 # The June sorts of the FF builder (ff_sort_definitions keys): B/M, OP, INV.
 FF_JUNE_SORTS = ["bm", "op", "inv"]
 
