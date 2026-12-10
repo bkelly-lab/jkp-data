@@ -2275,8 +2275,10 @@ def _make_monthly_panel(
     stock_id: int = 1,
     ret_overrides: dict[int, float | None] | None = None,
 ) -> pl.DataFrame:
-    """Consecutive monthly panel for a single stock."""
-    dates = [date(2018 + (m // 12), (m % 12) + 1, 28) for m in range(months)]
+    """Consecutive month-end panel for a single stock, from January 2018."""
+    dates = [
+        date(2018 + (m + 1) // 12, (m + 1) % 12 + 1, 1) - timedelta(days=1) for m in range(months)
+    ]
     rets: list[float | None] = [base_ret] * months
     for i, v in (ret_overrides or {}).items():
         rets[i] = v
