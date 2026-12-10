@@ -9963,18 +9963,39 @@ def dimsonbeta(
 
 
 def _max_return_gap(freq: Literal["monthly", "daily"]) -> int:
-    """The longest span a good FF return covers: one month, or FF_RET_MAX_GAP_DAYS days."""
+    """
+    Description:
+        The longest span a good return covers, in ret_lag_dif units.
+    Steps:
+        1) One month monthly, FF_RET_MAX_GAP_DAYS calendar days daily.
+    Output:
+        The span as an int.
+    """
     return 1 if freq == "monthly" else FF_RET_MAX_GAP_DAYS
 
 
 def july_june_year(date: str = "date") -> pl.Expr:
-    """The July-June year a date falls in, named by the year of its July."""
+    """
+    Description:
+        The July-June year a date falls in, named by the year of its July.
+    Steps:
+        1) The date's year from July, the year before through June.
+    Output:
+        An Int32 year expression.
+    """
     year = pl.col(date).dt.year()
     return pl.when(pl.col(date).dt.month() >= 7).then(year).otherwise(year - 1)
 
 
 def year_month(date: str = "date") -> pl.Expr:
-    """A month index: year * 12 + month, so consecutive months differ by 1."""
+    """
+    Description:
+        A month index, so consecutive months differ by 1.
+    Steps:
+        1) year * 12 + month.
+    Output:
+        An Int64 expression.
+    """
     return (pl.col(date).dt.year() * 12 + pl.col(date).dt.month()).cast(pl.Int64)
 
 
@@ -11005,11 +11026,6 @@ def assign_ff_june_portfolios(
     return assign_ff_portfolios(june_characteristics, june_breakpoints, FF_JUNE_SORTS)
 
 
-def _offset_period_index(s: pl.LazyFrame, k: int, **cols: pl.Expr) -> pl.LazyFrame:
-    """Each row of s keyed at idx + k, so a join on idx reads the row k periods back."""
-    return s.select("excntry", "id", idx=pl.col("idx") + k, **cols)
-
-
 def compute_ff_momentum_filter(
     src: pl.LazyFrame, start: int, end: int, min_rows: int
 ) -> pl.LazyFrame:
@@ -11025,7 +11041,8 @@ def compute_ff_momentum_filter(
         1) Per (excntry, id): row number, cumulative log return and cumulative
            count of -100% returns, in idx order.
         2) Read the endpoint rows at idx-start and idx-end and the formation row at
-           idx-1 by index, not by row shift, because interior rows may be missing.
+           idx-1 by index, not by row shift, because interior rows may be missing: each
+           row keyed at idx + k, joined on idx, is the row k periods back.
         3) Eligibility from the conditions above.
     Output:
         [excntry, id, idx, me_lag1, pool_lag1, cum_log_start, cum_log_end, eligible_mom].
@@ -11043,9 +11060,9 @@ def compute_ff_momentum_filter(
     return (
         s.select(*by, "idx")
         .join(
-            _offset_period_index(
-                s,
-                start,
+            s.select(
+                *by,
+                idx=pl.col("idx") + start,
                 rn_start=pl.col("rn"),
                 prc_start=pl.col("has_prc"),
                 cum_log_start=pl.col("cum_log"),
@@ -11055,9 +11072,9 @@ def compute_ff_momentum_filter(
             how="left",
         )
         .join(
-            _offset_period_index(
-                s,
-                end,
+            s.select(
+                *by,
+                idx=pl.col("idx") + end,
                 rn_end=pl.col("rn"),
                 good_end=pl.col("good_ret"),
                 cum_log_end=pl.col("cum_log"),
@@ -11067,7 +11084,7 @@ def compute_ff_momentum_filter(
             how="left",
         )
         .join(
-            _offset_period_index(s, 1, me_lag1=pl.col("me"), pool_lag1=pl.col("bp_pool")),
+            s.select(*by, idx=pl.col("idx") + 1, me_lag1=pl.col("me"), pool_lag1=pl.col("bp_pool")),
             on=[*by, "idx"],
             how="left",
         )
@@ -11126,7 +11143,7 @@ def compute_ff_momentum_signal(
     if freq == "monthly":
         idx = year_month()
         src, target = src.with_columns(idx=idx), target.with_columns(idx=idx)
-        window = (FF_UMD_MONTHLY_LOOKBACK + 1, FF_UMD_MONTHLY_SKIP + 1, FF_UMD_MIN_MONTHS)
+        window = (FF_UMD_MONTHLY_LOOKBACK, FF_UMD_MONTHLY_SKIP, FF_UMD_MIN_MONTHS)
     else:
         days = (
             src.select("excntry", "date")
@@ -11223,8 +11240,16 @@ def compute_portfolio_returns(
 def _long_short_spread(
     sort: str, long: list[str], short: list[str], ignore_nulls: bool = False
 ) -> pl.Expr:
-    """Mean of the sort's `long` portfolio returns minus the mean of its `short` ones;
-    a null portfolio makes its leg null, or with ignore_nulls drops out of its mean."""
+    """
+    Description:
+        A long-short spread of one sort's portfolio returns.
+    Steps:
+        1) The mean of the sort's `long` portfolio returns minus the mean of its
+           `short` ones; a null portfolio makes its leg null, or with ignore_nulls
+           drops out of its mean.
+    Output:
+        A Float64 expression over the <sort>_<bucket> columns.
+    """
     long_mean = pl.mean_horizontal(*[f"{sort}_{b}" for b in long], ignore_nulls=ignore_nulls)
     short_mean = pl.mean_horizontal(*[f"{sort}_{b}" for b in short], ignore_nulls=ignore_nulls)
     return long_mean - short_mean

@@ -253,8 +253,9 @@ ROLLING_DAILY_SPECS: list[tuple[str, int, list[str]]] = [
 # FF factor pipeline (gen_ff_data)
 # ============================================================================
 
-# ISO-3 code for the United States; load_factor_universe uses it to keep the US out of
-# the main-sample branch, which covers the other countries.
+# ISO-3 code for the United States. The factor builders keep only the CRSP rows of US
+# securities (load_factor_universe) and give a US security, from CRSP or not, French's
+# fiscal-record timing (link_accounting_to_securities).
 US_EXCNTRY = "USA"
 
 # Minimums of the FF factor builder: min firms per (excntry,
@@ -267,13 +268,12 @@ FACTOR_MIN_STOCKS_PF = 3
 FF_JUNE_SORTS = ["bm", "op", "inv"]
 
 # UMD signal window, in periods before the holding period t: the signal compounds the
-# returns from t-250 to t-21 (daily, trading days) and t-12 to t-2 (monthly). The daily
-# constants are the offsets of the opening price and the last return; the monthly ones
-# are one less (compute_ff_momentum_signal adds 1).
+# returns from t-250 to t-21 (daily, trading days) and t-12 to t-2 (monthly). Each
+# constant is the offset of the opening price (LOOKBACK) or of the last return (SKIP).
 FF_UMD_DAILY_SKIP = 21
 FF_UMD_DAILY_LOOKBACK = 251
-FF_UMD_MONTHLY_LOOKBACK = 12
-FF_UMD_MONTHLY_SKIP = 1
+FF_UMD_MONTHLY_LOOKBACK = 13
+FF_UMD_MONTHLY_SKIP = 2
 
 # UMD minimum rows a stock needs in its momentum window (monthly t-12..t-2, daily
 # t-250..t-21), instead of a row in every period; a trading halt shows up as missing rows.
