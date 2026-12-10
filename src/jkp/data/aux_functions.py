@@ -11633,13 +11633,13 @@ def _abr_calendar(paths: DataPaths) -> pl.LazyFrame:
         3) The dates with a market return or a share above ABR_REGULAR_DAY_SHARE, numbered in
            date order.
     Output:
-        Lazy [excntry, date, day]; two days differ by the number of calendar days
+        Lazy [excntry, date, day_number]; two days differ by the number of calendar days
         between them.
     """
     traded = pl.scan_parquet(paths.interim_dir / "market_returns_daily.parquet").select(
         "excntry", "date"
     )
-    regular = (
+    weekday_trade_share = (
         pl.col("traded")
         .mean()
         .over("excntry", pl.col("date").dt.year(), pl.col("date").dt.weekday())
@@ -11650,9 +11650,9 @@ def _abr_calendar(paths: DataPaths) -> pl.LazyFrame:
         .explode("date")
         .join(traded.unique().with_columns(traded=pl.lit(True)), on=["excntry", "date"], how="left")
         .with_columns(pl.col("traded").fill_null(False))
-        .filter(pl.col("traded") | (regular > ABR_REGULAR_DAY_SHARE))
+        .filter(pl.col("traded") | (weekday_trade_share > ABR_REGULAR_DAY_SHARE))
         .sort("excntry", "date")
-        .select("excntry", "date", day=pl.int_range(pl.len()).over("excntry"))
+        .select("excntry", "date", day_number=pl.int_range(pl.len()).over("excntry"))
     )
 
 
@@ -11678,54 +11678,31 @@ def load_announcement_dates(paths: DataPaths) -> pl.LazyFrame:
     )
 
 
-@measure_time
-def compute_announcement_returns(paths: DataPaths) -> None:
+def link_announcements_to_securities(paths: DataPaths) -> pl.LazyFrame:
     """
     Description:
-        Earnings announcement return (abr) of each security-month: the security's return
-        minus its country's market return over the days around its latest earnings
-        announcement, known at the month end as every JKP characteristic, the signal of the post-earnings-announcement drift factor of
-        Daniel, Hirshleifer and Sun (2020).
+        Earnings announcements (load_announcement_dates) linked to securities, per
+        rule. US rule: Compustat rdq, for every US security; a report goes to the
+        securities that carried its gvkey at the end of its fiscal period, as the
+        authors' CCM link. Ex-US rule: IBES anndats, for every security without
+        CRSP data, linked through the gvkey in the announcement month. A security
+        keeps one announcement per fiscal period end and rule, the earliest (on the
+        same day, the shortest periodicity).
     Steps:
-        1) Announcements (build_announcement_dates): Compustat rdq for US securities, IBES
-           anndats elsewhere, each matched to the securities that carry its gvkey in
-           world_msf at the fiscal period end (Compustat, as Daniel, Hirshleifer and
-           Sun's CCM link) or in the announcement month (IBES). A date in or before
-           the month of the period end, or more than ANNOUNCEMENT_MAX_LAG_MONTHS
-           after it, counts as no date. A
-           security keeps one announcement per fiscal period end and rule, the
-           earliest (on the same day, the shortest periodicity). A US security
-           without CRSP data has both rules: it keeps its US-rule (Compustat) abr,
-           and where that is missing and the announcement in force under the ex-US
-           rule (IBES) is of a Compustat Global report (acc_std_ann or acc_std_qtr),
-           takes the ex-US-rule abr (global_filer_fallback).
-        2) abr of an announcement: the sum of ret - mkt_vw (market_returns_daily) over the
-           days ABR_WINDOW around it on its country's calendar (_abr_calendar; an
-           announcement on a day off takes the day before), from world_dsf returns at most
-           ABR_MAX_RET_LAG_DAYS days after the security's previous return, with at
-           least ABR_MIN_DAYS returns. An announcement whose window ends after its month
-           end gives no abr.
-        3) Each month t, what is known at its end: a security takes the abr of its
-           announcement of the latest fiscal period (as JKP's accounting) announced up
-           to month t, so a later announcement of an earlier period does not replace
-           it, and has none when month t + 1 is more than ABR_MAX_AGE_MONTHS (by the
-           report's periodicity) after that period end. abr of month t is the signal
-           Daniel, Hirshleifer and Sun's drift portfolio holds in month t + 1. Two
-           departures from their code: they measure the age from the latest
-           announcement up to and including the holding month, so an announcement
-           inside it keeps a stock in (look-ahead); and they carry the latest
-           announcement, of whichever period, and of two in one month one in
-           arbitrary order.
+        1) Announcements with their age limit (ABR_MAX_AGE_MONTHS by periodicity)
+           and link month.
+        2) Joined to world_msf at the link month; each rule on its securities.
+        3) global_filer: the fiscal period has a Compustat Global report
+           (acc_std_ann or acc_std_qtr).
+        4) The earliest announcement per (id, us_rule, datadate).
     Output:
-        interim/announcement_return.parquet: [id, eom, abr], one row per world_msf
-        security-month with an abr.
+        Lazy [id, excntry, us, us_rule, eom, datadate, rdq, max_age, global_filer],
+        eom the announcement month.
     """
     interim = paths.interim_dir
-    first, last = ABR_WINDOW
-    periodicity = (
+    report_periodicity = (
         pl.when(pl.col("source") == "comp_na").then(pl.lit("QTR")).otherwise("periodicity")
     )
-    # fiscal periods (gvkey, period-end month) with a Compustat Global report
     global_periods = (
         pl.concat(
             [
@@ -11741,7 +11718,7 @@ def compute_announcement_returns(paths: DataPaths) -> None:
         )
         .unique(["gvkey", "period_end"])
     )
-    announcements = (
+    return (
         load_announcement_dates(paths)
         .select(
             "source",
@@ -11749,8 +11726,7 @@ def compute_announcement_returns(paths: DataPaths) -> None:
             "datadate",
             "rdq",
             eom=pl.col("rdq").dt.month_end(),
-            max_age=periodicity.replace_strict(ABR_MAX_AGE_MONTHS, return_dtype=pl.Int64),
-            # Compustat reports link at the fiscal period end, as the authors' CCM link
+            max_age=report_periodicity.replace_strict(ABR_MAX_AGE_MONTHS, return_dtype=pl.Int64),
             link_eom=pl.when(pl.col("source") == "comp_na")
             .then(pl.col("datadate"))
             .otherwise(pl.col("rdq"))
@@ -11767,8 +11743,6 @@ def compute_announcement_returns(paths: DataPaths) -> None:
             on=["gvkey", "link_eom"],
         )
         .with_columns(us_rule=pl.col("source") == "comp_na", us=pl.col("excntry") == US_EXCNTRY)
-        # the US rule takes Compustat's dates, for every US security; the ex-US rule
-        # IBES's, for every security without CRSP data (US ones as a fallback)
         .filter(
             pl.when("us").then(pl.col("us_rule") | ~pl.col("crsp")).otherwise(~pl.col("us_rule"))
         )
@@ -11792,6 +11766,25 @@ def compute_announcement_returns(paths: DataPaths) -> None:
             global_filer=pl.col("global_filer").fill_null(False),
         )
     )
+
+
+def compute_abr_by_announcement(paths: DataPaths, announcements: pl.LazyFrame) -> pl.LazyFrame:
+    """
+    Description:
+        abr of each announcement: the sum of the stock's return minus its market's
+        (mkt_vw, market_returns_daily) over the days ABR_WINDOW around it on its
+        country's calendar (_abr_calendar; an announcement on a day off takes the
+        day before), from world_dsf returns at most ABR_MAX_RET_LAG_DAYS days after
+        the stock's previous return, with at least ABR_MIN_DAYS returns. An
+        announcement whose window ends after its month end has no abr.
+    Steps:
+        1) The calendar days of each announcement's window, if it ends by the month
+           end.
+        2) Excess returns on calendar days; summed in day order per announcement.
+    Output:
+        Lazy [id, rdq, abr].
+    """
+    window_start, window_end = ABR_WINDOW
     calendar = _abr_calendar(paths).sort("date")
     window_days = (
         announcements.select("id", "excntry", "rdq")
@@ -11800,70 +11793,96 @@ def compute_announcement_returns(paths: DataPaths) -> None:
         # an announcement or month end on a day off takes the calendar day before it
         .sort("rdq")
         .join_asof(calendar, left_on="rdq", right_on="date", by="excntry")
-        .rename({"day": "rdq_day"})
+        .rename({"day_number": "rdq_day_number"})
         .sort("month_end")
         .join_asof(calendar, left_on="month_end", right_on="date", by="excntry")
-        .filter(pl.col("rdq_day") + last <= pl.col("day"))
-        .with_columns(day=pl.int_ranges(pl.col("rdq_day") + first, pl.col("rdq_day") + last + 1))
-        .select("id", "rdq", "day")
-        .explode("day")
+        .filter(pl.col("rdq_day_number") + window_end <= pl.col("day_number"))
+        .with_columns(
+            day_number=pl.int_ranges(
+                pl.col("rdq_day_number") + window_start, pl.col("rdq_day_number") + window_end + 1
+            )
+        )
+        .select("id", "rdq", "day_number")
+        .explode("day_number")
     )
     excess_returns = (
-        pl.scan_parquet(interim / "world_dsf.parquet")
+        pl.scan_parquet(paths.interim_dir / "world_dsf.parquet")
         .filter(pl.col("ret").is_not_null() & (pl.col("ret_lag_dif") <= ABR_MAX_RET_LAG_DAYS))
         .join(
-            pl.scan_parquet(interim / "market_returns_daily.parquet").select(
+            pl.scan_parquet(paths.interim_dir / "market_returns_daily.parquet").select(
                 "excntry", "date", "mkt_vw"
             ),
             on=["excntry", "date"],
         )
         .join(calendar, on=["excntry", "date"])
-        .select("id", "day", excess=pl.col("ret") - pl.col("mkt_vw"))
+        .select("id", "day_number", excess_ret=pl.col("ret") - pl.col("mkt_vw"))
     )
-    abr = (
-        window_days.join(excess_returns, on=["id", "day"])
+    return (
+        window_days.join(excess_returns, on=["id", "day_number"])
         .group_by("id", "rdq")
         # added day by day in calendar order, so the same returns give the same abr on
         # every run (a cumulative sum keeps the order; a plain sum may be reordered)
         .agg(
-            abr=pl.col("excess").sort_by("day").cum_sum().last(),
-            n_days=pl.col("excess").count(),
+            abr=pl.col("excess_ret").sort_by("day_number").cum_sum().last(),
+            n_days=pl.col("excess_ret").count(),
         )
         .filter(pl.col("n_days") >= ABR_MIN_DAYS)
+        .select("id", "rdq", "abr")
     )
-    # Each month's announcement of the latest fiscal period so far carries forward to
-    # the months without one, per security and rule
-    month = pl.col("eom").dt.year() * 12 + pl.col("eom").dt.month()
-    period = pl.col("datadate").dt.year() * 12 + pl.col("datadate").dt.month()
-    unit = ["id", "us_rule"]
+
+
+@measure_time
+def compute_announcement_returns(paths: DataPaths) -> None:
+    """
+    Description:
+        Earnings announcement return (abr) of each security-month: the stock's
+        return minus its market's over the days around its latest announcement
+        known at month end; the PEAD signal of Daniel, Hirshleifer and Sun (2020).
+        A security takes the abr of the announcement of its latest fiscal period
+        announced so far, as JKP's accounting, and none once the next month is more
+        than ABR_MAX_AGE_MONTHS after that period end. A US security without CRSP
+        data keeps its US-rule abr, and where that is missing and the ex-US-rule
+        announcement in force is of a Compustat Global report, takes the ex-US-rule
+        abr (global_filer_fallback). The departures from the authors' code are in
+        documentation/dhs_factors.md.
+    Steps:
+        1) Announcements linked to securities (link_announcements_to_securities).
+        2) abr per announcement (compute_abr_by_announcement).
+        3) Per security, rule and month, the announcement in force, carried forward
+           to the months without one until its age limit.
+        4) Per security-month, the US-rule abr, else the Compustat Global fallback.
+    Output:
+        interim/announcement_return.parquet: [id, eom, abr], one row per world_msf
+        security-month with an abr.
+    """
     us_rule = pl.col("us_rule")
-    carried = ["datadate", "max_age", "abr", "global_filer"]
+    by_rule = ["id", "us_rule"]
+    carried_cols = ["datadate", "max_age", "abr", "global_filer"]
+    announcements = link_announcements_to_securities(paths)
     in_force = (
-        pl.scan_parquet(interim / "world_msf.parquet")
+        pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
         .select("id", "eom", us=pl.col("excntry") == US_EXCNTRY, crsp=pl.col("source_crsp") == 1)
-        # the US rule for every US security, the ex-US rule for every one without
-        # CRSP data
         .join(pl.LazyFrame({"us_rule": [True, False]}), how="cross")
         .filter(pl.when(us_rule).then("us").otherwise(~pl.col("crsp")))
         .join(
-            announcements.join(abr, on=["id", "rdq"])
-            .sort(*unit, "eom", "datadate", "rdq")
-            .group_by(*unit, "eom", maintain_order=True)
-            .agg(pl.col(carried).last())
+            announcements.join(compute_abr_by_announcement(paths, announcements), on=["id", "rdq"])
+            .sort(*by_rule, "eom", "datadate", "rdq")
+            .group_by(*by_rule, "eom", maintain_order=True)
+            .agg(pl.col(carried_cols).last())
             # a later announcement of an earlier fiscal period does not replace one
             .filter(
                 (
                     pl.col("datadate")
-                    > pl.col("datadate").cum_max().shift(1).over(unit, order_by="eom")
+                    > pl.col("datadate").cum_max().shift(1).over(by_rule, order_by="eom")
                 ).fill_null(True)
             ),
-            on=[*unit, "eom"],
+            on=[*by_rule, "eom"],
             how="left",
         )
-        .sort(*unit, "eom")
-        .with_columns(pl.col(carried).forward_fill().over(unit, order_by="eom"))
+        .sort(*by_rule, "eom")
+        .with_columns(pl.col(carried_cols).forward_fill().over(by_rule, order_by="eom"))
         # none once the next month is too long after the period end
-        .filter(month + 1 - period <= pl.col("max_age"))
+        .filter(year_month("eom") + 1 - year_month("datadate") <= pl.col("max_age"))
     )
     (
         in_force.group_by("id", "eom")
@@ -11876,7 +11895,7 @@ def compute_announcement_returns(paths: DataPaths) -> None:
         .select("id", "eom", abr=global_filer_fallback("abr_us", "abr_ex_us", 1))
         .filter(pl.col("abr").is_not_null())
         .sort("id", "eom")
-        .sink_parquet(interim / "announcement_return.parquet")
+        .sink_parquet(paths.interim_dir / "announcement_return.parquet")
     )
 
 
