@@ -29,6 +29,7 @@ from jkp.data.aux_functions import (
     compute_hxz_factor_returns,
     compute_hxz_roe_by_month,
     compute_hxz_us_quarterly_roe,
+    load_hxz_security_months,
     one_row_per_date,
 )
 from jkp.data.config import (
@@ -446,7 +447,7 @@ class TestComputeHxzAnnualCharacteristics:
         """Fiscal year y-1 applies to port_year y through the June-y gvkey; the
         class 31 without one takes its permco's record."""
         _write_characteristic_inputs(test_paths)
-        out = compute_hxz_annual_characteristics(test_paths)
+        out = compute_hxz_annual_characteristics(test_paths, load_hxz_security_months(test_paths))
         assert out.columns == ["id", "port_year", "inv", "be_a"]
         assert out.rows() == [
             (10, 2018, None, 1.0),
@@ -471,7 +472,7 @@ class TestComputeHxzAnnualCharacteristics:
                 "rdq": [date(2019, 8, 5)],
             }
         ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
-        out = compute_hxz_annual_characteristics(test_paths)
+        out = compute_hxz_annual_characteristics(test_paths, load_hxz_security_months(test_paths))
         assert out.select("id", "port_year").rows() == [
             (10, 2018),
             (10, 2020),
@@ -493,7 +494,7 @@ class TestComputeHxzAnnualCharacteristics:
             [("g30", d, 1.0, 0.0) for d in (d99, d00, d01)],
             [("g30", d00, 0.5), ("g30", d01, 1.0)],
         )
-        out = compute_hxz_annual_characteristics(test_paths)
+        out = compute_hxz_annual_characteristics(test_paths, load_hxz_security_months(test_paths))
         assert out.filter(pl.col("id") == 30).select("port_year", "inv").rows() == [
             (2000, None),
             (2001, None),
@@ -517,7 +518,7 @@ class TestComputeHxzAnnualCharacteristics:
             [("g30", d, 1.0, 0.0) for d in (d99, d00, d01)],
             [("g30", d00, 0.5), ("g30", d01, 1.0)],
         )
-        out = compute_hxz_annual_characteristics(test_paths)
+        out = compute_hxz_annual_characteristics(test_paths, load_hxz_security_months(test_paths))
         assert out.filter(pl.col("id") == 30).select("port_year", "inv").rows() == [
             (2000, None),
             (2001, 0.5),
@@ -541,7 +542,9 @@ class TestComputeHxzRoeByMonth:
                 "rdq": [date(2019, 3, 15), date(2019, 4, 2)],
             }
         ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
-        roe = compute_hxz_roe_by_month(test_paths, us_quarters)
+        roe = compute_hxz_roe_by_month(
+            test_paths, us_quarters, load_hxz_security_months(test_paths)
+        )
         assert roe.columns == ["id", "eom", "roe"]
 
         def at(i: int, y: int, m: int) -> list[float]:
@@ -588,7 +591,9 @@ class TestComputeHxzRoeByMonth:
         pl.DataFrame(
             schema={"source": pl.Utf8, "gvkey": pl.Utf8, "datadate": pl.Date, "rdq": pl.Date}
         ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
-        roe = compute_hxz_roe_by_month(test_paths, us_quarters).filter(pl.col("id") == 200001)
+        roe = compute_hxz_roe_by_month(
+            test_paths, us_quarters, load_hxz_security_months(test_paths)
+        ).filter(pl.col("id") == 200001)
         assert roe["eom"].to_list() == [date(2019, 11, 30), date(2019, 12, 31), date(2020, 1, 31)]
 
     def test_row_roe_held_until_stale(self, test_paths):
@@ -618,7 +623,9 @@ class TestComputeHxzRoeByMonth:
             schema={"gvkey": pl.Utf8, "datadate": pl.Date, "rdq": pl.Date, "roe": pl.Float64}
         )
 
-        roe = compute_hxz_roe_by_month(test_paths, us_quarters)
+        roe = compute_hxz_roe_by_month(
+            test_paths, us_quarters, load_hxz_security_months(test_paths)
+        )
 
         def span(i: int) -> tuple[date, date]:
             months = roe.filter(pl.col("id") == i)["eom"]
@@ -647,7 +654,9 @@ class TestComputeHxzRoeByMonth:
         us_quarters = pl.DataFrame(
             schema={"gvkey": pl.Utf8, "datadate": pl.Date, "rdq": pl.Date, "roe": pl.Float64}
         )
-        roe = compute_hxz_roe_by_month(test_paths, us_quarters)
+        roe = compute_hxz_roe_by_month(
+            test_paths, us_quarters, load_hxz_security_months(test_paths)
+        )
         assert roe.filter(pl.col("eom") == date(2021, 3, 31))["roe"].to_list() == [
             pytest.approx(0.2)
         ]
@@ -680,7 +689,9 @@ class TestComputeHxzRoeByMonth:
         us_quarters = pl.DataFrame(
             schema={"gvkey": pl.Utf8, "datadate": pl.Date, "rdq": pl.Date, "roe": pl.Float64}
         )
-        roe = compute_hxz_roe_by_month(test_paths, us_quarters)
+        roe = compute_hxz_roe_by_month(
+            test_paths, us_quarters, load_hxz_security_months(test_paths)
+        )
         return [
             roe.filter(
                 (pl.col("id") == gvkeys.index(g))
@@ -760,7 +771,9 @@ class TestComputeHxzRoeByMonth:
                 "roe": [0.03],
             }
         )
-        roe = compute_hxz_roe_by_month(test_paths, us_quarters)
+        roe = compute_hxz_roe_by_month(
+            test_paths, us_quarters, load_hxz_security_months(test_paths)
+        )
 
         def at(i, d):
             return roe.filter((pl.col("id") == i) & (pl.col("eom") == d))["roe"].to_list()
@@ -811,7 +824,9 @@ class TestComputeHxzRoeByMonth:
             schema={"gvkey": pl.Utf8, "datadate": pl.Date, "rdq": pl.Date, "roe": pl.Float64}
         )
 
-        roe = compute_hxz_roe_by_month(test_paths, us_quarters)
+        roe = compute_hxz_roe_by_month(
+            test_paths, us_quarters, load_hxz_security_months(test_paths)
+        )
 
         def by_month(i: int) -> dict[date, float]:
             return dict(roe.filter(pl.col("id") == i).select("eom", "roe").iter_rows())
