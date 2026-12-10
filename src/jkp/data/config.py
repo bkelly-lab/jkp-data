@@ -463,7 +463,9 @@ JUMP_PAIR_MAX_MONTHS = 12
 # split-adjusted price changes by more than this fraction in either direction.
 QUNIT_PRICE_CHANGE_BOUND = 0.5
 
-# Campbell, Hilscher and Szilagyi (2008) distress score (`distress`, chs_distress), as
+# Accounting inputs of the distress score that create_acc_chars writes for compute_distress.
+DISTRESS_ACC_INPUTS = ["chs_nimta", "chs_tlmta", "chs_cashmta", "chs_mb"]
+# Campbell, Hilscher and Szilagyi (2008) distress score (`distress`, compute_distress), as
 # computed by Stambaugh and Yuan (2017): CHS Table IV coefficients for the 12-month horizon.
 DISTRESS_BETAS = {
     "intercept": -9.164,

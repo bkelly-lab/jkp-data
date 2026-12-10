@@ -987,28 +987,36 @@ class TestComputeSyAnnouncedAnomalies:
         self, test_paths: DataPaths, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         jun = D(2000, 6, 30)
-        monkeypatch.setattr(
-            af,
-            "compute_sy_distress",
-            lambda paths, rows: pl.DataFrame(
-                {
-                    "id": [1, 2],
-                    "eom": [jun, jun],
-                    "distress": [1.5, 1.5],
-                    "sec_months": [20, 20],
-                    "datadate": [D(2000, 3, 31), D(2000, 3, 31)],
-                }
-            ),
-        )
+        mar = D(2000, 3, 31)
+        pl.DataFrame(
+            {
+                "id": [1, 2],
+                "eom": [jun, jun],
+                "distress": [1.5, 1.5],
+                "distress_datadate": [mar, mar],
+                "distress_id": [1, 2],
+            },
+            schema={
+                "id": pl.Int64,
+                "eom": T,
+                "distress": pl.Float64,
+                "distress_datadate": T,
+                "distress_id": pl.Int64,
+            },
+        ).write_parquet(test_paths.interim_dir / "distress.parquet")
         monkeypatch.setattr(
             af,
             "compute_sy_roa",
             lambda paths, rows: pl.LazyFrame(schema={"id": pl.Int64, "eom": T, "ROA": pl.Float64}),
         )
-        # Both securities carry G1 in June; only id 1 carried it in the period-end month.
-        spec = [(1, D(2000, 3, 31), True), (1, jun, True), (2, jun, True)]
+        # Both securities carry G1 in June, each with 12 months of history; only id 1
+        # carried it in the period-end month (id 2 carried G2 before June).
+        months = (
+            pl.date_range(D(1999, 7, 1), D(2000, 6, 1), "1mo", eager=True).dt.month_end().to_list()
+        )
+        spec = [(1, "G1", e) for e in months] + [(2, "G1" if e == jun else "G2", e) for e in months]
         universe = pl.DataFrame(
-            [(i, "G1", XX, e, 0, s, False, True) for i, e, s in spec],
+            [(i, g, XX, e, 0, True, False, True) for i, g, e in spec],
             schema={
                 "id": pl.Int64,
                 "gvkey": pl.Utf8,

@@ -1205,7 +1205,7 @@ def download_raw_data_tables(
         "comp.g_fundq",
         "comp.secd",
         "comp.g_secd",
-        # S&P 500 index for the distress score's EXRET and RSIZE (chs_distress).
+        # S&P 500 index for the distress score's EXRET and RSIZE (compute_distress).
         "crsp_a_indexes.msp500",
         "ibes.actu_epsint",
     ]
@@ -7040,11 +7040,6 @@ def combine_ann_qtr_chars(
         """)
 
 
-def distress_acc_inputs() -> list[str]:
-    """Accounting inputs of the distress score that create_acc_chars writes for chs_distress."""
-    return ["chs_nimta", "chs_tlmta", "chs_cashmta", "chs_mb"]
-
-
 def add_distress_acc_inputs(df: pl.LazyFrame, quarterly: bool) -> pl.LazyFrame:
     """
     Description:
@@ -7061,7 +7056,7 @@ def add_distress_acc_inputs(df: pl.LazyFrame, quarterly: bool) -> pl.LazyFrame:
         3) chs_nimta = NI / MTA, chs_tlmta = lt / MTA, chs_cashmta = che / MTA,
            chs_mb = me_fiscal / adjusted book equity.
     Output:
-        df with the columns of distress_acc_inputs().
+        df with the columns DISTRESS_ACC_INPUTS.
     """
     txditc = pl.coalesce(pl.col("txditc_x"), pl.lit(0.0))
     be = (
@@ -7238,7 +7233,7 @@ def _announcement_windows(
     )
 
 
-def _cs_mean(df: pl.DataFrame, value: str) -> pl.DataFrame:
+def _distress_cs_mean(df: pl.DataFrame, value: str) -> pl.DataFrame:
     """Mean of `value` per (excntry, eom) over the firms' own-rule rows (__base) where at least
     DISTRESS_MIN_STOCKS stocks have it."""
     return (
@@ -7250,16 +7245,16 @@ def _cs_mean(df: pl.DataFrame, value: str) -> pl.DataFrame:
     )
 
 
-def _fill_cs_mean(df: pl.DataFrame, value: str) -> pl.DataFrame:
-    """Fill a missing `value` with its (excntry, eom) mean (_cs_mean)."""
+def _distress_fill_cs_mean(df: pl.DataFrame, value: str) -> pl.DataFrame:
+    """Fill a missing `value` with its (excntry, eom) mean (_distress_cs_mean)."""
     return (
-        df.join(_cs_mean(df, value), on=["excntry", "eom"], how="left")
+        df.join(_distress_cs_mean(df, value), on=["excntry", "eom"], how="left")
         .with_columns(pl.coalesce(value, f"__mean_{value}").alias(value))
         .drop(f"__mean_{value}")
     )
 
 
-def _decayed_average(value: str, lags: list[int], scale: float) -> pl.Expr:
+def _distress_decayed_average(value: str, lags: list[int], scale: float) -> pl.Expr:
     """scale * sum_j DECAY^j * value lagged lags[j] rows within (gvkey, us); null unless every
     lag is present and exactly that many months back (rows sorted by gvkey, us, eom)."""
     ok = pl.lit(True)
@@ -7277,7 +7272,7 @@ def _distress_inputs(panel: pl.DataFrame, sigma: pl.DataFrame) -> pl.DataFrame:
     Description:
         The eight distress inputs per (gvkey, us, eom), before winsorization, from the market
         panel with its accounting inputs NIMTA, TLMTA, CASHMTA and MB under the timing rule us
-        (chs_distress). Cross-sectional statistics use each firm's own-rule row (__base) only.
+        (compute_distress). Cross-sectional statistics use each firm's own-rule row (__base) only.
     Steps:
         1) NIMTA and EXRET filled with their (excntry, eom) means. NIMTAAVG weights NIMTA 0, 3, 6
            and 9 months back by DECAY^0..3 and EXRETAVG the last 12 EXRET by DECAY^0..11, scaled
@@ -7292,8 +7287,8 @@ def _distress_inputs(panel: pl.DataFrame, sigma: pl.DataFrame) -> pl.DataFrame:
     panel = panel.join(sigma.with_columns(__daily=pl.lit(True)), on=["id", "eom"], how="left").sort(
         "gvkey", "us", "eom"
     )
-    panel = _fill_cs_mean(_fill_cs_mean(panel, "NIMTA"), "EXRET")
-    sigma_mean = _cs_mean(panel, "SIGMA")
+    panel = _distress_fill_cs_mean(_distress_fill_cs_mean(panel, "NIMTA"), "EXRET")
+    sigma_mean = _distress_cs_mean(panel, "SIGMA")
     scale_n = (1 - DISTRESS_DECAY**3) / (1 - DISTRESS_DECAY**12)
     scale_e = (1 - DISTRESS_DECAY) / (1 - DISTRESS_DECAY**12)
     gap = year_month("eom") - year_month("eom").shift(1).over("gvkey", "us", order_by="eom")
@@ -7301,8 +7296,8 @@ def _distress_inputs(panel: pl.DataFrame, sigma: pl.DataFrame) -> pl.DataFrame:
         panel.join(sigma_mean, on=["excntry", "eom"], how="left")
         .sort("gvkey", "us", "eom")
         .with_columns(
-            NIMTAAVG=_decayed_average("NIMTA", [0, 3, 6, 9], scale_n),
-            EXRETAVG=_decayed_average("EXRET", list(range(12)), scale_e),
+            NIMTAAVG=_distress_decayed_average("NIMTA", [0, 3, 6, 9], scale_n),
+            EXRETAVG=_distress_decayed_average("EXRET", list(range(12)), scale_e),
             SIGMA=pl.when(pl.col("__daily")).then(pl.coalesce("SIGMA", "__mean_SIGMA")),
             **{
                 c: pl.when(gap < DISTRESS_LAG_MAX_GAP_MONTHS).then(
@@ -7380,7 +7375,7 @@ def _distress_score(inputs: pl.DataFrame) -> pl.DataFrame:
 
 
 @measure_time
-def chs_distress(paths: DataPaths) -> None:
+def compute_distress(paths: DataPaths) -> None:
     """
     Description:
         Campbell, Hilscher and Szilagyi (2008) distress score as Stambaugh and Yuan (2017)
@@ -15352,11 +15347,15 @@ def compute_sy_announced_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> 
     Steps:
         1) Universe rows; in_univ, the history DISTRESS counts: sy_univ for CRSP
            securities, JKP's main filters for the others. Values go to scored rows.
-        2) DISTRESS: JKP's distress of the row (compute_sy_distress), where
-           the scored security has SY_DISTRESS_MIN_SEC_MONTHS months of history and the row's
-           security carried the gvkey in the period-end month of the report in force (the
-           report-date link of ROA and the annual anomalies).
-        3) ROA: compute_sy_roa.
+        2) sec_months of a security: in a month of in_univ, the consecutive in_univ months
+           up to eom (SY's code starts a security's history when it enters its sample);
+           otherwise the consecutive months in world_msf.
+        3) DISTRESS: JKP's distress of the row (compute_distress, interim/distress.parquet),
+           where the security whose market data the score uses has
+           SY_DISTRESS_MIN_SEC_MONTHS months of history and the row's security carried the
+           gvkey in the period-end month of the report in force (the report-date link of
+           ROA and the annual anomalies).
+        4) ROA: compute_sy_roa.
     Output:
         DataFrame [id, eom, DISTRESS, ROA]; rows with at least one value.
     """
@@ -15372,48 +15371,6 @@ def compute_sy_announced_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> 
         .otherwise("in_main")
         .fill_null(False),
     ).collect()
-    distress = compute_sy_distress(paths, rows).filter(
-        pl.col("sec_months") >= SY_DISTRESS_MIN_SEC_MONTHS
-    )
-    return (
-        rows.lazy()
-        .filter("scored")
-        .select("id", "gvkey", "eom")
-        .join(
-            distress.lazy().select("id", "eom", "datadate", DISTRESS="distress"),
-            on=["id", "eom"],
-            how="left",
-        )
-        .join(
-            rows.lazy().select("id", "gvkey", link_eom="eom", linked=pl.lit(True)),
-            left_on=["id", "gvkey", pl.col("datadate").dt.month_end()],
-            right_on=["id", "gvkey", "link_eom"],
-            how="left",
-        )
-        .with_columns(DISTRESS=pl.when("linked").then("DISTRESS"))
-        .join(compute_sy_roa(paths, rows), on=["id", "eom"], how="left")
-        .filter(pl.col("DISTRESS").is_not_null() | pl.col("ROA").is_not_null())
-        .select("id", "eom", "DISTRESS", "ROA")
-        .sort("id", "eom")
-        .collect()
-    )
-
-
-def compute_sy_distress(paths: DataPaths, rows: pl.DataFrame) -> pl.DataFrame:
-    """
-    Description:
-        JKP's distress characteristic (chs_distress: the Campbell-Hilscher-Szilagyi score on
-        Stambaugh and Yuan's announcement timing) per security-month, with the length of the
-        history of the security whose market data the score uses.
-    Steps:
-        1) distress, its report in force and its market security per (id, eom)
-           (interim/distress.parquet).
-        2) sec_months of the market security: in a month of in_univ, the consecutive in_univ
-           months up to eom (SY's code starts a security's history when it enters its
-           sample); otherwise the consecutive months in world_msf.
-    Output:
-        DataFrame [id, eom, distress, datadate, sec_months]; datadate is the report in force.
-    """
     gap = year_month("eom") - year_month("eom").shift(1)
     sec_months = (
         rows.lazy()
@@ -15434,10 +15391,32 @@ def compute_sy_distress(paths: DataPaths, rows: pl.DataFrame) -> pl.DataFrame:
             .otherwise(pl.int_range(1, pl.len() + 1).over("id", "spell")),
         )
     )
-    return (
+    distress = (
         pl.scan_parquet(paths.interim_dir / "distress.parquet")
         .join(sec_months, on=["distress_id", "eom"], how="left")
-        .select("id", "eom", "distress", "sec_months", datadate="distress_datadate")
+        .filter(pl.col("sec_months") >= SY_DISTRESS_MIN_SEC_MONTHS)
+        .select("id", "eom", "distress", datadate="distress_datadate")
+    )
+    return (
+        rows.lazy()
+        .filter("scored")
+        .select("id", "gvkey", "eom")
+        .join(
+            distress.select("id", "eom", "datadate", DISTRESS="distress"),
+            on=["id", "eom"],
+            how="left",
+        )
+        .join(
+            rows.lazy().select("id", "gvkey", link_eom="eom", linked=pl.lit(True)),
+            left_on=["id", "gvkey", pl.col("datadate").dt.month_end()],
+            right_on=["id", "gvkey", "link_eom"],
+            how="left",
+        )
+        .with_columns(DISTRESS=pl.when("linked").then("DISTRESS"))
+        .join(compute_sy_roa(paths, rows), on=["id", "eom"], how="left")
+        .filter(pl.col("DISTRESS").is_not_null() | pl.col("ROA").is_not_null())
+        .select("id", "eom", "DISTRESS", "ROA")
+        .sort("id", "eom")
         .collect()
     )
 

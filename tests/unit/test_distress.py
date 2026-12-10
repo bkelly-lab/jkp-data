@@ -1,4 +1,4 @@
-"""Tests for the Campbell-Hilscher-Szilagyi distress score (chs_distress and its helpers)."""
+"""Tests for the Campbell-Hilscher-Szilagyi distress score (compute_distress and its helpers)."""
 
 from __future__ import annotations
 
@@ -151,7 +151,7 @@ class TestInputs:
             }
         )
         scale = (1 - DISTRESS_DECAY**3) / (1 - DISTRESS_DECAY**12)
-        out = df.with_columns(x=af._decayed_average("NIMTA", [0, 3, 6, 9], scale))["x"]
+        out = df.with_columns(x=af._distress_decayed_average("NIMTA", [0, 3, 6, 9], scale))["x"]
         expected = scale * (10 + 7 * DISTRESS_DECAY + 4 * DISTRESS_DECAY**2 + DISTRESS_DECAY**3)
         assert out[-1] == pytest.approx(expected)
         assert out[-2] is None  # needs nine months of history
@@ -243,7 +243,7 @@ SCORED = _eom(2001, 8)
 def _stage_distress(
     paths: DataPaths, with_deu_listing: bool, global_filer: bool = False, g_crsp: bool = False
 ) -> None:
-    """Stage a small world for chs_distress.
+    """Stage a small world for compute_distress.
 
     Ten US firms 0-9, firm X with a US primary security (id 100) and optionally a non-primary
     German security (id 101), and firm Y (id 11) whose reports stop after 1999-12-31 and resume
@@ -334,7 +334,7 @@ def _run_distress(
     paths: DataPaths, with_deu_listing: bool, global_filer: bool = False, g_crsp: bool = False
 ) -> pl.DataFrame:
     _stage_distress(paths, with_deu_listing, global_filer, g_crsp)
-    af.chs_distress(paths)
+    af.compute_distress(paths)
     return pl.read_parquet(paths.interim_dir / "distress.parquet")
 
 

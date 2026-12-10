@@ -58,7 +58,7 @@ aux_functions.py:
    ranking sample.
 2. `compute_sy_anomalies` builds the 11 anomalies: `compute_sy_annual_anomalies`
    for the seven that come from annual reports plus momentum and composite
-   issuance, and `compute_sy_announced_anomalies` (with `compute_sy_distress`
+   issuance, and `compute_sy_announced_anomalies` (with `compute_distress`
    and `compute_sy_roa`) for distress and ROA.
 3. `compute_sy_percentiles` ranks each anomaly within its country and month, and
    `compute_sy_scores` averages the percentiles of each leg.
