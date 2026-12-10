@@ -203,11 +203,19 @@ aux_functions.py:
   calendar month, so a stock returning after a gap waits a month.
 - **Minimums, ex US:** at least 10 sample values for an anomaly's percentiles
   and at least 3 stocks with a return in a portfolio, against SY's 30 and 10.
-- **Size breakpoint, ex US:** the median of the stocks in the portfolio sample
-  with a score that were small, large or mega caps (JKP's `size_grp`) at the end
-  of the previous month (`SY_EXUS_SIZE_POOL_GRPS`), as the Fama-French factors'
-  breakpoint pool outside the US; the US uses NYSE stocks. A country-month without
-  such a stock has no size breakpoint and no factors.
+- **Breakpoints, ex US:** both the size median and the 20th and 80th score
+  percentiles are taken over the leg's scored stocks in the portfolio sample that
+  were small, large or mega caps (JKP's `size_grp`) at the end of the previous
+  month (`SY_EXUS_SIZE_POOL_GRPS`), the Fama-French factors' breakpoint pool
+  outside the US. Micro caps are held and sorted against these breakpoints but do
+  not set them. The US uses NYSE stocks for the median and all scored stocks for
+  the score cutoffs, as SY. A country-month without a pool stock has no
+  breakpoints and no factors. This is a deliberate departure to keep coverage.
+  With micro caps excluded from the size median but setting the score cutoffs,
+  the big high-score portfolio often held fewer than 3 stocks and the whole month
+  was dropped: 25 countries outside the US had at least 120 months of factors.
+  Taking both breakpoints from one pool gives 33, and matches the FF, HXZ and DHS
+  factors, whose characteristic and size breakpoints share a pool.
 - **Annual anomalies outside US CRSP:** ex US and for US securities from
   Compustat, the link and timing are the US CRSP ones, but SY's screens on
   report items do not apply: the values are JKP's, with its fallbacks for
@@ -278,7 +286,7 @@ we chose it.
 | `SY_START_FACTOR` | 1963-01-01 | SY | First factor month |
 | `SY_US_MIN_PRC` | 5.0 | SY | US stocks priced at $5 or less at t-1 are not in the ranking sample |
 | `SY_EXUS_EXCLUDED_SIZE_GRP` | nano | Ours | Ex US, nano caps at t-1 are not in the ranking sample |
-| `SY_EXUS_SIZE_POOL_GRPS` | small, large, mega | Ours | Ex-US size-median pool at t-1, as the Fama-French factors |
+| `SY_EXUS_SIZE_POOL_GRPS` | small, large, mega | Ours | Ex-US pool at t-1 for the size median and the score cutoffs, as the Fama-French factors |
 | `SY_LAG_M` | 4 | SY | An annual report sorts months 5 to 16 after its period end |
 | `REPORT_FALLBACK_MONTHS` | 3 | SY | A report without an announcement date counts as announced at the end of the 3rd month after its period end |
 | `REPORT_STALE_EXTRA_MONTHS` | 3 | Ours | Months past the reporting interval that a report stays usable |
