@@ -13057,19 +13057,12 @@ def assign_dhs_fin_portfolios(
     for b in breaks:
         stocks = stocks.join(b, on=year_keys, how="left")
 
-    def split(signal: str, cut: str, labels: tuple[str, str]) -> pl.Expr:
-        return (
-            pl.when(pl.col(signal) <= pl.col(cut))
-            .then(pl.lit(labels[0]))
-            .otherwise(pl.lit(labels[1]))
-        )
-
     # no class without breakpoints
     ns_class = (
         pl.when((pl.col("ns") < 0) & pl.col("ns_lo").is_not_null())
-        .then(split("ns", "ns_lo", ("L", "M")))
+        .then(_assign_bucket("ns", ["ns_lo"], ["L", "M"]))
         .when((pl.col("ns") > 0) & pl.col("ns_hi").is_not_null())
-        .then(split("ns", "ns_hi", ("M", "H")))
+        .then(_assign_bucket("ns", ["ns_hi"], ["M", "H"]))
     )
     ir_class = pl.when(pl.col("ir").is_not_null() & pl.col("ir_lo").is_not_null()).then(
         _assign_bucket("ir", ["ir_lo", "ir_hi"], ["L", "M", "H"])
@@ -13169,6 +13162,27 @@ def assign_dhs_pead_portfolios(
     )
 
 
+def build_dhs_return_data(
+    panel: pl.DataFrame, fin: pl.DataFrame, pead: pl.DataFrame
+) -> pl.DataFrame:
+    """
+    Description:
+        The monthly holdings of the DHS factors: each panel stock-month held in a
+        FIN or a PEAD portfolio, with its return and its weight, the ME at the end
+        of the previous month.
+    Steps:
+        1) The FIN and PEAD portfolios on the panel rows; keep rows in either.
+    Output:
+        Eager [excntry, id, date, ret, fin_port, pead_port, w].
+    """
+    return (
+        panel.join(fin, on=["id", "date"], how="left")
+        .join(pead, on=["id", "date"], how="left")
+        .filter(pl.col("fin_port").is_not_null() | pl.col("pead_port").is_not_null())
+        .select("excntry", "id", "date", "ret", "fin_port", "pead_port", w="me_lag1")
+    )
+
+
 def compute_dhs_factor_returns(
     panel: pl.DataFrame, min_stocks_pf: int = FACTOR_MIN_STOCKS_PF
 ) -> pl.DataFrame:
@@ -13206,45 +13220,6 @@ def compute_dhs_factor_returns(
     )
 
 
-def build_dhs_holdings(panel: pl.DataFrame, fin: pl.DataFrame, pead: pl.DataFrame) -> pl.DataFrame:
-    """
-    Description:
-        The monthly holdings of the DHS factors: each panel stock-month held in a
-        FIN or a PEAD portfolio, with its return and its weight, the ME at the end
-        of the previous month.
-    Steps:
-        1) The FIN and PEAD portfolios on the panel rows; keep rows in either.
-    Output:
-        Eager [excntry, id, date, ret, fin_port, pead_port, w].
-    """
-    return (
-        panel.join(fin, on=["id", "date"], how="left")
-        .join(pead, on=["id", "date"], how="left")
-        .filter(pl.col("fin_port").is_not_null() | pl.col("pead_port").is_not_null())
-        .select("excntry", "id", "date", "ret", "fin_port", "pead_port", w="me_lag1")
-    )
-
-
-def build_dhs_daily_holdings(paths: DataPaths, holdings: pl.DataFrame) -> pl.DataFrame:
-    """
-    Description:
-        The daily holdings of the DHS factors: each monthly holding on every trading
-        day of its month (build_daily_return_data, the weight grown by the stock's
-        daily returns since the start of the month), in its monthly portfolios.
-    Steps:
-        1) build_daily_return_data on the monthly holdings, carrying fin_port and
-           pead_port.
-    Output:
-        Eager [excntry, id, sec, date, ret, w, fin_port, pead_port].
-    """
-    return build_daily_return_data(
-        paths,
-        holdings.with_columns(sec=pl.col("id")),
-        pl.col("w_month") * (1.0 + pl.col("ret")).cum_prod().shift(1).fill_null(1.0),
-        label_cols=("fin_port", "pead_port"),
-    )
-
-
 @measure_time
 def gen_dhs_data(
     paths: DataPaths,
@@ -13268,8 +13243,9 @@ def gen_dhs_data(
         3) Portfolios: FIN (assign_dhs_fin_portfolios) and PEAD
            (assign_dhs_pead_portfolios), sized against the FF size medians
            (size_breakpoints over build_ff_firm_panel).
-        4) Return data: the monthly holdings (build_dhs_holdings) and their daily
-           rows (build_dhs_daily_holdings).
+        4) Return data: the monthly holdings (build_dhs_return_data) and their daily
+           rows (build_daily_return_data, the weight grown by the stock's daily
+           returns since the start of the month).
         5) Factor returns (compute_dhs_factor_returns), monthly and daily.
     Output:
         - <monthly_factors_path> [excntry, eom, fin_dhs, pead_dhs]
@@ -13282,16 +13258,22 @@ def gen_dhs_data(
         build_ff_firm_panel(paths, "monthly").with_columns(size_pool=pl.col("bp_pool")),
         FACTOR_MIN_STOCKS_BP,
     )
-    holdings = build_dhs_holdings(
+    return_data = build_dhs_return_data(
         panel,
         assign_dhs_fin_portfolios(panel, issuance, size_medians),
         assign_dhs_pead_portfolios(panel, abr, size_medians),
     )
     del panel, issuance, abr, size_medians
-    compute_dhs_factor_returns(holdings).rename({"date": "eom"}).write_parquet(monthly_factors_path)
-    compute_dhs_factor_returns(build_dhs_daily_holdings(paths, holdings)).write_parquet(
-        daily_factors_path
+    compute_dhs_factor_returns(return_data).rename({"date": "eom"}).write_parquet(
+        monthly_factors_path
     )
+    daily_return_data = build_daily_return_data(
+        paths,
+        return_data.with_columns(sec=pl.col("id")),
+        pl.col("w_month") * (1.0 + pl.col("ret")).cum_prod().shift(1).fill_null(1.0),
+        label_cols=("fin_port", "pead_port"),
+    )
+    compute_dhs_factor_returns(daily_return_data).write_parquet(daily_factors_path)
 
 
 def _build_industry_daily_returns(
