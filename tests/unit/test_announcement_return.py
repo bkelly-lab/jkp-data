@@ -7,7 +7,7 @@ from datetime import date, timedelta
 import polars as pl
 import pytest
 
-from jkp.data.aux_functions import announcement_dates, announcement_return
+from jkp.data.aux_functions import announcement_return, build_announcement_dates
 
 # security -> (country, gvkey)
 SECURITIES = {
@@ -305,7 +305,7 @@ class TestAnnouncementDates:
             test_paths.interim_dir / "world_msf.parquet"
         )
 
-        announcement_dates(test_paths)
+        build_announcement_dates(test_paths)
 
         out = pl.read_parquet(test_paths.interim_dir / "announcement_dates.parquet")
         assert sorted(out.select("rdq", "gvkey").rows()) == list(
