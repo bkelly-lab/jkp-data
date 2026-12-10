@@ -81,9 +81,17 @@ screen (`is_financial`) and the Compustat Global fallback
   the size median, small otherwise. FIN uses the June ME, PEAD the ME at the end
   of the previous month. A stock without that ME is not sorted, as in the
   Fama-French and HXZ builders.
-- **Size median, US:** the median ME of NYSE companies, each company's ME summed
-  over its share classes, as in the Fama-French builder. Each share class is
-  compared with this median by its own ME.
+- **Size median, US:** the Fama-French builder's: the median ME of NYSE
+  companies, each company's ME summed over its share classes, with financial
+  firms included and the Fama-French breakpoint screens applied (SIC 6799 and
+  NAICS 5259 and 523910 excluded, a price on the month's last trading day
+  required). Each share class is compared with this median by its own ME. The
+  authors' code also takes the size median from French's NYSE ME breakpoints.
+- **Signal breakpoints, US:** NS, IR and abr breakpoints come from a different
+  pool than the size median: NYSE share classes that are not financial firms and
+  have an ME (so a price on the month's last trading day; see stale prices
+  below), without the Fama-French SIC and NAICS screens. The authors' code
+  likewise drops SIC 6000-6999 before it sets the NYSE breakpoints.
 - **FIN signals:** two measures of share issuance, for the sort of June t.
   - NS, net share issuance: log(1 + `csho_gr1`), the log change in
     split-adjusted shares outstanding over the fiscal year ending in calendar
@@ -199,8 +207,9 @@ announcement's value until that value's age limit.
   with no code counts as non-financial.
 - **Breakpoints outside the US:** each country's own, set by JKP's small, large
   and mega stocks (`size_grp`). Micro and nano caps are sorted but do not set
-  breakpoints. The size median is the Fama-French builder's, over the same
-  stocks.
+  breakpoints. The size median is the Fama-French builder's over these stocks,
+  financial firms included; the NS, IR and abr breakpoints leave financial firms
+  out.
 - **Signals outside the US:** NS from the report of fiscal year t-1 of the
   stock's company: the gvkey on the stock's June t row, as in the Fama-French
   and HXZ sorts, else the gvkey on its row in the fiscal year-end month; IR is `eqnpo_60m` in June without the 60-return
