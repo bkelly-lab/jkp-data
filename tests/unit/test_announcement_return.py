@@ -7,7 +7,7 @@ from datetime import date, timedelta
 import polars as pl
 import pytest
 
-from jkp.data.aux_functions import announcement_return
+from jkp.data.aux_functions import announcement_dates, announcement_return
 
 # security -> (country, gvkey)
 SECURITIES = {
@@ -253,3 +253,61 @@ class TestAnnouncementReturn:
         announcement_return(test_paths)
         assert _abr(test_paths, 3) == {}
         assert _abr(test_paths, 4) == {}
+
+
+class TestAnnouncementDates:
+    def test_a_tied_ticker_takes_the_gvkey_trading_in_the_announcement_month(self, test_paths):
+        """IBES ticker T1 links by CUSIP to gvkeys 001 and 002 equally often (a
+        successor company kept the ticker). 002 trades in 2010 and 001 from 2011: a
+        2010 announcement takes 002, a 2011 one 001, and a 2015 one, when neither
+        trades, the lowest gvkey."""
+        raw = test_paths.raw_tables_dir
+        pl.DataFrame(
+            schema={
+                "gvkey": pl.Utf8,
+                "fyr": pl.Int64,
+                "fyearq": pl.Int64,
+                "fqtr": pl.Int64,
+                "datadate": pl.Date,
+                "rdq": pl.Date,
+                "indfmt": pl.Utf8,
+                "datafmt": pl.Utf8,
+                "popsrc": pl.Utf8,
+                "consol": pl.Utf8,
+                "rp": pl.Utf8,
+            }
+        ).write_parquet(raw / "comp_fundq.parquet")
+        announced = [date(2010, 5, 10), date(2011, 5, 10), date(2015, 5, 10)]
+        pl.DataFrame(
+            {
+                "ticker": "T1",
+                "cusip": "12345678",
+                "usfirm": 0,
+                "pdicity": "QTR",
+                "anndats": announced,
+                "pends": [date(y, 3, 31) for y in (2010, 2011, 2015)],
+            }
+        ).write_parquet(raw / "ibes_actu_epsint.parquet")
+        pl.DataFrame(
+            {"gvkey": ["001", "002"], "ibtic": None, "sedol": None, "cusip": "123456789"},
+            schema={"gvkey": pl.Utf8, "ibtic": pl.Utf8, "sedol": pl.Utf8, "cusip": pl.Utf8},
+        ).write_parquet(raw / "comp_g_security.parquet")
+        pl.DataFrame(
+            schema={"gvkey": pl.Utf8, "ibtic": pl.Utf8, "sedol": pl.Utf8, "cusip": pl.Utf8}
+        ).write_parquet(raw / "comp_security.parquet")
+        pl.DataFrame(
+            {
+                "gvkey": ["002"] * 12 + ["001"] * 12,
+                "eom": [date(2010, m, 1) for m in range(1, 13)]
+                + [date(2011, m, 1) for m in range(1, 13)],
+            }
+        ).with_columns(pl.col("eom").dt.month_end()).write_parquet(
+            test_paths.interim_dir / "world_msf.parquet"
+        )
+
+        announcement_dates(test_paths)
+
+        out = pl.read_parquet(test_paths.interim_dir / "announcement_dates.parquet")
+        assert sorted(out.select("rdq", "gvkey").rows()) == list(
+            zip(announced, ["002", "001", "001"], strict=True)
+        )

@@ -11453,8 +11453,9 @@ def _ibes_gvkey_link(
     ibes: pl.LazyFrame, sec: pl.LazyFrame, ibes_key: pl.Expr, comp_key: pl.Expr
 ) -> pl.LazyFrame:
     """IBES ticker -> gvkey through one identifier: IBES rows keyed by `ibes_key`
-    joined to security-master rows keyed by `comp_key`; per ticker the gvkey with
-    the most matching IBES rows wins, then the lowest gvkey. Returns [ticker, gvkey]."""
+    joined to security-master rows keyed by `comp_key`; per ticker the gvkeys with
+    the most matching IBES rows (several on a tie, which announcement_dates resolves
+    per announcement). Returns [ticker, gvkey]."""
     keys = sec.filter(comp_key.is_not_null()).select(comp_key.alias("k"), "gvkey").unique()
     return (
         ibes.filter(pl.col("cusip").is_not_null())
@@ -11462,8 +11463,7 @@ def _ibes_gvkey_link(
         .join(keys, on="k", how="inner")
         .group_by("ticker", "gvkey")
         .agg(n=pl.len())
-        .sort(["ticker", "n", "gvkey"], descending=[False, True, False])
-        .unique(subset=["ticker"], keep="first", maintain_order=True)
+        .filter(pl.col("n") == pl.col("n").max().over("ticker"))
         .select("ticker", "gvkey")
     )
 
@@ -11483,12 +11483,15 @@ def announcement_dates(paths: DataPaths) -> None:
         2) IBES international actuals (ibes_actu_epsint): usfirm == 0
            rows with QTR, SAN or ANN periodicity. Rows repeated across measures (EPS,
            FFO, ...) collapse to one.
-        3) IBES ticker -> gvkey, one gvkey per ticker, searching both Compustat
-           security masters (global and North America): SEDOL, then CUSIP
-           (_ibes_gvkey_link), then Compustat's ibtic (lowest gvkey per ticker) for
-           tickers neither identifier links. The IBES cusip field holds either a
-           2-letter country code plus the first 6 SEDOL characters (matched to
-           sedol[:6]) or an 8-character CUSIP (matched to cusip[:8]).
+        3) IBES ticker -> gvkey, searching both Compustat security masters (global
+           and North America): SEDOL, then CUSIP (_ibes_gvkey_link), then Compustat's
+           ibtic for tickers neither identifier links. The IBES cusip field holds
+           either a 2-letter country code plus the first 6 SEDOL characters (matched
+           to sedol[:6]) or an 8-character CUSIP (matched to cusip[:8]).
+        4) A ticker with several gvkeys (a tie in 3; a predecessor and a successor
+           company keeping the ticker) takes, per announcement, the gvkey with a
+           security in world_msf in the month of the announcement date, then the
+           lowest gvkey.
     Output:
         interim/announcement_dates.parquet: [source ("comp_na" | "ibes"), gvkey,
         datadate (Compustat datadate | IBES pends), fyearq, fqtr, fyr (Compustat only),
@@ -11536,14 +11539,22 @@ def announcement_dates(paths: DataPaths) -> None:
         sec.filter(pl.col("ibtic").is_not_null() & pl.col("gvkey").is_not_null())
         .select(pl.col("ibtic").alias("ticker"), "gvkey")
         .unique()
-        .sort(["ticker", "gvkey"])
-        .unique(subset=["ticker"], keep="first", maintain_order=True)
     )
     link = by_sedol
     for nxt in (by_cusip, by_ibtic):
         link = pl.concat([link, nxt.join(link, on="ticker", how="anti")])
+    trading = (
+        pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
+        .select(pl.col("gvkey").cast(pl.Utf8), "eom", trading=pl.lit(True))
+        .unique()
+    )
+    announcement = ["ticker", "pends", "anndats", "pdicity"]
     parts.append(
         ibes.join(link, on="ticker", how="inner")
+        .with_columns(eom=pl.col("anndats").cast(pl.Date).dt.month_end())
+        .join(trading, on=["gvkey", "eom"], how="left")
+        .sort([*announcement, pl.col("trading").is_null(), "gvkey"])
+        .unique(announcement, keep="first", maintain_order=True)
         .select(
             source=pl.lit("ibes"),
             gvkey="gvkey",
