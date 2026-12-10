@@ -11870,7 +11870,8 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
            takes that Roe divided by HXZ_ROW_ROE_QTR_SCALE, to the US quarterly
            scale; a
            CRSP class without one takes its permco's Roe (_hxz_us_class_fill; the
-           class with the largest ME at the end of the previous month). Null
+           class with the largest ME at the end of the previous calendar month;
+           null after a gap). Null
            Roe rows are dropped last, so a class whose own report has no Roe does
            not take another class's.
     Output:
@@ -11988,7 +11989,10 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
             firm=pl.when(pl.col("source_crsp") == 1).then(pl.col("permco")).cast(pl.Int64),
             us=pl.col("excntry") == US_EXCNTRY,
             crsp=pl.col("source_crsp") == 1,
-            me_prev=pl.col("me").shift(1).over("id", order_by="eom"),
+            me_prev=pl.when(
+                pl.col("eom").shift(1).over("id", order_by="eom")
+                == pl.col("eom").dt.offset_by("-1mo").dt.month_end()
+            ).then(pl.col("me").shift(1).over("id", order_by="eom")),
         )
         .collect()
     )
