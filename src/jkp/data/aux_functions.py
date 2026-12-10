@@ -12974,6 +12974,24 @@ def compute_dhs_issuance_characteristics(
     )
 
 
+def compute_dhs_pead_signal(paths: DataPaths) -> pl.DataFrame:
+    """
+    Description:
+        The signal of the PEAD factor of Daniel, Hirshleifer and Sun (2020) on its
+        holding month: the announcement return (abr, compute_announcement_returns)
+        known at the end of month t, for holding in month t + 1.
+    Steps:
+        1) interim/announcement_return.parquet, eom moved to the next month-end.
+    Output:
+        Eager [id, date, abr], date the holding month.
+    """
+    return pl.read_parquet(paths.interim_dir / "announcement_return.parquet").select(
+        pl.col("id").cast(pl.Int64),
+        pl.col("eom").dt.offset_by("1mo").dt.month_end().alias("date"),
+        "abr",
+    )
+
+
 def _dhs_size(me: str) -> pl.Expr:
     """The authors' size split against sizemedn: B above it, S at or below it,
     null (not sorted) without ME or without a median."""
@@ -13098,7 +13116,7 @@ def assign_dhs_fin_portfolios(
 
 def assign_dhs_pead_portfolios(
     panel: pl.DataFrame,
-    abr: pl.DataFrame,
+    pead_signal: pl.DataFrame,
     size_medians: pl.DataFrame,
     min_stocks_bp: int = FACTOR_MIN_STOCKS_BP,
 ) -> pl.DataFrame:
@@ -13108,7 +13126,7 @@ def assign_dhs_pead_portfolios(
         announcement return (L, M, H), formed each month. A stock-month is sorted
         when the stock was not financial at the end of the previous month
         (is_fin_lag1; the authors screen the holding month), has an abr at the end
-        of the previous month (compute_announcement_returns) and ME then (me_lag1).
+        of the previous month (compute_dhs_pead_signal) and ME then (me_lag1).
         Breakpoints per (excntry, date) over the previous month's rows of the
         stocks in the breakpoint pool, not financial and with ME and an abr then,
         when the sort is formed (the authors take the stocks of the pool in the holding
@@ -13125,20 +13143,14 @@ def assign_dhs_pead_portfolios(
     """
     keys = ["excntry", "date"]
     lo, hi = DHS_QUINTILE_BREAKPOINTS
-    # the abr known at the end of the previous month
-    sorted_months = panel.join(
-        abr.select(
-            pl.col("id").cast(pl.Int64),
-            "abr",
-            date=pl.col("eom").dt.offset_by("1mo").dt.month_end(),
-        ),
-        on=["id", "date"],
-    ).filter(~pl.col("is_fin_lag1").fill_null(True) & pl.col("me_lag1").is_not_null())
+    sorted_months = panel.join(pead_signal, on=["id", "date"]).filter(
+        ~pl.col("is_fin_lag1").fill_null(True) & pl.col("me_lag1").is_not_null()
+    )
     # the breakpoint stocks at formation: the previous month's rows of the stocks
     # in the pool, not financial, with an abr
-    formation = panel.join(
-        abr.select(pl.col("id").cast(pl.Int64), "abr", date="eom"), on=["id", "date"]
-    ).with_columns(date=pl.col("date").dt.offset_by("1mo").dt.month_end())
+    formation = panel.with_columns(date=pl.col("date").dt.offset_by("1mo").dt.month_end()).join(
+        pead_signal, on=["id", "date"]
+    )
     breaks = country_breakpoints(
         formation,
         [("abr", lo, "abr_lo"), ("abr", hi, "abr_hi")],
@@ -13239,7 +13251,7 @@ def gen_dhs_data(
     Steps:
         1) Panel: the monthly stock panel (build_dhs_panel).
         2) Signals: NS and IR (compute_dhs_issuance_characteristics); the
-           announcement return from announcement_return.parquet.
+           announcement return on its holding month (compute_dhs_pead_signal).
         3) Portfolios: FIN (assign_dhs_fin_portfolios) and PEAD
            (assign_dhs_pead_portfolios), sized against the FF size medians
            (size_breakpoints over build_ff_firm_panel).
@@ -13253,7 +13265,7 @@ def gen_dhs_data(
     """
     panel = build_dhs_panel(paths, first_year)
     issuance = compute_dhs_issuance_characteristics(paths, first_year)
-    abr = pl.read_parquet(paths.interim_dir / "announcement_return.parquet")
+    pead_signal = compute_dhs_pead_signal(paths)
     size_medians = size_breakpoints(
         build_ff_firm_panel(paths, "monthly").with_columns(size_pool=pl.col("bp_pool")),
         FACTOR_MIN_STOCKS_BP,
@@ -13261,9 +13273,9 @@ def gen_dhs_data(
     return_data = build_dhs_return_data(
         panel,
         assign_dhs_fin_portfolios(panel, issuance, size_medians),
-        assign_dhs_pead_portfolios(panel, abr, size_medians),
+        assign_dhs_pead_portfolios(panel, pead_signal, size_medians),
     )
-    del panel, issuance, abr, size_medians
+    del panel, issuance, pead_signal, size_medians
     compute_dhs_factor_returns(return_data).rename({"date": "eom"}).write_parquet(
         monthly_factors_path
     )

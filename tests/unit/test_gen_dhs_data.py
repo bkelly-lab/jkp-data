@@ -23,6 +23,7 @@ from jkp.data.aux_functions import (
     build_dhs_panel,
     compute_dhs_factor_returns,
     compute_dhs_issuance_characteristics,
+    compute_dhs_pead_signal,
 )
 from jkp.data.config import US_EXCNTRY
 from tests.unit.test_gen_hxz_data import _write_panel_inputs
@@ -414,6 +415,22 @@ class TestComputeDhsIssuanceCharacteristics:
         assert out["port_year"].unique().to_list() == [2020]
 
 
+class TestComputeDhsPeadSignal:
+    def test_the_abr_of_month_t_is_held_in_month_t_plus_one(self, test_paths):
+        """abr of January 2020 is held in February (a leap-year month-end); of June
+        in July."""
+        pl.DataFrame(
+            {"id": [1, 1], "eom": [date(2020, 1, 31), _JUN], "abr": [0.1, 0.2]}
+        ).write_parquet(test_paths.interim_dir / "announcement_return.parquet")
+
+        out = compute_dhs_pead_signal(test_paths)
+
+        assert out.rows() == [
+            (1, date(2020, 2, 29), 0.1),
+            (1, _JUL, 0.2),
+        ]
+
+
 class TestAssignDhsFinPortfolios:
     """assign_dhs_fin_portfolios: the June NS x IR sort, held July to June."""
 
@@ -566,7 +583,7 @@ class TestAssignDhsPeadPortfolios:
         )
         out = assign_dhs_pead_portfolios(
             panel,
-            pl.DataFrame({"id": list(abr), "eom": [_JUN] * len(abr), "abr": list(abr.values())}),
+            pl.DataFrame({"id": list(abr), "date": [_JUL] * len(abr), "abr": list(abr.values())}),
             _size_medians([(US_EXCNTRY, _JUN, 10.0)]),
             min_stocks_bp=3,
         )
@@ -583,7 +600,7 @@ class TestAssignDhsPeadPortfolios:
         ).with_columns(bp_pool=(pl.col("id") != 4) | (pl.col("date") == _JUL))
         out = assign_dhs_pead_portfolios(
             panel,
-            pl.DataFrame({"id": [1, 2, 3, 4], "eom": [_JUN] * 4, "abr": [0.1, 0.2, 0.3, 0.9]}),
+            pl.DataFrame({"id": [1, 2, 3, 4], "date": [_JUL] * 4, "abr": [0.1, 0.2, 0.3, 0.9]}),
             _size_medians([(US_EXCNTRY, _JUN, 10.0)]),
             min_stocks_bp=3,
         )
@@ -598,7 +615,7 @@ class TestAssignDhsPeadPortfolios:
         )
         out = assign_dhs_pead_portfolios(
             panel,
-            pl.DataFrame({"id": [1, 2, 3], "eom": [_JUN] * 3, "abr": [0.1, 0.2, 0.3]}),
+            pl.DataFrame({"id": [1, 2, 3], "date": [_JUL] * 3, "abr": [0.1, 0.2, 0.3]}),
             _size_medians([(US_EXCNTRY, _JUN, 10.0)]),
             min_stocks_bp=3,
         )
@@ -614,7 +631,7 @@ class TestAssignDhsPeadPortfolios:
         )
         out = assign_dhs_pead_portfolios(
             panel,
-            pl.DataFrame({"id": [1, 2, 3, 4], "eom": [_JUN] * 4, "abr": [0.1, 0.2, 0.3, 0.9]}),
+            pl.DataFrame({"id": [1, 2, 3, 4], "date": [_JUL] * 4, "abr": [0.1, 0.2, 0.3, 0.9]}),
             _size_medians([(US_EXCNTRY, _JUN, 10.0)]),
             min_stocks_bp=3,
         )
@@ -625,7 +642,7 @@ class TestAssignDhsPeadPortfolios:
         panel = _panel([{"id": i, "date": d} for i in range(1, 4) for d in (_JUN, _JUL)])
         out = assign_dhs_pead_portfolios(
             panel,
-            pl.DataFrame({"id": [1, 2, 3], "eom": [_JUN] * 3, "abr": [0.1, 0.2, 0.3]}),
+            pl.DataFrame({"id": [1, 2, 3], "date": [_JUL] * 3, "abr": [0.1, 0.2, 0.3]}),
             _size_medians([(US_EXCNTRY, _JUL, 10.0)]),
             min_stocks_bp=3,
         )

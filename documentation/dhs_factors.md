@@ -45,20 +45,27 @@ factor of the authors' three-factor model.
 One code path serves every country. The functions appear in build order in
 aux_functions.py:
 
-1. `build_announcement_dates` and `compute_announcement_returns`, pipeline steps run from
-   main.py before `gen_dhs_data`, write `interim/announcement_return.parquet`,
-   which holds JKP's `abr` characteristic. The HXZ q-factors
-   (documentation/hxz_factors.md) use the same announcement dates.
+1. `build_announcement_dates` and `compute_announcement_returns`, pipeline steps
+   run from main.py before `gen_dhs_data`, write
+   `interim/announcement_return.parquet`, which holds JKP's `abr`
+   characteristic. The HXZ q-factors (documentation/hxz_factors.md) use the same
+   announcement dates.
 2. `build_dhs_panel` builds the monthly stock panel.
-3. `compute_dhs_issuance_characteristics` builds the two FIN signals,
-   `assign_dhs_fin_portfolios` the FIN portfolios and
-   `assign_dhs_pead_portfolios` the PEAD portfolios.
-4. `compute_dhs_factor_returns` turns the 12 portfolio returns (6 per factor)
+3. `compute_dhs_issuance_characteristics` builds the two FIN signals and
+   `compute_dhs_pead_signal` the PEAD signal, the `abr` of the month before the
+   holding month.
+4. `assign_dhs_fin_portfolios` and `assign_dhs_pead_portfolios` form the FIN and
+   PEAD portfolios.
+5. `build_dhs_return_data` holds them with their returns and weights each month;
+   the shared `build_daily_return_data` gives their daily rows.
+6. `compute_dhs_factor_returns` turns the 12 portfolio returns (6 per factor)
    into the two factors, monthly and daily.
 
 The stock universe, the size median, the breakpoint and portfolio-assignment
-helpers, the value-weighted portfolio returns and the daily holdings are shared
-with the Fama-French builder (documentation/ff_factors.md).
+helpers, the value-weighted portfolio returns and the daily return data are
+shared with the Fama-French builder (documentation/ff_factors.md); the financial
+screen (`is_financial`) and the Compustat Global fallback
+(`global_filer_fallback`) with the HXZ builder.
 
 ## Rules from Daniel, Hirshleifer and Sun
 
