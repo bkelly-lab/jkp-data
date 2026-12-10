@@ -11791,8 +11791,6 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
         Eager [excntry, id, date, ret, me, me_lag1, bp_pool, pool_lag1, is_fin,
         fin_lag1, size_pool_any_be, hxz_start].
     """
-    previous_month = pl.col("date").dt.offset_by("-1mo").dt.month_end()
-    lag_ok = pl.col("date").shift(1).over("sec", order_by="date") == previous_month
     panel = (
         load_factor_universe(paths, "monthly")
         .with_columns(
@@ -11809,8 +11807,8 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
             "hxz_start",
             id="sec",
             ret=pl.when(pl.col("ret_lag_dif") <= _max_return_gap("monthly")).then(pl.col("ret")),
-            me_lag1=pl.when(lag_ok).then(pl.col("me").shift(1).over("sec", order_by="date")),
-            pool_lag1=pl.when(lag_ok).then(pl.col("bp_pool").shift(1).over("sec", order_by="date")),
+            me_lag1=previous_month_value("me", "sec"),
+            pool_lag1=previous_month_value("bp_pool", "sec"),
         )
     )
     panel = panel.join(
@@ -11833,12 +11831,7 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
         "size_pool_any_be",
         "hxz_start",
         is_fin=is_fin,
-        fin_lag1=pl.coalesce(
-            pl.when(pl.col("date").shift(1).over("id", order_by="date") == previous_month).then(
-                is_fin.shift(1).over("id", order_by="date")
-            ),
-            is_fin,
-        ),
+        fin_lag1=pl.coalesce(previous_month_value(is_fin, "id"), is_fin),
     ).collect()
 
 
@@ -11852,10 +11845,10 @@ def load_hxz_security_months(paths: DataPaths) -> pl.DataFrame:
         1) world_msf [id, eom, gvkey, me], with us = excntry USA and crsp = a CRSP
            row, named and cast as in load_security_gvkeys; firm = permco on CRSP
            rows.
-        2) me_prev: the ME at the end of the previous calendar month, null when the
-           security has no row there.
+        2) me_lag1: the ME at the end of the previous calendar month, null when the
+           security has no row there (previous_month_value).
     Output:
-        Eager [id, eom, gvkey, us, crsp, me, firm, me_prev].
+        Eager [id, eom, gvkey, us, crsp, me, firm, me_lag1].
     """
     crsp = pl.col("source_crsp") == 1
     return (
@@ -11868,10 +11861,7 @@ def load_hxz_security_months(paths: DataPaths) -> pl.DataFrame:
             crsp=crsp,
             me=pl.col("me"),
             firm=pl.when(crsp).then(pl.col("permco")).cast(pl.Int64),
-            me_prev=pl.when(
-                pl.col("eom").shift(1).over("id", order_by="eom")
-                == pl.col("eom").dt.offset_by("-1mo").dt.month_end()
-            ).then(pl.col("me").shift(1).over("id", order_by="eom")),
+            me_lag1=previous_month_value("me", "id", "eom"),
         )
         .collect()
     )
@@ -11891,7 +11881,9 @@ def _hxz_quarterly_roe(paths: DataPaths) -> pl.LazyFrame:
     return (
         pl.scan_parquet(paths.interim_dir / "acc_std_qtr.parquet")
         .sort(["gvkey", "curcd", "datadate"])
-        .with_columns(count=pl.col("gvkey").cum_count().over(["gvkey", "curcd"]))
+        .with_columns(
+            count=pl.col("gvkey").cum_count().over(["gvkey", "curcd"], order_by="datadate")
+        )
         .with_columns(safe_div("ni_qtr", "be_x", "roe", mode=9))
         .select("gvkey", pl.col("datadate").cast(pl.Date), "source", "roe")
     )
@@ -11999,17 +11991,20 @@ def compute_hxz_annual_characteristics(
     Output:
         Eager [id, port_year, inv, be_a], sorted by (id, port_year).
     """
-    months = security_months
-    classes = months.filter((pl.col("eom").dt.month() == 6) & pl.col("firm").is_not_null()).select(
-        "id", "firm", "me", port_year=pl.col("eom").dt.year()
-    )
+    classes = security_months.filter(
+        (pl.col("eom").dt.month() == 6) & pl.col("firm").is_not_null()
+    ).select("id", "firm", "me", port_year=pl.col("eom").dt.year())
     records = link_fiscal_records(paths)
     return (
         records.with_columns(
             port_year=pl.col("year") + 1,
             eom=pl.col("datadate").dt.offset_by("-1y").dt.month_end(),
         )
-        .join(months.select("id", "eom", prior_row=pl.lit(True)), on=["id", "eom"], how="left")
+        .join(
+            security_months.select("id", "eom", prior_row=pl.lit(True)),
+            on=["id", "eom"],
+            how="left",
+        )
         .join(classes.select("id", "port_year", "firm"), on=["id", "port_year"], how="left")
         .select(
             "id",
@@ -12037,24 +12032,19 @@ def compute_hxz_roe_by_month(
         1) US: quarterly Roe (compute_hxz_us_quarterly_roe), usable from the month
            after the announcement (rdq, after the quarter end) to
            HXZ_US_ROE_MAX_LAG_MONTHS after the quarter end.
-        2) Elsewhere: annual and quarterly reports, on one set of windows. Annual
-           Roe is jkp's: ni_x over the be_x of 12 months earlier on acc_std_ann's
-           monthly grid (Hou, Xue and Zhang's (2020) 1-year-lagged book equity),
-           safe_div mode 4, null without a report exactly 12 months earlier, e.g.
-           after a gap year or a fiscal year-end change. Quarterly Roe is the US
-           formula on acc_std_qtr (_hxz_quarterly_roe: Compustat North America or
-           Global) times
-           QTR_TO_ANNUAL_SCALE, to the annual scale. A report without a Roe (a
-           quarter without a report 3 months earlier: a semi-annual or annual
-           reporter; a year without one 12 months earlier; book equity <= 0) is not
-           a report, so the previous one stays in force until it goes stale. Both are in USD, each record at the FX rate of its own
-           datadate. Of an annual and a quarterly report with the same period end,
-           the quarterly one. Each report is usable from the month after its
-           announcement (_report_announcements: the earliest date in
-           announcement_dates for the gvkey's period ending in that month, after it
-           and at most ANNOUNCEMENT_MAX_LAG_MONTHS later) until the firm's next report
-           becomes usable, and a stale month has no Roe: Stambaugh and Yuan's timing
-           (report_windows, with the fallback date and the staleness rule).
+        2) Elsewhere: the most recently announced annual or quarterly report is in
+           force, from the month after its announcement until the firm's next
+           report is usable or the report goes stale (report_windows, Stambaugh
+           and Yuan's timing; announcement from _report_announcements).
+           - Annual Roe: ni_x over the be_x of 12 months earlier (Hou, Xue and
+             Zhang's (2020) 1-year-lagged book equity), jkp's definition.
+           - Quarterly Roe: the US formula (_hxz_quarterly_roe, Compustat North
+             America or Global) times QTR_TO_ANNUAL_SCALE, to the annual scale.
+           - A report without a Roe (no book equity 3 or 12 months earlier, e.g. a
+             semi-annual reporter or a fiscal year-end change; book equity <= 0)
+             is not a report, so the previous one stays in force.
+           - Of an annual and a quarterly report with the same period end, the
+             quarterly one. Values in USD at the FX rate of each record's datadate.
         3) US: each quarter over its window; per (gvkey, month) the latest fiscal
            quarter wins, even with a null Roe.
         4) Each security-month takes the Roe of the gvkey on its world_msf row (for a
@@ -12065,14 +12055,13 @@ def compute_hxz_roe_by_month(
            by QTR_TO_ANNUAL_SCALE, to the US quarterly scale (global_filer_fallback);
            a CRSP class without one takes its permco's Roe (_hxz_us_class_fill; the
            class with the largest ME at the end of the previous calendar month;
-           null after a gap). Null
-           Roe rows are dropped last, so a class whose own report has no Roe does
-           not take another class's.
+           null after a gap). Null Roe rows are dropped last, so a class whose own
+           report has no Roe does not take another class's.
     Output:
         Eager [id, eom, roe], sorted by (id, eom).
     """
     fye = pl.col("datadate").dt.month_end()
-    grid = pl.col("gvkey").cum_count().over(["gvkey", "curcd"])
+    grid = pl.col("gvkey").cum_count().over(["gvkey", "curcd"], order_by="datadate")
     annual = (
         pl.scan_parquet(paths.interim_dir / "acc_std_ann.parquet")
         .sort(["gvkey", "curcd", "datadate"])
@@ -12092,7 +12081,7 @@ def compute_hxz_roe_by_month(
             quarterly=pl.lit(True),
         )
     )
-    row = (
+    ex_us = (
         pl.concat([annual, quarterly])
         .with_columns(pl.col("gvkey").cast(pl.Utf8))
         # Same period end: the quarterly report; roe only fixes the row order.
@@ -12140,14 +12129,12 @@ def compute_hxz_roe_by_month(
         .unique(subset=["gvkey", "eom"], keep="last", maintain_order=True)
         .select("gvkey", pl.col("eom").dt.month_end(), roe_us="roe", has_us=pl.lit(True))
     )
-    months = security_months
-    us_listing = pl.col("us")
     has_fallback = ~pl.col("crsp") & pl.col("global_filer").fill_null(False)
     return (
-        months.join(us.collect(), on=["gvkey", "eom"], how="left")
-        .join(row.collect(), on=["gvkey", "eom"], how="left")
+        security_months.join(us.collect(), on=["gvkey", "eom"], how="left")
+        .join(ex_us.collect(), on=["gvkey", "eom"], how="left")
         .filter(
-            pl.when(us_listing)
+            pl.when("us")
             .then(pl.col("has_us").fill_null(False) | has_fallback)
             .otherwise(pl.col("has_row").fill_null(False))
         )
@@ -12158,7 +12145,9 @@ def compute_hxz_roe_by_month(
         )
         .pipe(
             _hxz_us_class_fill,
-            months.filter(pl.col("firm").is_not_null()).select("id", "eom", "firm", me="me_prev"),
+            security_months.filter(pl.col("firm").is_not_null()).select(
+                "id", "eom", "firm", me="me_lag1"
+            ),
             "eom",
         )
         .filter(pl.col("roe").is_not_null())
@@ -12186,31 +12175,31 @@ def assign_hxz_june_portfolios(
            (the US), else BE > 0.
         3) Size 1 at or below the median, else 2; I/A 1, 2 or 3.
     Output:
-        Eager [excntry, id, port_year, sizeport, invport].
+        Eager [excntry, id, port_year, size_port, inv_port].
     """
     june = (
         monthly_panel.filter(pl.col("date").dt.month() == 6)
         .with_columns(port_year=pl.col("date").dt.year())
         .join(annual, on=["id", "port_year"], how="left")
         .with_columns(
-            elig=~pl.col("is_fin") & (pl.col("be_a") > 0) & (pl.col("me") > 0),
+            sort_elig=~pl.col("is_fin") & (pl.col("be_a") > 0) & (pl.col("me") > 0),
             size_pool=pl.col("bp_pool")
             & ~pl.col("is_fin")
             & (pl.col("size_pool_any_be") | (pl.col("be_a") > 0)),
         )
     )
     june_breaks = compute_breakpoints(
-        june, {"inv": ("inv", pl.col("elig") & pl.col("inv").is_not_null())}, min_stocks_bp
+        june, {"inv": ("inv", pl.col("sort_elig") & pl.col("inv").is_not_null())}, min_stocks_bp
     )
     return june.join(june_breaks, on=["excntry", "date"], how="left").select(
         "excntry",
         "id",
         "port_year",
-        sizeport=pl.when(pl.col("elig") & pl.col("sizemedn").is_not_null())
+        size_port=pl.when(pl.col("sort_elig") & pl.col("sizemedn").is_not_null())
         .then(_assign_bucket("me", ["sizemedn"], [1, 2]))
         .cast(pl.Int64),
-        invport=pl.when(
-            pl.col("elig") & pl.col("inv").is_not_null() & pl.col("inv_lo").is_not_null()
+        inv_port=pl.when(
+            pl.col("sort_elig") & pl.col("inv").is_not_null() & pl.col("inv_lo").is_not_null()
         )
         .then(_assign_bucket("inv", ["inv_lo", "inv_hi"], [1, 2, 3]))
         .cast(pl.Int64),
@@ -12235,26 +12224,26 @@ def assign_hxz_roe_portfolios(
            (pool_lag1; country_breakpoints), each with min_stocks_bp stocks.
         3) Roe 1, 2 or 3.
     Output:
-        Eager [excntry, id, date, roeport].
+        Eager [excntry, id, date, roe_port].
     """
     keys = ["excntry", "date"]
-    roe_m = (
+    roe_months = (
         monthly_panel.select("excntry", "id", "date", "fin_lag1", "pool_lag1")
         .join(roe, left_on=["id", "date"], right_on=["id", "eom"], how="left")
         .with_columns(roe_elig=~pl.col("fin_lag1") & pl.col("roe").is_not_null())
     )
     roe_breaks = country_breakpoints(
-        roe_m,
-        [("roe", 0.30, "roe_lo"), ("roe", 0.70, "roe_hi")],
+        roe_months,
+        [("roe", FACTOR_BP_LO_Q, "roe_lo"), ("roe", FACTOR_BP_HI_Q, "roe_hi")],
         group_keys=keys,
         pool=pl.col("pool_lag1").fill_null(False) & pl.col("roe_elig"),
         min_stocks=min_stocks_bp,
     )
-    return roe_m.join(roe_breaks, on=keys, how="left").select(
+    return roe_months.join(roe_breaks, on=keys, how="left").select(
         "excntry",
         "id",
         "date",
-        roeport=pl.when(pl.col("roe_elig") & pl.col("roe_lo").is_not_null())
+        roe_port=pl.when(pl.col("roe_elig") & pl.col("roe_lo").is_not_null())
         .then(_assign_bucket("roe", ["roe_lo", "roe_hi"], [1, 2, 3]))
         .cast(pl.Int64),
     )
@@ -12277,7 +12266,8 @@ def build_hxz_return_data(
         2) Rows from hxz_start on; w = me_lag1, the ME at the end of the previous
            month.
     Output:
-        Eager [excntry, id, date, ret, w, sizeport, invport, roeport].
+        Eager [excntry, id, sec, date, ret, w, size_port, inv_port, roe_port]; sec,
+        the holding, is the security, as id.
     """
     return (
         monthly_panel.with_columns(port_year=july_june_year())
@@ -12289,53 +12279,24 @@ def build_hxz_return_data(
             "id",
             pl.col("date").dt.month_end(),
             "ret",
-            "sizeport",
-            "invport",
-            "roeport",
+            "size_port",
+            "inv_port",
+            "roe_port",
+            sec="id",
             w=pl.col("me_lag1"),
         )
     )
 
 
-def build_hxz_daily_return_data(
-    paths: DataPaths, monthly_return_data: pl.DataFrame
-) -> pl.DataFrame:
-    """
-    Description:
-        The daily rows the factors are computed from: each stock held in all three
-        sorts that month, on each of the month's trading days, weighted by its ME at
-        the end of the previous trading day (build_daily_return_data), with the
-        month's portfolios.
-    Steps:
-        1) Monthly rows with a size, I/A and Roe portfolio.
-        2) Their trading days (build_daily_return_data), carrying the month's
-           portfolios.
-    Output:
-        Eager [excntry, id, sec, date, ret, w, sizeport, invport, roeport].
-    """
-    ports = ["sizeport", "invport", "roeport"]
-    held = monthly_return_data.filter(pl.all_horizontal(pl.col(ports).is_not_null()))
-    return build_daily_return_data(
-        paths,
-        held.select("excntry", "id", "date", "ret", "w", *ports, sec="id"),
-        pl.when(pl.col("me") > 0)
-        .then(pl.col("me"))
-        .forward_fill()
-        .shift(1)
-        .fill_null(pl.col("w_month")),
-        label_cols=tuple(ports),
-    )
-
-
 def compute_hxz_factor_returns(
-    panel: pl.DataFrame, min_stocks_pf: int = FACTOR_MIN_STOCKS_PF
+    return_data: pl.DataFrame, min_stocks_pf: int = FACTOR_MIN_STOCKS_PF
 ) -> pl.DataFrame:
     """
     Description:
         HXZ factor returns per (excntry, date) from the 18 size x I/A x Roe
         portfolios, value-weighted by w (compute_portfolio_returns): monthly the ME
         at the end of the previous month, daily the ME at the end of the previous
-        trading day (build_hxz_daily_return_data). A portfolio
+        trading day (build_daily_return_data). A portfolio
         with fewer than min_stocks_pf stocks is null, in every country.
     Steps:
         1) The 18 portfolio returns, hxz_S<size>I<I/A>R<Roe>.
@@ -12347,8 +12308,8 @@ def compute_hxz_factor_returns(
         [excntry, date, me_hxz, ia_hxz, roe_hxz], sorted by (excntry, date).
     """
     labels = [f"S{i}I{j}R{k}" for i in (1, 2) for j in (1, 2, 3) for k in (1, 2, 3)]
-    frame = panel.filter(pl.col("w").is_finite() & pl.col("ret").is_finite()).with_columns(
-        hxz_port=pl.format("S{}I{}R{}", "sizeport", "invport", "roeport"),
+    frame = return_data.filter(pl.col("w").is_finite() & pl.col("ret").is_finite()).with_columns(
+        hxz_port=pl.format("S{}I{}R{}", "size_port", "inv_port", "roe_port"),
     )
     vw = compute_portfolio_returns(frame, "hxz", labels, min_stocks_pf)
     return vw.select(
@@ -12400,7 +12361,7 @@ def gen_hxz_data(
         4) Return data: monthly rows from each row's hxz_start, weighted by ME at
            the end of the previous month (build_hxz_return_data); daily, the monthly
            holdings on each trading day, weighted by ME at the end of the previous
-           trading day (build_hxz_daily_return_data).
+           trading day (build_daily_return_data).
         5) Factor returns at both frequencies (compute_hxz_factor_returns).
     Output:
         - <monthly_factors_path> [excntry, eom, me_hxz, ia_hxz, roe_hxz]
@@ -12419,7 +12380,19 @@ def gen_hxz_data(
     compute_hxz_factor_returns(monthly_return_data, FACTOR_MIN_STOCKS_PF).rename(
         {"date": "eom"}
     ).write_parquet(monthly_factors_path)
-    daily_return_data = build_hxz_daily_return_data(paths, monthly_return_data)
+    ports = ["size_port", "inv_port", "roe_port"]
+    daily_return_data = build_daily_return_data(
+        paths,
+        # Only stocks in all three sorts are held; without this filter the daily
+        # rows would include every stock (same factors, far more memory).
+        monthly_return_data.filter(pl.all_horizontal(pl.col(ports).is_not_null())),
+        pl.when(pl.col("me") > 0)
+        .then(pl.col("me"))
+        .forward_fill()
+        .shift(1)
+        .fill_null(pl.col("w_month")),
+        label_cols=tuple(ports),
+    )
     del monthly_return_data
     compute_hxz_factor_returns(daily_return_data, FACTOR_MIN_STOCKS_PF).write_parquet(
         daily_factors_path

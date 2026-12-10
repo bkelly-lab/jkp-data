@@ -1050,16 +1050,16 @@ class TestAssignHxzPortfolios:
     def test_june_sort_held_july_to_june(self):
         """The June 2020 sort is held from July 2020 to June 2021."""
         out = self._classify()
-        assert out["sizeport"].to_list() == [None, 1, 1, 1]
-        assert out["invport"].to_list() == [None, 1, 1, 1]
+        assert out["size_port"].to_list() == [None, 1, 1, 1]
+        assert out["inv_port"].to_list() == [None, 1, 1, 1]
 
     def test_roe_attached_by_month(self):
         out = self._classify()
-        assert out["roeport"].to_list() == [1, 1, 1, 1]
+        assert out["roe_port"].to_list() == [1, 1, 1, 1]
 
     def test_financial_firm_enters_no_sort(self):
         out = self._classify(is_fin=True)
-        for col in ("sizeport", "invport", "roeport"):
+        for col in ("size_port", "inv_port", "roe_port"):
             assert out[col].null_count() == out.height
 
     @staticmethod
@@ -1111,7 +1111,7 @@ class TestAssignHxzPortfolios:
     def test_size_median_split(self):
         out = self._sort_july([{"id": i, "me": i * 10.0} for i in range(1, 5)])
         # median of 10, 20, 30, 40 is 20 (QUANTILE_DISC)
-        assert out["sizeport"].to_list() == [1, 1, 2, 2]
+        assert out["size_port"].to_list() == [1, 1, 2, 2]
 
     def test_us_size_median_counts_missing_be(self):
         """The US median pools non-financials with a missing BE (id 3), not
@@ -1123,7 +1123,7 @@ class TestAssignHxzPortfolios:
             {"id": 5, "me": 1.0, "is_fin": True},
         ]
         # pool me = 10, 20, 30: median 20; without id 3 it would be 10
-        assert self._sort_july(rows)["sizeport"].to_list() == [1, 1, None, None]
+        assert self._sort_july(rows)["size_port"].to_list() == [1, 1, None, None]
 
     def test_ex_us_size_median_needs_positive_be(self):
         rows = [
@@ -1132,22 +1132,22 @@ class TestAssignHxzPortfolios:
             {"id": 3, "excntry": "GBR", "me": 30.0, "be_a": None},
         ]
         # pool me = 10, 20: median 10
-        assert self._sort_july(rows)["sizeport"].to_list() == [1, 2, None]
+        assert self._sort_july(rows)["size_port"].to_list() == [1, 2, None]
 
     def test_ia_and_roe_terciles(self):
         """0.1..1.0: 30th percentile 0.3, 70th 0.7 (QUANTILE_DISC)."""
         rows = [{"id": i, "inv": i / 10, "roe": i / 10} for i in range(1, 11)]
         out = self._sort_july(rows)
         terciles = [1, 1, 1, 2, 2, 2, 2, 3, 3, 3]
-        assert out["invport"].to_list() == terciles
-        assert out["roeport"].to_list() == terciles
+        assert out["inv_port"].to_list() == terciles
+        assert out["roe_port"].to_list() == terciles
 
     def test_ineligible_gets_no_size_or_ia_port(self):
         rows = [{"id": 1, "be_a": -1.0}] + [{"id": i, "me": i * 10.0} for i in range(2, 12)]
         out = self._sort_july(rows)
-        assert out["sizeport"][0] is None
-        assert out["invport"][0] is None
-        assert out["sizeport"][1:].null_count() == 0
+        assert out["size_port"][0] is None
+        assert out["inv_port"][0] is None
+        assert out["size_port"][1:].null_count() == 0
 
     def test_financial_or_null_roe_gets_no_roe_port_and_no_say(self):
         """A financial (id 11, roe -5) or a null Roe (id 12) is not sorted and does
@@ -1155,7 +1155,7 @@ class TestAssignHxzPortfolios:
         rows = [{"id": i, "roe": i / 10} for i in range(1, 11)]
         rows += [{"id": 11, "roe": -5.0, "is_fin": True}, {"id": 12, "roe": None}]
         out = self._sort_july(rows)
-        assert out["roeport"].to_list() == [1, 1, 1, 2, 2, 2, 2, 3, 3, 3, None, None]
+        assert out["roe_port"].to_list() == [1, 1, 1, 2, 2, 2, 2, 3, 3, 3, None, None]
 
     def test_roe_sort_reads_financial_at_formation(self):
         """The Roe sort is formed at the end of the previous month: a stock financial
@@ -1166,7 +1166,7 @@ class TestAssignHxzPortfolios:
             {"id": 12, "roe": 5.0, "fin_lag1": True},
         ]
         out = self._sort_july(rows)
-        assert out["roeport"].to_list()[10:] == [3, None]
+        assert out["roe_port"].to_list()[10:] == [3, None]
 
     def test_outside_pool_sorted_on_pool_breakpoints(self):
         """Non-pool stocks (roe -1 and 5) don't move the breakpoints but are sorted."""
@@ -1176,7 +1176,7 @@ class TestAssignHxzPortfolios:
             {"id": 12, "roe": 5.0, "bp_pool": False},
         ]
         out = self._sort_july(rows)
-        assert out["roeport"].to_list() == [1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 1, 3]
+        assert out["roe_port"].to_list() == [1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 1, 3]
 
     def test_roe_pool_is_the_previous_months(self):
         """Stocks in the pool now but not at the end of the previous month (roe -1
@@ -1187,22 +1187,22 @@ class TestAssignHxzPortfolios:
             {"id": 12, "roe": 5.0, "pool_lag1": False},
         ]
         out = self._sort_july(rows)
-        assert out["roeport"].to_list() == [1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 1, 3]
+        assert out["roe_port"].to_list() == [1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 1, 3]
 
     def test_ia_breakpoints_need_min_stocks_with_an_ia(self):
         """12 eligible pool stocks, 3 with an I/A: below the 10-stock minimum, so no
         I/A portfolios, while the size sort (12 stocks) goes ahead."""
         rows = [{"id": i, "inv": i / 10 if i <= 3 else None} for i in range(1, 13)]
         out = self._sort_july(rows, min_stocks_bp=FACTOR_MIN_STOCKS_BP)
-        assert out["invport"].is_null().all()
-        assert out["sizeport"].null_count() == 0
+        assert out["inv_port"].is_null().all()
+        assert out["size_port"].null_count() == 0
 
     def test_countries_sorted_separately(self):
         """Each country has its own median: every stock in the big-stock country is
         not big by the small-stock country's median."""
         rows = [{"id": i, "excntry": "GBR", "me": float(i)} for i in range(1, 5)]
         rows += [{"id": 10 + i, "excntry": "DEU", "me": 100.0 * i} for i in range(1, 5)]
-        assert self._sort_july(rows)["sizeport"].to_list() == [1, 1, 2, 2, 1, 1, 2, 2]
+        assert self._sort_july(rows)["size_port"].to_list() == [1, 1, 2, 2, 1, 1, 2, 2]
 
     @pytest.mark.parametrize("excntry", ["DEU", "USA"])
     def test_below_min_stocks_bp_gets_no_ports(self, excntry):
@@ -1211,7 +1211,7 @@ class TestAssignHxzPortfolios:
             for i in range(1, FACTOR_MIN_STOCKS_BP)
         ]
         out = self._sort_july(rows, min_stocks_bp=FACTOR_MIN_STOCKS_BP)
-        for col in ("sizeport", "invport", "roeport"):
+        for col in ("size_port", "inv_port", "roe_port"):
             assert out[col].is_null().all()
 
 
@@ -1219,18 +1219,18 @@ class TestComputeHxzFactorReturns:
     """Tests for compute_hxz_factor_returns: 18-bucket VW → me_hxz, ia_hxz, roe_hxz."""
 
     def _make_panel(self, buckets_data):
-        """Build a panel with sizeport/invport/roeport pre-assigned."""
+        """Build a panel with size_port/inv_port/roe_port pre-assigned."""
         return pl.DataFrame(buckets_data).with_columns(
             pl.col("date").cast(pl.Date),
             pl.col("ret", "w").cast(pl.Float64),
-            pl.col("sizeport", "invport", "roeport").cast(pl.Int64),
+            pl.col("size_port", "inv_port", "roe_port").cast(pl.Int64),
         )
 
     def test_me_hxz_sign(self):
         """me_hxz = avg(small) - avg(big): small positive return, big negative → positive factor."""
         rows = []
         date_ = date(2020, 1, 31)
-        # Small (sizeport=1) stocks: all R2 (neutral), all I2 → avg ret = 0.10
+        # Small (size_port=1) stocks: all R2 (neutral), all I2 → avg ret = 0.10
         for i in range(5):
             rows.append(
                 {
@@ -1239,12 +1239,12 @@ class TestComputeHxzFactorReturns:
                     "date": date_,
                     "ret": 0.10,
                     "w": 1.0,
-                    "sizeport": 1,
-                    "invport": 2,
-                    "roeport": 2,
+                    "size_port": 1,
+                    "inv_port": 2,
+                    "roe_port": 2,
                 }
             )
-        # Big (sizeport=2) stocks: all R2, all I2 → avg ret = -0.05
+        # Big (size_port=2) stocks: all R2, all I2 → avg ret = -0.05
         for i in range(5, 10):
             rows.append(
                 {
@@ -1253,9 +1253,9 @@ class TestComputeHxzFactorReturns:
                     "date": date_,
                     "ret": -0.05,
                     "w": 1.0,
-                    "sizeport": 2,
-                    "invport": 2,
-                    "roeport": 2,
+                    "size_port": 2,
+                    "inv_port": 2,
+                    "roe_port": 2,
                 }
             )
         df = self._make_panel(rows)
@@ -1274,9 +1274,9 @@ class TestComputeHxzFactorReturns:
                     "date": date_,
                     "ret": 0.05,
                     "w": 1.0,
-                    "sizeport": 1,
-                    "invport": 1,
-                    "roeport": 2,
+                    "size_port": 1,
+                    "inv_port": 1,
+                    "roe_port": 2,
                 }
             )  # I1
         for i in range(5, 10):
@@ -1287,9 +1287,9 @@ class TestComputeHxzFactorReturns:
                     "date": date_,
                     "ret": -0.02,
                     "w": 1.0,
-                    "sizeport": 1,
-                    "invport": 3,
-                    "roeport": 2,
+                    "size_port": 1,
+                    "inv_port": 3,
+                    "roe_port": 2,
                 }
             )  # I3
         df = self._make_panel(rows)
@@ -1308,9 +1308,9 @@ class TestComputeHxzFactorReturns:
                     "date": date_,
                     "ret": 0.08,
                     "w": 1.0,
-                    "sizeport": 1,
-                    "invport": 2,
-                    "roeport": 3,
+                    "size_port": 1,
+                    "inv_port": 2,
+                    "roe_port": 3,
                 }
             )  # R3
         for i in range(5, 10):
@@ -1321,9 +1321,9 @@ class TestComputeHxzFactorReturns:
                     "date": date_,
                     "ret": -0.03,
                     "w": 1.0,
-                    "sizeport": 1,
-                    "invport": 2,
-                    "roeport": 1,
+                    "size_port": 1,
+                    "inv_port": 2,
+                    "roe_port": 1,
                 }
             )  # R1
         df = self._make_panel(rows)
@@ -1343,9 +1343,9 @@ class TestComputeHxzFactorReturns:
                 "date": date_,
                 "ret": 0.10,
                 "w": 1.0,
-                "sizeport": 1,
-                "invport": 2,
-                "roeport": 2,
+                "size_port": 1,
+                "inv_port": 2,
+                "roe_port": 2,
             },
             # Large stocks with enough to fill all S2 buckets meaningfully
             {
@@ -1354,9 +1354,9 @@ class TestComputeHxzFactorReturns:
                 "date": date_,
                 "ret": -0.05,
                 "w": 1.0,
-                "sizeport": 2,
-                "invport": 2,
-                "roeport": 2,
+                "size_port": 2,
+                "inv_port": 2,
+                "roe_port": 2,
             },
         ]
         df = self._make_panel(rows)
@@ -1379,9 +1379,9 @@ class TestComputeHxzFactorReturns:
                 "date": date_,
                 "ret": r,
                 "w": 1.0,
-                "sizeport": 1,
-                "invport": 2,
-                "roeport": 2,
+                "size_port": 1,
+                "inv_port": 2,
+                "roe_port": 2,
             }
             for i, r in enumerate(rets)
         ] + [
@@ -1391,9 +1391,9 @@ class TestComputeHxzFactorReturns:
                 "date": date_,
                 "ret": 0.0,
                 "w": 1.0,
-                "sizeport": 2,
-                "invport": 2,
-                "roeport": 2,
+                "size_port": 2,
+                "inv_port": 2,
+                "roe_port": 2,
             }
             for i in range(4)
         ]
@@ -1413,9 +1413,9 @@ class TestComputeHxzFactorReturns:
                 "date": date_,
                 "ret": 0.01,
                 "w": 1.0,
-                "sizeport": 1,
-                "invport": 2,
-                "roeport": 2,
+                "size_port": 1,
+                "inv_port": 2,
+                "roe_port": 2,
             },
         ]
         df = self._make_panel(rows)
@@ -1433,9 +1433,9 @@ class TestComputeHxzFactorReturns:
                 "date": date_,
                 "ret": 0.99,
                 "w": None,
-                "sizeport": 1,
-                "invport": 2,
-                "roeport": 2,
+                "size_port": 1,
+                "inv_port": 2,
+                "roe_port": 2,
             },
             {
                 "excntry": "USA",
@@ -1443,9 +1443,9 @@ class TestComputeHxzFactorReturns:
                 "date": date_,
                 "ret": 0.01,
                 "w": 1.0,
-                "sizeport": 1,
-                "invport": 2,
-                "roeport": 2,
+                "size_port": 1,
+                "inv_port": 2,
+                "roe_port": 2,
             },
             {
                 "excntry": "USA",
@@ -1453,9 +1453,9 @@ class TestComputeHxzFactorReturns:
                 "date": date_,
                 "ret": 0.0,
                 "w": 1.0,
-                "sizeport": 2,
-                "invport": 2,
-                "roeport": 2,
+                "size_port": 2,
+                "inv_port": 2,
+                "roe_port": 2,
             },
         ]
         df = self._make_panel(rows)
@@ -1472,9 +1472,9 @@ class TestComputeHxzFactorReturns:
                 "date": date(2020, 2, 28),
                 "ret": 0.01,
                 "w": 1.0,
-                "sizeport": 1,
-                "invport": 2,
-                "roeport": 2,
+                "size_port": 1,
+                "inv_port": 2,
+                "roe_port": 2,
             },
             {
                 "excntry": "USA",
@@ -1482,9 +1482,9 @@ class TestComputeHxzFactorReturns:
                 "date": date(2020, 1, 31),
                 "ret": 0.01,
                 "w": 1.0,
-                "sizeport": 1,
-                "invport": 2,
-                "roeport": 2,
+                "size_port": 1,
+                "inv_port": 2,
+                "roe_port": 2,
             },
         ]
         df = self._make_panel(rows)
