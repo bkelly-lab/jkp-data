@@ -12181,15 +12181,16 @@ def assign_hxz_june_portfolios(
         monthly_panel.filter(pl.col("date").dt.month() == 6)
         .with_columns(port_year=pl.col("date").dt.year())
         .join(annual, on=["id", "port_year"], how="left")
-        .with_columns(
-            sort_elig=~pl.col("is_fin") & (pl.col("be_a") > 0) & (pl.col("me") > 0),
-            size_pool=pl.col("bp_pool")
-            & ~pl.col("is_fin")
-            & (pl.col("size_pool_any_be") | (pl.col("be_a") > 0)),
-        )
+        .with_columns(sort_elig=~pl.col("is_fin") & (pl.col("be_a") > 0) & (pl.col("me") > 0))
+    )
+    size_pool = (
+        pl.col("bp_pool") & ~pl.col("is_fin") & (pl.col("size_pool_any_be") | (pl.col("be_a") > 0))
     )
     june_breaks = compute_breakpoints(
-        june, {"inv": ("inv", pl.col("sort_elig") & pl.col("inv").is_not_null())}, min_stocks_bp
+        june,
+        size_pool,
+        {"inv": ("inv", pl.col("sort_elig") & pl.col("inv").is_not_null())},
+        min_stocks_bp,
     )
     return june.join(june_breaks, on=["excntry", "date"], how="left").select(
         "excntry",
@@ -12277,7 +12278,7 @@ def build_hxz_return_data(
         .select(
             "excntry",
             "id",
-            pl.col("date").dt.month_end(),
+            "date",
             "ret",
             "size_port",
             "inv_port",
