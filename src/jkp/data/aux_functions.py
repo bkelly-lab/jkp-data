@@ -11980,9 +11980,9 @@ def compute_hxz_annual_characteristics(
 ) -> pl.DataFrame:
     """
     Description:
-        HXZ I/A and annual book equity for every security, keyed by the July-June
-        year they apply to: port_year y uses the fiscal year ending in calendar
-        year y-1. The June sorts read this table. The records and the link are the
+        HXZ I/A and annual book equity for every security, keyed by the June
+        month end of the sort they enter (formation_eom): June 30 of year y uses
+        the fiscal year ending in calendar year y-1. The June sorts read this table. The records and the link are the
         FF builder's: JKP's fiscal records (link_fiscal_records; I/A is
         at_gr1, BE is be_x, null when BE <= 0),
         linked through the gvkey on the security's June-y world_msf row
@@ -12001,33 +12001,34 @@ def compute_hxz_annual_characteristics(
         3) A CRSP class without its own record takes its permco's
            (_hxz_us_class_fill).
     Output:
-        Eager [id, port_year, inv, be_a], sorted by (id, port_year).
+        Eager [id, formation_eom, inv, be_a], sorted by (id, formation_eom).
     """
     classes = security_months.filter(
         (pl.col("eom").dt.month() == 6) & pl.col("firm").is_not_null()
-    ).select("id", "firm", "me", port_year=pl.col("eom").dt.year())
+    ).select("id", "firm", "me", formation_eom="eom")
     records = link_fiscal_records(paths)
     return (
-        records.with_columns(
-            port_year=pl.col("year") + 1,
-            eom=pl.col("datadate").dt.offset_by("-1y").dt.month_end(),
-        )
+        records.with_columns(eom=pl.col("datadate").dt.offset_by("-1y").dt.month_end())
         .join(
             security_months.select("id", "eom", prior_row=pl.lit(True)),
             on=["id", "eom"],
             how="left",
         )
-        .join(classes.select("id", "port_year", "firm"), on=["id", "port_year"], how="left")
+        .join(
+            classes.select("id", "formation_eom", "firm"),
+            on=["id", "formation_eom"],
+            how="left",
+        )
         .select(
             "id",
-            "port_year",
+            "formation_eom",
             inv=pl.when(pl.col("firm").is_null() | pl.col("prior_row").fill_null(False)).then(
                 pl.col("inv")
             ),
             be_a=pl.col("be"),
         )
-        .pipe(_hxz_us_class_fill, classes, "port_year")
-        .sort("id", "port_year")
+        .pipe(_hxz_us_class_fill, classes, "formation_eom")
+        .sort("id", "formation_eom")
     )
 
 
@@ -12179,7 +12180,7 @@ def assign_hxz_june_portfolios(
         in the US, size_grp elsewhere), each with min_stocks_bp pool stocks.
     Steps:
         1) June rows of the monthly panel joined to the annual characteristics
-           (compute_hxz_annual_characteristics) on (id, June year); eligible when
+           (compute_hxz_annual_characteristics) on (id, June month end); eligible when
            not financial with BE > 0 and ME > 0.
         2) The size median and the I/A 30th and 70th percentiles over the eligible
            pool stocks with an I/A (compute_breakpoints). The size pool is the
@@ -12187,12 +12188,12 @@ def assign_hxz_june_portfolios(
            (the US), else BE > 0.
         3) Size 1 at or below the median, else 2; I/A 1, 2 or 3.
     Output:
-        Eager [excntry, id, port_year, size_port, inv_port].
+        Eager [excntry, id, formation_eom, size_port, inv_port].
     """
     june = (
         monthly_panel.filter(pl.col("date").dt.month() == 6)
-        .with_columns(port_year=pl.col("date").dt.year())
-        .join(annual, on=["id", "port_year"], how="left")
+        .with_columns(formation_eom="date")
+        .join(annual, on=["id", "formation_eom"], how="left")
         .with_columns(sort_elig=~pl.col("is_fin") & (pl.col("be_a") > 0) & (pl.col("me") > 0))
     )
     size_pool = (
@@ -12207,7 +12208,7 @@ def assign_hxz_june_portfolios(
     return june.join(june_breaks, on=["excntry", "date"], how="left").select(
         "excntry",
         "id",
-        "port_year",
+        "formation_eom",
         size_port=pl.when(pl.col("sort_elig") & pl.col("sizemedn").is_not_null())
         .then(_assign_bucket("me", ["sizemedn"], [1, 2]))
         .cast(pl.Int64),
@@ -12274,7 +12275,7 @@ def build_hxz_return_data(
         (HXZ_US_START in the US, HXZ_ROW_START elsewhere). The start applies after
         the sorts, so the first months take the previous June's portfolios.
     Steps:
-        1) The June assignments on (excntry, id, July-June year), the Roe
+        1) The June assignments on (excntry, id, formation_eom), the Roe
            assignments on (excntry, id, month).
         2) Rows from hxz_start on; w = me_lag1, the ME at the end of the previous
            month.
@@ -12283,8 +12284,8 @@ def build_hxz_return_data(
         the holding, is the security, as id.
     """
     return (
-        monthly_panel.with_columns(port_year=july_june_year())
-        .join(june_assignments, on=["excntry", "id", "port_year"], how="left")
+        monthly_panel.with_columns(formation_eom=formation_eom())
+        .join(june_assignments, on=["excntry", "id", "formation_eom"], how="left")
         .join(roe_assignments, on=["excntry", "id", "date"], how="left")
         .filter(pl.col("date") >= pl.col("hxz_start"))
         .select(
@@ -12364,7 +12365,7 @@ def gen_hxz_data(
     Steps:
         1) Panel: the monthly stock panel (build_hxz_panel).
         2) Signals, linked through the world_msf security-months
-           (load_hxz_security_months): I/A and annual BE by July-June year
+           (load_hxz_security_months): I/A and annual BE by June sort (formation_eom)
            (compute_hxz_annual_characteristics) and Roe by month
            (compute_hxz_roe_by_month, with the US quarters of
            compute_hxz_us_quarterly_roe, from the announcement dates main.py builds
