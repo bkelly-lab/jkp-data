@@ -12778,7 +12778,7 @@ def build_dhs_panel(paths: DataPaths, first_year: int = DHS_FIRST_YEAR) -> pl.Da
         2) Keep rows with a return and ME > 0; null ME where last_day_prc is false.
         3) is_fin from JKP's world_msf (is_financial); fin_june, FIN's financial
            screen at formation: is_fin of the stock's last world_msf month up to the
-           June that starts the July-June year, else the month's.
+           June the portfolio was formed (formation_eom), else the month's.
         4) me_lag1, the weight, and fin_lag1, PEAD's financial screen at
            formation: ME and is_fin of the stock's previous kept row when that row is
            the previous calendar month, else null.
@@ -12811,14 +12811,14 @@ def build_dhs_panel(paths: DataPaths, first_year: int = DHS_FIRST_YEAR) -> pl.Da
             on=["id", "date"],
             how="left",
         )
-        .with_columns(is_fin=is_financial(), june_formation=pl.date(july_june_year(), 6, 30))
+        .with_columns(is_fin=is_financial(), formation_eom=formation_eom())
         # FIN's screen at formation: the stock's last world_msf month up to the June
-        .sort("june_formation")
+        .sort("formation_eom")
         .join_asof(
-            industry_codes.select("id", june_formation="eom", fin_june=is_financial()).sort(
-                "june_formation"
+            industry_codes.select("id", formation_eom="eom", fin_june=is_financial()).sort(
+                "formation_eom"
             ),
-            on="june_formation",
+            on="formation_eom",
             by="id",
         )
         .with_columns(fin_june=pl.coalesce("fin_june", "is_fin"))
@@ -12847,7 +12847,8 @@ def select_dhs_reports(paths: DataPaths) -> pl.LazyFrame:
     """
     Description:
         The fiscal reports the FIN signals use, per rule: the latest acc_std_ann
-        report of each gvkey and calendar year of its fiscal year end (year). The
+        report of each gvkey and June sort it first enters (formation_eom, the June
+        after the calendar year of its fiscal year end). The
         US rule takes every report, as the authors' code; the ex-US rule only those
         known at the June sort (add_known_at_june), so an earlier report of the
         year that was public by June takes the place of a later one.
@@ -12855,9 +12856,9 @@ def select_dhs_reports(paths: DataPaths) -> pl.LazyFrame:
         1) JKP's annual accounting with a gvkey and a source, flagged known or not
            at the June sort.
         2) One copy per rule (us_rule); the ex-US copy keeps the known reports.
-        3) The latest report per (gvkey, year, us_rule).
+        3) The latest report per (gvkey, formation_eom, us_rule).
     Output:
-        Lazy [gvkey, datadate, source, be_x, csho_gr1, year, us_rule].
+        Lazy [gvkey, datadate, source, be_x, csho_gr1, formation_eom, us_rule].
     """
     jkp_acc = (
         pl.scan_parquet(paths.interim_dir / "acc_std_ann.parquet")
@@ -12868,7 +12869,7 @@ def select_dhs_reports(paths: DataPaths) -> pl.LazyFrame:
             "source",
             "be_x",
             "csho_gr1",
-            year=pl.col("datadate").dt.year().cast(pl.Int32),
+            formation_eom=pl.date(pl.col("datadate").dt.year() + 1, 6, 30),
         )
     )
     return (
@@ -12876,8 +12877,8 @@ def select_dhs_reports(paths: DataPaths) -> pl.LazyFrame:
         .lazy()
         .join(pl.LazyFrame({"us_rule": [True, False]}), how="cross")
         .filter(pl.col("us_rule") | pl.col("known_at_june"))
-        .sort("gvkey", "us_rule", "year", "datadate")
-        .unique(["gvkey", "year", "us_rule"], keep="last", maintain_order=True)
+        .sort("gvkey", "us_rule", "formation_eom", "datadate")
+        .unique(["gvkey", "formation_eom", "us_rule"], keep="last", maintain_order=True)
         .drop("known_at_june")
     )
 
@@ -12888,7 +12889,7 @@ def link_dhs_reports_to_securities(
     """
     Description:
         Each report of select_dhs_reports linked to its securities, one per
-        security, rule and year, with the book equity of the previous fiscal year.
+        security, rule and June sort, with the book equity of the previous fiscal year.
         US rule, as the authors' code: a report goes to the securities that
         carried its gvkey at the end of its fiscal period, from Compustat fiscal
         year first_year; the previous book equity is the security's, so for a CRSP
@@ -12904,10 +12905,10 @@ def link_dhs_reports_to_securities(
            securities: the US rule on US ones, the ex-US rule on those without
            CRSP data.
         2) The ex-US fiscal-year-end fallback for June securities without a link.
-        3) The latest report per (id, us_rule, year); be_prev, the previous fiscal
+        3) The latest report per (id, us_rule, formation_eom); be_prev, the previous fiscal
            year's be_x of the security (US rule) or of the gvkey (ex-US rule).
     Output:
-        Lazy [gvkey, datadate, source, be_x, csho_gr1, year, compustat_fyear,
+        Lazy [gvkey, datadate, source, be_x, csho_gr1, formation_eom, compustat_fyear,
         us_rule, id, us, crsp, be_prev]; compustat_fyear is Compustat's fiscal year.
     """
     us_rule = pl.col("us_rule")
@@ -12917,18 +12918,14 @@ def link_dhs_reports_to_securities(
         pl.Int32
     )
     # US rule: the fiscal period end; ex-US rule: the June after the fiscal year
-    link_month = (
-        pl.when(us_rule)
-        .then(pl.col("datadate").dt.month_end())
-        .otherwise(pl.col("datadate").dt.offset_by("1y").dt.replace(month=6, day=30))
-    )
+    link_month = pl.when(us_rule).then(pl.col("datadate").dt.month_end()).otherwise("formation_eom")
     linked_cols = [
         "gvkey",
         "datadate",
         "source",
         "be_x",
         "csho_gr1",
-        "year",
+        "formation_eom",
         "compustat_fyear",
         "us_rule",
         "id",
@@ -12939,7 +12936,7 @@ def link_dhs_reports_to_securities(
     reports_in_sample = reports.with_columns(compustat_fyear=compustat_fyear).filter(
         pl.when(us_rule)
         .then(pl.col("compustat_fyear") >= first_year)
-        .otherwise(pl.col("year") + 1 >= first_year)
+        .otherwise(pl.col("formation_eom").dt.year() >= first_year)
     )
     at_link_month = reports_in_sample.join(
         security_gvkeys.filter(pl.col("gvkey").is_not_null()),
@@ -12947,7 +12944,7 @@ def link_dhs_reports_to_securities(
         right_on=["us_rule", "gvkey", "eom"],
     ).select(linked_cols)
     june_securities = security_gvkeys.filter(~us_rule & (pl.col("eom").dt.month() == 6)).select(
-        "id", year=pl.col("eom").dt.year().cast(pl.Int32) - 1
+        "id", formation_eom="eom"
     )
     # a report goes to the securities that carried its gvkey at the end of its fiscal period
     at_fiscal_end = (
@@ -12958,22 +12955,27 @@ def link_dhs_reports_to_securities(
             right_on=["us_rule", "gvkey", "eom"],
         )
         .select(linked_cols)
-        .join(june_securities, on=["id", "year"], how="semi")
-        .join(at_link_month.filter(~us_rule), on=["id", "year"], how="anti")
+        .join(june_securities, on=["id", "formation_eom"], how="semi")
+        .join(at_link_month.filter(~us_rule), on=["id", "formation_eom"], how="anti")
     )
-    along_security = {"partition_by": by_rule, "order_by": "year"}
+    along_security = {"partition_by": by_rule, "order_by": "formation_eom"}
     return (
         pl.concat([at_link_month, at_fiscal_end])
-        .sort(*by_rule, "year", "datadate", "gvkey")
-        .unique([*by_rule, "year"], keep="last", maintain_order=True)
+        .sort(*by_rule, "formation_eom", "datadate", "gvkey")
+        .unique([*by_rule, "formation_eom"], keep="last", maintain_order=True)
         .with_columns(
             be_prev_security=pl.when(
-                pl.col("year") - pl.col("year").shift(1).over(**along_security) == 1
+                pl.col("formation_eom").shift(1).over(**along_security)
+                == pl.col("formation_eom").dt.offset_by("-1y")
             ).then(pl.col("be_x").shift(1).over(**along_security))
         )
         .join(
-            reports.filter(us_rule).select("gvkey", be_prev_gvkey="be_x", year=pl.col("year") + 1),
-            on=["gvkey", "year"],
+            reports.filter(us_rule).select(
+                "gvkey",
+                be_prev_gvkey="be_x",
+                formation_eom=pl.col("formation_eom").dt.offset_by("1y"),
+            ),
+            on=["gvkey", "formation_eom"],
             how="left",
         )
         .with_columns(be_prev=pl.when(us_rule).then("be_prev_security").otherwise("be_prev_gvkey"))
@@ -12998,11 +13000,10 @@ def compute_dhs_ir(
            return.
         3) The be_x of the security's report of the year before the June.
     Output:
-        Lazy [id, us_rule, port_year, ir].
+        Lazy [id, us_rule, formation_eom, ir]; formation_eom is the June.
     """
     us_rule = pl.col("us_rule")
     by_rule = ["id", "us_rule"]
-    june_year = pl.col("eom").dt.year().cast(pl.Int32)
     counts_for_ir = (
         pl.col("ret").is_not_null()
         & (pl.col("ret_lag_dif") == 1)
@@ -13020,14 +13021,13 @@ def compute_dhs_ir(
             .over(**ir_window),
             window_start=pl.col("eom").shift(DHS_IR_MONTHS - 1).over(**ir_window),
         )
-        .filter((pl.col("eom").dt.month() == 6) & (june_year >= first_year))
-        .select(*by_rule, port_year=june_year, ir=pl.when(~us_rule | has_all_returns).then("ir"))
-        # the IR of June t needs only the report known by then, of year t - 1
+        .filter((pl.col("eom").dt.month() == 6) & (pl.col("eom").dt.year() >= first_year))
+        .select(*by_rule, formation_eom="eom", ir=pl.when(~us_rule | has_all_returns).then("ir"))
+        # the IR of a June needs only the report of the fiscal year before it, known by then
         .join(
-            linked_reports.select(*by_rule, "be_x", port_year=pl.col("year") + 1),
-            on=[*by_rule, "port_year"],
+            linked_reports.select(*by_rule, "be_x", "formation_eom"), on=[*by_rule, "formation_eom"]
         )
-        .select(*by_rule, "port_year", ir=pl.when(pl.col("be_x") >= 0).then(pl.col("ir")))
+        .select(*by_rule, "formation_eom", ir=pl.when(pl.col("be_x") >= 0).then(pl.col("ir")))
     )
 
 
@@ -13054,8 +13054,8 @@ def compute_dhs_issuance_characteristics(
         4) Per security and June, each rule's signals; the Compustat Global
            fallback.
     Output:
-        Eager [id, port_year, ns, ir], one row per security and June (port_year)
-        with either signal.
+        Eager [id, formation_eom, ns, ir], one row per security and June
+        (formation_eom) with either signal.
     """
     us_rule = pl.col("us_rule")
     by_rule = ["id", "us_rule"]
@@ -13078,7 +13078,7 @@ def compute_dhs_issuance_characteristics(
             *by_rule,
             "us",
             "crsp",
-            port_year=pl.col("year") + 1,
+            "formation_eom",
             ns=pl.when(valid_ns & (~us_rule | (pl.col("compustat_fyear") > first_year))).then(
                 pl.col("csho_gr1").log1p()
             ),
@@ -13086,10 +13086,10 @@ def compute_dhs_issuance_characteristics(
         )
         .join(
             compute_dhs_ir(security_months, linked_reports, first_year),
-            on=[*by_rule, "port_year"],
+            on=[*by_rule, "formation_eom"],
             how="left",
         )
-        .pipe(_combine_rules, ["id", "port_year"], ["ns", "ir"])
+        .pipe(_combine_rules, ["id", "formation_eom"], ["ns", "ir"])
         .filter(pl.col("ns").is_not_null() | pl.col("ir").is_not_null())
         .collect()
     )
@@ -13130,19 +13130,19 @@ def assign_dhs_fin_portfolios(
     Steps:
         1) Sorted stock-months: not financial in June (fin_june), with NS or IR for
            the year; one row per stock and year, its first.
-        2) NS and IR breakpoints per (excntry, port_year) from the June rows of the
+        2) NS and IR breakpoints per (excntry, formation_eom) from the June rows of the
            non-financial pool stocks with ME (country_breakpoints); the issuance
            class, none without breakpoints.
         3) June size; fin_port on every sorted month.
     Output:
         Eager [id, date, fin_port], e.g. "SL".
     """
-    year_keys = ["excntry", "port_year"]
+    formation_keys = ["excntry", "formation_eom"]
     ir_lo_q, ir_hi_q = DHS_QUINTILE_BREAKPOINTS
     sorted_months = (
         monthly_panel.filter(~pl.col("fin_june"))
-        .with_columns(port_year=july_june_year())
-        .join(issuance_characteristics, on=["id", "port_year"])
+        .with_columns(formation_eom=formation_eom())
+        .join(issuance_characteristics, on=["id", "formation_eom"])
     )
     june_pool = (
         monthly_panel.filter(
@@ -13151,12 +13151,12 @@ def assign_dhs_fin_portfolios(
             & pl.col("bp_pool").fill_null(False)
             & pl.col("me").is_not_null()
         )
-        .select("excntry", "id", port_year=pl.col("date").dt.year())
-        .join(issuance_characteristics, on=["id", "port_year"])
+        .select("excntry", "id", formation_eom="date")
+        .join(issuance_characteristics, on=["id", "formation_eom"])
     )
     ns_lo, ns_hi, ir_breakpoints = (
         country_breakpoints(
-            june_pool, spec, group_keys=year_keys, pool=signal, min_stocks=min_stocks_bp
+            june_pool, spec, group_keys=formation_keys, pool=signal, min_stocks=min_stocks_bp
         )
         for spec, signal in [
             ([("ns", DHS_NS_NEG_BREAKPOINT, "ns_lo")], pl.col("ns") < 0),
@@ -13176,15 +13176,15 @@ def assign_dhs_fin_portfolios(
     class_cols = pl.col("ns_class", "ir_class")
     issuance_class = (
         sorted_months.sort("id", "date")
-        .unique(["id", "port_year"], keep="first", maintain_order=True)
-        .join(ns_lo, on=year_keys, how="left")
-        .join(ns_hi, on=year_keys, how="left")
-        .join(ir_breakpoints, on=year_keys, how="left")
+        .unique(["id", "formation_eom"], keep="first", maintain_order=True)
+        .join(ns_lo, on=formation_keys, how="left")
+        .join(ns_hi, on=formation_keys, how="left")
+        .join(ir_breakpoints, on=formation_keys, how="left")
         .with_columns(ns_class=ns_class, ir_class=ir_class)
         .filter(pl.any_horizontal(class_cols.is_not_null()))
         .select(
             "id",
-            "port_year",
+            "formation_eom",
             issuance=pl.when(pl.all_horizontal(class_cols.fill_null("H") == "H"))
             .then(pl.lit("H"))
             .when(pl.all_horizontal(class_cols.fill_null("L") == "L"))
@@ -13193,18 +13193,18 @@ def assign_dhs_fin_portfolios(
         )
     )
     june_me = monthly_panel.filter(pl.col("date").dt.month() == 6).select(
-        "id", me_june="me", port_year=pl.col("date").dt.year()
+        "id", me_june="me", formation_eom="date"
     )
     june_median = size_medians.filter(pl.col("date").dt.month() == 6).select(
-        "excntry", "sizemedn", port_year=pl.col("date").dt.year().cast(pl.Int32)
+        "excntry", "sizemedn", formation_eom="date"
     )
     size = pl.when(pl.col("sizemedn").is_not_null()).then(
         _assign_bucket("me_june", ["sizemedn"], ["S", "B"])
     )
     return (
-        sorted_months.join(issuance_class, on=["id", "port_year"])
-        .join(june_me, on=["id", "port_year"], how="left")
-        .join(june_median, on=["excntry", "port_year"], how="left")
+        sorted_months.join(issuance_class, on=["id", "formation_eom"])
+        .join(june_me, on=["id", "formation_eom"], how="left")
+        .join(june_median, on=formation_keys, how="left")
         .select("id", "date", fin_port=size + pl.col("issuance"))
         .filter(pl.col("fin_port").is_not_null())
     )
@@ -13365,8 +13365,7 @@ def gen_dhs_data(
     issuance_characteristics = compute_dhs_issuance_characteristics(paths, first_year)
     pead_signal = compute_dhs_pead_signal(paths)
     size_medians = size_breakpoints(
-        build_ff_firm_panel(paths, "monthly").with_columns(size_pool=pl.col("bp_pool")),
-        FACTOR_MIN_STOCKS_BP,
+        build_ff_firm_panel(paths, "monthly"), pl.col("bp_pool"), FACTOR_MIN_STOCKS_BP
     )
     fin_assignments = assign_dhs_fin_portfolios(
         monthly_panel, issuance_characteristics, size_medians, FACTOR_MIN_STOCKS_BP
