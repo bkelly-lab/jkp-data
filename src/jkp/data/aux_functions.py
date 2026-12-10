@@ -11031,6 +11031,15 @@ def compute_ff_momentum_signal(
         after a halt counts: monthly t-12..t-2 in calendar months, daily t-250..t-21
         in the country's trading dates (French's daily detail).
         A window holding a -100% return has no signal.
+        UMD builds this signal rather than reading JKP's ret_12_1, which covers the
+        same t-12..t-2 window, for three reasons: the US unit is the company
+        (permco), so a multi-class company's return compounds at company level,
+        while ret_12_1 is per security (the two agree for single-class firms);
+        months outside the FF universe count as missing in every country, while
+        ret_12_1 compounds every month of the security's history, so a stock
+        entering the universe (e.g. after a redomicile or a de-SPAC) is not sorted
+        at once on returns from before it entered; and the daily signal needs the
+        country's trading-day window t-250..t-21.
     Steps:
         1) Per panel row: has_prc (prc > 0), good_ret (a return spanning at most max_gap),
            log_ret, wipe (a -100% return, whose log_ret counts as 0).

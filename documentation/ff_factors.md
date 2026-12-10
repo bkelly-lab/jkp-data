@@ -118,3 +118,6 @@ as it does in main.py.
   change: a stock needs `FF_UMD_MIN_MONTHS`/`FF_UMD_MIN_DAYS` rows in the
   window, where French requires it listed throughout
   (`compute_ff_momentum_signal`); daily UMD uses French's daily signal.
+  UMD computes this signal itself rather than reading JKP's `ret_12_1` (the
+  same window): the US unit is the company, months outside the FF universe
+  count as missing, and the daily signal runs over the country's trading days.
