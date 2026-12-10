@@ -15327,6 +15327,25 @@ def compute_sy_market_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
     )
 
 
+def _sy_link_at_period_end(frame: pl.LazyFrame, security_months: pl.LazyFrame) -> pl.LazyFrame:
+    """
+    Description:
+        SY's report-date link: the rows of frame (one report value per security id, with
+        the report's gvkey and datadate) whose security carried that gvkey in the month of
+        the report's period end, on security_months [id, gvkey, eom].
+    Steps:
+        1) Semi join on (id, gvkey, month-end of datadate).
+    Output:
+        The rows of frame that pass, its columns.
+    """
+    return frame.join(
+        security_months.select("id", "gvkey", link_eom="eom"),
+        left_on=["id", "gvkey", pl.col("datadate").dt.month_end()],
+        right_on=["id", "gvkey", "link_eom"],
+        how="semi",
+    )
+
+
 def compute_sy_announced_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.DataFrame:
     """
     Description:
@@ -15341,8 +15360,8 @@ def compute_sy_announced_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> 
         3) DISTRESS: JKP's distress of the row (compute_distress, interim/distress.parquet),
            where the security whose market data the score uses has
            SY_DISTRESS_MIN_SEC_MONTHS months of history and the row's security carried the
-           gvkey in the period-end month of the report in force (the report-date link of
-           ROA and the annual anomalies).
+           gvkey in the period-end month of the report in force (_sy_link_at_period_end,
+           as ROA).
         4) ROA: compute_sy_roa.
     Output:
         DataFrame [id, eom, DISTRESS, ROA]; rows with at least one value.
@@ -15379,28 +15398,17 @@ def compute_sy_announced_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> 
             .otherwise(pl.int_range(1, pl.len() + 1).over("id", "spell")),
         )
     )
+    scored = rows.lazy().filter("scored").select("id", "gvkey", "eom")
     distress = (
         pl.scan_parquet(paths.interim_dir / "distress.parquet")
         .join(sec_months, on=["distress_id", "eom"], how="left")
         .filter(pl.col("sec_months") >= SY_DISTRESS_MIN_SEC_MONTHS)
         .select("id", "eom", "distress", datadate="distress_datadate")
+        .join(scored, on=["id", "eom"])
+        .pipe(_sy_link_at_period_end, rows.lazy())
     )
     return (
-        rows.lazy()
-        .filter("scored")
-        .select("id", "gvkey", "eom")
-        .join(
-            distress.select("id", "eom", "datadate", DISTRESS="distress"),
-            on=["id", "eom"],
-            how="left",
-        )
-        .join(
-            rows.lazy().select("id", "gvkey", link_eom="eom", linked=pl.lit(True)),
-            left_on=["id", "gvkey", pl.col("datadate").dt.month_end()],
-            right_on=["id", "gvkey", "link_eom"],
-            how="left",
-        )
-        .with_columns(DISTRESS=pl.when("linked").then("DISTRESS"))
+        scored.join(distress.select("id", "eom", DISTRESS="distress"), on=["id", "eom"], how="left")
         .join(compute_sy_roa(paths, rows), on=["id", "eom"], how="left")
         .filter(pl.col("DISTRESS").is_not_null() | pl.col("ROA").is_not_null())
         .select("id", "eom", "DISTRESS", "ROA")
@@ -15417,7 +15425,8 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
         after the quarter's announcement until the next one.
     Steps:
         1) US: SY's quarterly rows per security from comp_fundq (standard NA filter), linked
-           to the securities that carry its gvkey in world_msf in the month of datadate. One row per fiscal quarter (latest
+           to the securities that carry its gvkey in world_msf in the month of datadate
+           (_sy_link_at_period_end). One row per fiscal quarter (latest
            datadate, then latest rdq, as HXZ), then per datadate (earliest fiscal quarter). Announcement month: rdq if
            after datadate, else datadate plus REPORT_FALLBACK_MONTHS months; the value is live
            from the next month until the next quarter's first month, the last quarter until
@@ -15429,7 +15438,7 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
            report with a value is in force and, for the same period end, the quarterly one; stale
            months dropped. A security takes the report in force for the gvkey on its row
            that month, if it carried that gvkey in the month of the report's period end
-           (as DISTRESS). A US security without CRSP data and without a step 1 value whose
+           (_sy_link_at_period_end, as DISTRESS). A US security without CRSP data and without a step 1 value whose
            firm's report in force
            under this rule is from Compustat Global (the firm files outside North America)
            takes this ROA divided by QTR_TO_ANNUAL_SCALE, to the US quarterly scale
@@ -15457,13 +15466,7 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
         .filter(_compustat_na_filter() & pl.col("datadate").is_not_null())
         .select(pl.col("gvkey").cast(pl.Utf8), "datadate", "fyearq", "fqtr", "rdq")
         .join(link.select("id", "gvkey").unique(), on="gvkey")
-        .join(
-            link.select("id", "gvkey", "eom", linked=pl.lit(True)),
-            left_on=["id", "gvkey", pl.col("datadate").dt.month_end()],
-            right_on=["id", "gvkey", "eom"],
-            how="left",
-        )
-        .filter(pl.col("linked"))
+        .pipe(_sy_link_at_period_end, link)
         .sort("id", "fyearq", "fqtr", "datadate", "rdq", nulls_last=False)
         .unique(["id", "fyearq", "fqtr"], keep="last", maintain_order=True)
         .sort("id", "datadate", "fyearq", "fqtr")
@@ -15549,12 +15552,7 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
         rows.lazy()
         .select("id", "gvkey", "eom")
         .join(windows.filter(~pl.col("stale")).drop("stale", "source"), on=["gvkey", "eom"])
-        .join(
-            rows.lazy().select("id", "gvkey", link_eom="eom"),
-            left_on=["id", "gvkey", pl.col("datadate").dt.month_end()],
-            right_on=["id", "gvkey", "link_eom"],
-            how="semi",
-        )
+        .pipe(_sy_link_at_period_end, rows.lazy())
         .select("id", "eom", "roa")
     )
     return (
