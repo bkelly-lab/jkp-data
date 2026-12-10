@@ -21,8 +21,8 @@ One code path serves every country. The functions appear in build order in
 aux_functions.py: the firm panel and its weights, the annual characteristics,
 the breakpoints, the portfolio assignments, the momentum signal and the factor
 returns, then `gen_ff_data`. The universe and weight rules that differ between the US and other
-countries are row columns set in `load_factor_universe`; the CRSP-only rules (the DFF
-BE and the early-link rule in `link_accounting_to_securities`, the permco unit in
+countries are row columns set in `load_factor_universe`; the CRSP-only rules (the
+early-link rule in `link_accounting_to_securities`, the DFF BE and the permco unit in
 `compute_ff_annual_characteristics`) sit in those functions. Each
 characteristic is built once, in `compute_ff_annual_characteristics`, for the
 June sorts; the sample screens decide only which stocks enter a sort.
@@ -88,7 +88,7 @@ as it does in main.py.
   not used that year, as if it were missing: the stock takes the latest record
   of fiscal year t-1 that was public by then (after a change of fiscal year-end,
   the earlier record of the year), and otherwise gets no BE, OP or INV that year
-  (`drop_late_reports`). The announcement is the earliest date in announcement_dates
+  (`add_known_at_june`). The announcement is the earliest date in announcement_dates
   (Compustat's rdq or IBES's announcement date, any periodicity) for the gvkey's
   period ending in the fiscal year-end month, after that month-end
   (`_report_announcements`). A date more than `ANNOUNCEMENT_MAX_LAG_MONTHS` (12)

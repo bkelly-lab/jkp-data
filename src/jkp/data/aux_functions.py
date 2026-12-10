@@ -10434,26 +10434,32 @@ def load_jkp_annual_accounting(paths: DataPaths) -> pl.DataFrame:
 def select_fiscal_records(jkp_acc: pl.DataFrame) -> pl.DataFrame:
     """
     Description:
-        Worldwide BE/OP/INV for the FF characteristics in every country: one fiscal
-        record per (gvkey, calendar year) from JKP's annual accounting, with JKP's
-        values at that record.
+        Worldwide BE/OP/INV for the FF characteristics in every country: the fiscal
+        records per (gvkey, calendar year) a security can take from JKP's annual
+        accounting, with JKP's values at that record. latest marks the year's latest
+        record (a change of fiscal year-end can give two in one calendar year), which
+        US securities take; latest_known the latest one known at the June sort it
+        feeds (add_known_at_june), which other securities take.
     Steps:
-        1) jkp_acc (load_jkp_annual_accounting) holds JKP's records, Global over North America
-           where both report the same datadate (add_helper_vars).
+        1) jkp_acc (load_jkp_annual_accounting, add_known_at_june) holds JKP's
+           records, Global over North America where both report the same datadate
+           (add_helper_vars).
         2) be = be_x: null when BE <= 0, so the DFF splice can fill that year.
-        3) Records with no BE, OP or INV drop; then one record per (gvkey, year),
-           the latest datadate (a change of fiscal year-end can give two in one
-           calendar year).
+        3) Records with no BE, OP or INV drop; then latest and latest_known per
+           (gvkey, year), keeping the records with either.
     Output:
-        Eager [gvkey, datadate, year, be, op, inv] (BE in USD, OP/INV unitless).
-        Securities reach these records through link_accounting_to_securities.
+        Eager [gvkey, datadate, year, be, op, inv, latest, latest_known] (BE in USD,
+        OP/INV unitless), at most two records per (gvkey, year). Securities reach
+        these records through link_accounting_to_securities.
     """
+    year = ["gvkey", "year"]
     return (
         jkp_acc.lazy()
         .select(
             "gvkey",
             "datadate",
             "op",
+            "known_at_june",
             year=pl.col("datadate").dt.year(),
             be="be_x",
             inv="at_gr1",
@@ -10461,26 +10467,33 @@ def select_fiscal_records(jkp_acc: pl.DataFrame) -> pl.DataFrame:
         .filter(
             pl.col("be").is_not_null() | pl.col("op").is_not_null() | pl.col("inv").is_not_null()
         )
-        .sort(["gvkey", "datadate"])
-        .unique(subset=["gvkey", "year"], keep="last", maintain_order=True)
-        .select("gvkey", "datadate", "year", "be", "op", "inv")
+        .with_columns(
+            latest=pl.col("datadate") == pl.col("datadate").max().over(year),
+            latest_known=(
+                pl.col("datadate")
+                == pl.col("datadate").filter(pl.col("known_at_june")).max().over(year)
+            ).fill_null(False),
+        )
+        .filter(pl.col("latest") | pl.col("latest_known"))
+        .select("gvkey", "datadate", "year", "be", "op", "inv", "latest", "latest_known")
+        .sort("gvkey", "datadate")
         .collect()
     )
 
 
-def drop_late_reports(jkp_acc: pl.DataFrame, announced: pl.LazyFrame) -> pl.DataFrame:
+def add_known_at_june(jkp_acc: pl.DataFrame, announced: pl.LazyFrame) -> pl.DataFrame:
     """
     Description:
-        JKP's annual records without those announced after the June sort they would
+        Whether each of JKP's annual records is known at the June sort it would
         feed: a record of calendar year y feeds the June y+1 sort, so a record
         announced after June 30, y+1 is not known at that sort.
     Steps:
         1) Left-join each record's announcement (_report_announcements) on (gvkey,
            fiscal year-end month).
-        2) Drop records announced after June 30 of the year after their datadate; a
-           record without an announcement date counts as known.
+        2) known_at_june: announced by June 30 of the year after its datadate, or
+           without an announcement date.
     Output:
-        Eager jkp_acc rows, same columns.
+        Eager jkp_acc rows plus known_at_june.
     """
     return (
         jkp_acc.lazy()
@@ -10490,47 +10503,38 @@ def drop_late_reports(jkp_acc: pl.DataFrame, announced: pl.LazyFrame) -> pl.Data
             right_on=["gvkey", "fye"],
             how="left",
         )
-        .filter(
-            pl.col("announced").is_null()
-            | (pl.col("announced") <= pl.date(pl.col("datadate").dt.year() + 1, 6, 30))
+        .select(
+            *jkp_acc.columns,
+            known_at_june=pl.col("announced").is_null()
+            | (pl.col("announced") <= pl.date(pl.col("datadate").dt.year() + 1, 6, 30)),
         )
-        .select(jkp_acc.columns)
         .collect()
     )
 
 
-def link_accounting_to_securities(
-    paths: DataPaths,
-    comp: pl.DataFrame,
-    *,
-    dff_path: Path | None = None,
-    ex_us_comp: pl.DataFrame | None = None,
-) -> pl.DataFrame:
+def link_accounting_to_securities(paths: DataPaths, comp: pl.DataFrame) -> pl.DataFrame:
     """
     Description:
         Fiscal records for every security, linked through the gvkey JKP attaches to
-        it in world_msf (for a US CRSP security, JKP's CCM link), plus the DFF BE
-        splice for US CRSP permnos.
+        it in world_msf (for a US CRSP security, JKP's CCM link).
     Steps:
         1) Fiscal year y-1 links through the gvkey on the security's June y row.
         2) Early links, US CRSP, June formations FF_CCM_BACKDATE_FROM..THROUGH: when
            the June row has no gvkey, the permno's first gvkey, if it starts after the
            formation and within FF_CCM_BACKDATE_MAX_YEARS of it. Compustat backfilled
            statements of the early 1960s for firms whose link starts years later.
-        3) Inner-join comp on (gvkey, year); the June row is unique per security and
-           year, so the result is too.
+        3) Inner-join comp (select_fiscal_records) on (gvkey, year), keeping the
+           security's record: the year's latest for a US security (excntry USA, from
+           CRSP or not), French's timing, and the latest known at the June sort for
+           others, so a late record gives way to the next candidate: an earlier
+           record of the year, or the fiscal year-end link. The June row is unique
+           per security and year, so the result is too.
         4) A security with a June y row and no record from steps 1-3 takes the
            latest record of year y-1 whose gvkey is on its row in the fiscal year-end
-           month: a link that ended or moved between the fiscal year-end and June.
-        5) With dff_path, union DFF BE (add_dff_book_equity) into the CRSP records,
-           to extend coverage to 1926; other records pass through.
-        6) US securities (excntry USA, from CRSP or not) take their records from
-           comp, French's timing; other securities from ex_us_comp when given (comp
-           without the reports announced after the June sort, drop_late_reports),
-           so a late record gives way to the next candidate: an earlier record of
-           the year, or the fiscal year-end link.
+           month, by the same rule: a link that ended or moved between the fiscal
+           year-end and June.
     Output:
-        Eager [gvkey, id, year, datadate, be, op, inv]; id is the security, the
+        Eager [gvkey, id, year, datadate, be, op, inv, crsp]; id is the security, the
         permno for CRSP.
     """
     msf = pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
@@ -10574,22 +10578,12 @@ def link_accounting_to_securities(
         how="vertical_relaxed",
     )
     cols = ["gvkey", "id", "year", "datadate", "be", "op", "inv", "crsp"]
-    record_cols = ["gvkey", "year", "datadate", "be", "op", "inv"]
-    gvkey_year = [pl.col("gvkey").cast(pl.Utf8), pl.col("year").cast(pl.Int32)]
-    us_rule = pl.col("us").fill_null(False)
-    records = pl.concat(
-        [
-            comp.lazy().select(record_cols).with_columns(us_rule=pl.lit(True)),
-            (comp if ex_us_comp is None else ex_us_comp)
-            .lazy()
-            .select(record_cols)
-            .with_columns(us_rule=pl.lit(False)),
-        ]
-    ).with_columns(*gvkey_year)
+    records = comp.lazy().with_columns(pl.col("gvkey").cast(pl.Utf8), pl.col("year").cast(pl.Int32))
+    security_record = (
+        pl.when(pl.col("us").fill_null(False)).then("latest").otherwise("latest_known")
+    )
     at_june = (
-        link.with_columns(us_rule=us_rule)
-        .join(records, on=["gvkey", "year", "us_rule"], how="inner")
-        .select(cols)
+        link.join(records, on=["gvkey", "year"], how="inner").filter(security_record).select(cols)
     )
     at_fiscal_end = (
         records.with_columns(eom=pl.col("datadate").dt.month_end())
@@ -10604,17 +10598,32 @@ def link_accounting_to_securities(
             on=["gvkey", "eom"],
             how="inner",
         )
-        .filter(pl.col("us_rule") == us_rule)
+        .filter(security_record)
         .join(june.select("id", "year"), on=["id", "year"], how="semi")
         .join(at_june, on=["id", "year"], how="anti")
         .sort("id", "year", "datadate")
         .unique(["id", "year"], keep="last", maintain_order=True)
         .select(cols)
     )
-    linked = pl.concat([at_june, at_fiscal_end]).sort("id", "year").collect()
-    if dff_path is not None:
-        linked = add_dff_book_equity(linked, dff_path)
-    return linked.drop("crsp")
+    return pl.concat([at_june, at_fiscal_end]).sort("id", "year").collect()
+
+
+def link_fiscal_records(paths: DataPaths) -> pl.DataFrame:
+    """
+    Description:
+        Each security's fiscal records from JKP's annual accounting, the chain every
+        builder that sorts on annual accounting shares.
+    Steps:
+        1) JKP's annual accounting (load_jkp_annual_accounting), flagged known or
+           not at the June sort (add_known_at_june).
+        2) The candidate records per (gvkey, year) (select_fiscal_records).
+        3) Linked to securities (link_accounting_to_securities).
+    Output:
+        Eager [gvkey, id, year, datadate, be, op, inv, crsp], one record per
+        security and year.
+    """
+    jkp_acc = add_known_at_june(load_jkp_annual_accounting(paths), _report_announcements(paths))
+    return link_accounting_to_securities(paths, select_fiscal_records(jkp_acc))
 
 
 def load_dff_be(path: Path) -> pl.DataFrame:
@@ -10727,9 +10736,9 @@ def compute_ff_annual_characteristics(paths: DataPaths, panel: pl.DataFrame) -> 
         belong to its company, the permco in world_msf, so every share class of a
         company carries the company's values.
     Steps:
-        1) Fiscal year y-1 records (link_accounting_to_securities on select_fiscal_records;
-           outside the US the latest record known at the June y sort, drop_late_reports),
-           mapped to the unit (the permco for a CRSP security, else the security; a
+        1) Fiscal year y-1 records (link_fiscal_records; outside the US the latest
+           record known at the June y sort), with the DFF BE of US CRSP permnos
+           (add_dff_book_equity), mapped to the unit (the permco for a CRSP security, else the security; a
            security not in world_msf has no unit and drops). A unit-year with several
            records keeps the Compustat record (one with BE, then the latest fiscal
            year-end, then the class with the larger June y ME, then gvkey, then
@@ -10745,9 +10754,6 @@ def compute_ff_annual_characteristics(paths: DataPaths, panel: pl.DataFrame) -> 
         Eager [id, port_year, be, op, inv, dec_me, dec_universe, beme].
     """
     acc_cols = ["be", "op", "inv"]
-    jkp_acc = load_jkp_annual_accounting(paths)
-    comp = select_fiscal_records(jkp_acc)
-    ex_us_comp = select_fiscal_records(drop_late_reports(jkp_acc, _report_announcements(paths)))
     is_us = pl.col("source_crsp") == 1
     world_msf = pl.scan_parquet(paths.interim_dir / "world_msf.parquet").with_columns(
         security=pl.col("id").cast(pl.Int64),
@@ -10758,12 +10764,8 @@ def compute_ff_annual_characteristics(paths: DataPaths, panel: pl.DataFrame) -> 
         "security", year=(pl.col("eom").dt.year() - 1).cast(pl.Int32), june_me="me"
     )
     records = (
-        link_accounting_to_securities(
-            paths,
-            comp,
-            dff_path=get_dff_be_path(),
-            ex_us_comp=ex_us_comp,
-        )
+        link_fiscal_records(paths)
+        .pipe(add_dff_book_equity, get_dff_be_path())
         .lazy()
         .rename({"id": "security"})
         .join(unit, on="security", how="inner")

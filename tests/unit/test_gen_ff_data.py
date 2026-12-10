@@ -608,7 +608,7 @@ def test_long_short_spread_null_portfolio():
 
 
 def _records(rows: list[tuple]) -> pl.DataFrame:
-    """link_accounting_to_securities output rows: (gvkey, id, be, op, inv, datadate); fiscal 2019."""
+    """link_fiscal_records output rows: (gvkey, id, be, op, inv, datadate); fiscal 2019."""
     return pl.DataFrame(
         [(g, i, 2019, d, be, op, inv) for g, i, be, op, inv, d in rows],
         schema={
@@ -660,13 +660,8 @@ def _annual_signals(
         ]
         + (december or []),
     )
-    monkeypatch.setattr(af, "load_jkp_annual_accounting", lambda paths: None)
-    monkeypatch.setattr(af, "select_fiscal_records", lambda acc: None)
-    monkeypatch.setattr(af, "_report_announcements", lambda paths: None)
-    monkeypatch.setattr(af, "drop_late_reports", lambda acc, announced: None)
-    monkeypatch.setattr(
-        af, "link_accounting_to_securities", lambda paths, comp, *, dff_path, ex_us_comp: records
-    )
+    monkeypatch.setattr(af, "link_fiscal_records", lambda paths: records)
+    monkeypatch.setattr(af, "add_dff_book_equity", lambda linked, dff_path: linked)
     out = compute_ff_annual_characteristics(test_paths, panel)
     assert out.select("id", "port_year").is_duplicated().sum() == 0
     assert out["port_year"].unique().to_list() == [2020]

@@ -1,9 +1,9 @@
 """
 Unit tests for the DFF (Davis-Fama-French) hand-collected BE splice in
-link_accounting_to_securities.
+the fiscal records linked by link_accounting_to_securities.
 
 DFF (2000) collected Moody's BE for NYSE firms absent from Compustat; the
-splice unions the permno-keyed DFF rows with the linked Compustat rows,
+splice (add_dff_book_equity) unions the permno-keyed DFF rows with the linked Compustat rows,
 Compustat-first on any (id, year) collision (be = coalesce(comp, dff);
 the DFF BE fills years with no Compustat BE).
 DFF be(t) pairs with Dec(t-1) ME, so the unioned row carries year = t - 1
@@ -17,7 +17,7 @@ from datetime import date
 import polars as pl
 import pytest
 
-from jkp.data.aux_functions import link_accounting_to_securities
+from jkp.data.aux_functions import add_dff_book_equity, link_accounting_to_securities
 from jkp.data.config import DFF_BE_FIRST_YEAR
 
 # Reuse the synthetic fiscal-record and world_msf builders from the dedup tests.
@@ -53,7 +53,7 @@ class TestDffSplice:
         dff = _write_dff(
             test_paths.raw_tables_dir / "dff.txt", [(20002, 1930, 1932, {1930: 5.0, 1931: 6.0})]
         )
-        out = link_accounting_to_securities(test_paths, comp, dff_path=dff)
+        out = add_dff_book_equity(link_accounting_to_securities(test_paths, comp), dff)
 
         row = out.filter((pl.col("id") == 20002) & (pl.col("year") == 1929))
         assert row.height == 1
@@ -67,7 +67,7 @@ class TestDffSplice:
         # pairing with Dec(1929) ME downstream.
         comp = _compustat_inputs(test_paths)
         dff = _write_dff(test_paths.raw_tables_dir / "dff.txt", [(20002, 1930, 1930, {1930: 5.0})])
-        out = link_accounting_to_securities(test_paths, comp, dff_path=dff)
+        out = add_dff_book_equity(link_accounting_to_securities(test_paths, comp), dff)
 
         dff_rows = out.filter(pl.col("id") == 20002)
         assert dff_rows["year"].to_list() == [1929]
@@ -80,7 +80,7 @@ class TestDffSplice:
         dff = _write_dff(
             test_paths.raw_tables_dir / "dff.txt", [(10001, 2020, 2020, {2020: 999.0})]
         )
-        out = link_accounting_to_securities(test_paths, comp, dff_path=dff)
+        out = add_dff_book_equity(link_accounting_to_securities(test_paths, comp), dff)
 
         rows = out.filter((pl.col("id") == 10001) & (pl.col("year") == 2019))
         assert rows.height == 1
@@ -93,7 +93,7 @@ class TestDffSplice:
         # dominant 1950s collision case): coalesce fills BE from DFF.
         comp = _compustat_inputs(test_paths, years=(2018, 2019), be={2019: None})
         dff = _write_dff(test_paths.raw_tables_dir / "dff.txt", [(10001, 2020, 2020, {2020: 55.0})])
-        out = link_accounting_to_securities(test_paths, comp, dff_path=dff)
+        out = add_dff_book_equity(link_accounting_to_securities(test_paths, comp), dff)
 
         row = out.filter((pl.col("id") == 10001) & (pl.col("year") == 2019))
         assert row.height == 1
@@ -107,7 +107,7 @@ class TestDffSplice:
             [(20002, 1930, 1932, {1930: 5.0, 1931: 6.0, 1932: 7.0})],
         )
         base = link_accounting_to_securities(test_paths, comp)
-        out = link_accounting_to_securities(test_paths, comp, dff_path=dff)
+        out = add_dff_book_equity(link_accounting_to_securities(test_paths, comp), dff)
 
         assert out.height == base.height + 3
         keyed = out.select("id", "year")
@@ -118,7 +118,7 @@ class TestDffSplice:
         dff = _write_dff(
             test_paths.raw_tables_dir / "dff.txt", [(20002, 1930, 1931, {1930: -5.0, 1931: 6.0})]
         )
-        out = link_accounting_to_securities(test_paths, comp, dff_path=dff)
+        out = add_dff_book_equity(link_accounting_to_securities(test_paths, comp), dff)
 
         assert out.filter(pl.col("id") == 20002)["year"].to_list() == [1930]
 
@@ -129,7 +129,7 @@ class TestDffSplice:
         dff = _write_dff(
             test_paths.raw_tables_dir / "dff.txt", [(20002, 1930, 1930, {1930: 67.743})]
         )
-        out = link_accounting_to_securities(test_paths, comp, dff_path=dff)
+        out = add_dff_book_equity(link_accounting_to_securities(test_paths, comp), dff)
 
         assert out.filter(pl.col("id") == 20002)["be"][0] == pytest.approx(67.743)
 
@@ -142,7 +142,7 @@ class TestDffSplice:
                 (20002, 1930, 1930, {1930: 5.0}),
             ],
         )
-        out = link_accounting_to_securities(test_paths, comp, dff_path=dff)
+        out = add_dff_book_equity(link_accounting_to_securities(test_paths, comp), dff)
 
         keyed = out.select("id", "year")
         assert keyed.height == keyed.unique().height

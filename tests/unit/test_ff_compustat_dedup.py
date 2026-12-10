@@ -20,8 +20,8 @@ import polars as pl
 
 from jkp.data.aux_functions import (
     _report_announcements,
+    add_known_at_june,
     compute_ff_annual_characteristics,
-    drop_late_reports,
     link_accounting_to_securities,
     load_jkp_annual_accounting,
     select_fiscal_records,
@@ -50,6 +50,7 @@ def test_select_fiscal_records_latest_record_per_year():
             "be_x": [1.0, 2.0, 3.0, 4.0, 5.0, None, None, None],
             "op": [None] * 7 + [0.2],
             "at_gr1": [None] * 8,
+            "known_at_june": [True] * 8,
         },
         schema_overrides=dict.fromkeys(["be_x", "op", "at_gr1"], pl.Float64),
     )
@@ -63,14 +64,43 @@ def test_select_fiscal_records_latest_record_per_year():
     ]
 
 
+def test_select_fiscal_records_latest_known():
+    # 001's December 2019 record is not known at the June 2020 sort: it is the
+    # year's latest, and the June record is the latest known. 002 has no known
+    # record, so only its latest stays.
+    jkp_acc = pl.DataFrame(
+        {
+            "gvkey": ["001", "001", "001", "002"],
+            "datadate": [
+                date(2019, 3, 31),
+                date(2019, 6, 30),
+                date(2019, 12, 31),
+                date(2019, 12, 31),
+            ],
+            "be_x": [1.0, 2.0, 3.0, 4.0],
+            "op": [None] * 4,
+            "at_gr1": [None] * 4,
+            "known_at_june": [True, True, False, False],
+        },
+        schema_overrides=dict.fromkeys(["op", "at_gr1"], pl.Float64),
+    )
+    out = select_fiscal_records(jkp_acc)
+    assert out.select("gvkey", "be", "latest", "latest_known").rows() == [
+        ("001", 2.0, False, True),
+        ("001", 3.0, True, False),
+        ("002", 4.0, True, False),
+    ]
+
+
 # =============================================================================
 # link_accounting_to_securities links a security to its fiscal records
 # through the gvkey on the security's June row in world_msf.
 # =============================================================================
 
 
-def _comp(rows):
-    """rows: (gvkey, fiscal year, be, op, inv) with a December 31 fiscal year-end."""
+def _comp(rows, latest: bool = True, latest_known: bool = True):
+    """rows: (gvkey, fiscal year, be, op, inv) with a December 31 fiscal year-end; by
+    default each the year's latest record and the latest known at June."""
     return pl.DataFrame(
         [(g, date(y, 12, 31), y, be, op, inv) for g, y, be, op, inv in rows],
         schema={
@@ -82,7 +112,7 @@ def _comp(rows):
             "inv": pl.Float64,
         },
         orient="row",
-    )
+    ).with_columns(latest=pl.lit(latest), latest_known=pl.lit(latest_known))
 
 
 def _write_us_msf(test_paths, rows):
@@ -177,7 +207,9 @@ def test_ff_link_accounting_record_without_jkp_values_dropped(test_paths):
     )
     _write_achars_world(test_paths.interim_dir / "achars_world.parquet", [])
     _write_us_msf(test_paths, [(10001, date(2020, 6, 30), "001")])
-    comp = select_fiscal_records(load_jkp_annual_accounting(test_paths))
+    comp = select_fiscal_records(
+        load_jkp_annual_accounting(test_paths).with_columns(known_at_june=pl.lit(True))
+    )
     assert link_accounting_to_securities(test_paths, comp).height == 0
 
 
@@ -188,9 +220,9 @@ def _write_announcements(test_paths: DataPaths, rows: list[tuple[str, date, date
     ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
 
 
-def test_drop_late_reports(test_paths: DataPaths) -> None:
+def test_add_known_at_june(test_paths: DataPaths) -> None:
     # Fiscal 2019 records feed the June 2020 sort. A record announced after June
-    # 2020 drops; one announced in June or without a date stays. The announcement
+    # 2020 is not known; one announced in June or without a date is. The announcement
     # is the earliest date after the fiscal year-end, up to
     # ANNOUNCEMENT_MAX_LAG_MONTHS (12) after it; a later date counts as no date.
     fy = date(2019, 12, 31)
@@ -214,9 +246,9 @@ def test_drop_late_reports(test_paths: DataPaths) -> None:
             "be_x": [1.0] * 8,
         }
     )
-    out = drop_late_reports(acc, _report_announcements(test_paths))
-    assert out.columns == acc.columns
-    assert sorted(out.select("gvkey", "datadate").rows()) == [
+    out = add_known_at_june(acc, _report_announcements(test_paths))
+    assert out.columns == [*acc.columns, "known_at_june"]
+    assert sorted(out.filter("known_at_june").select("gvkey", "datadate").rows()) == [
         ("001", fy),
         ("003", fy),
         ("004", fy),
@@ -224,11 +256,13 @@ def test_drop_late_reports(test_paths: DataPaths) -> None:
         ("007", date(2019, 3, 31)),
         ("007", fy),
     ]
+    assert out.height == acc.height
 
 
-def test_ff_link_accounting_ex_us_securities_use_ex_us_comp(test_paths: DataPaths) -> None:
-    # A US security, from CRSP or not (an ADR or over-the-counter line), links to
-    # comp, French's timing; a security outside the US links to ex_us_comp.
+def test_ff_link_accounting_ex_us_securities_take_latest_known(test_paths: DataPaths) -> None:
+    # A US security, from CRSP or not (an ADR or over-the-counter line), takes the
+    # year's latest record, French's timing; a security outside the US the latest
+    # known at the June sort.
     june = date(2020, 6, 30)
     pl.DataFrame(
         [
@@ -246,9 +280,15 @@ def test_ff_link_accounting_ex_us_securities_use_ex_us_comp(test_paths: DataPath
         orient="row",
     ).write_parquet(test_paths.interim_dir / "world_msf.parquet")
     gvkeys = ["001", "002", "004"]
-    comp = _comp([(g, 2019, 50.0, None, None) for g in gvkeys])
-    ex_us_comp = _comp([(g, 2019, 70.0, None, None) for g in gvkeys])
-    out = link_accounting_to_securities(test_paths, comp, ex_us_comp=ex_us_comp)
+    comp = pl.concat(
+        [
+            _comp([(g, 2019, 50.0, None, None) for g in gvkeys], latest_known=False),
+            _comp([(g, 2019, 70.0, None, None) for g in gvkeys], latest=False).with_columns(
+                datadate=pl.lit(date(2019, 6, 30))
+            ),
+        ]
+    )
+    out = link_accounting_to_securities(test_paths, comp)
     assert sorted(out.select("id", "be").rows()) == [(10001, 50.0), (20002, 70.0), (20004, 50.0)]
 
 
@@ -436,7 +476,9 @@ def test_select_fiscal_records_op_definition(test_paths):
     )
     _write_achars_world(test_paths.interim_dir / "achars_world.parquet", [])
     op = dict(
-        select_fiscal_records(load_jkp_annual_accounting(test_paths))
+        select_fiscal_records(
+            load_jkp_annual_accounting(test_paths).with_columns(known_at_june=pl.lit(True))
+        )
         .select("gvkey", "op")
         .iter_rows()
     )
