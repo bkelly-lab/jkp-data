@@ -3,7 +3,7 @@ Unit tests for the FF3/FF5/UMD factor builder helpers in aux_functions.py.
 
 Covers:
   - ff_sort_definitions (eligibility of each sort)
-  - compute_breakpoints, method "ff" (breakpoint pool, minimum stocks, size median, sort joins)
+  - compute_breakpoints (breakpoint pool, minimum stocks, size median, sort joins)
   - compute_ff_annual_characteristics (accounting records, December ME from the panel)
   - load_factor_universe (rule columns, US vs elsewhere, monthly and daily)
   - build_ff_firm_panel (class aggregation, ME, null-ME rows kept)
@@ -343,8 +343,13 @@ def _june(
 
 
 def _ff_breakpoints(frame: pl.DataFrame, sorts: list[str], min_stocks_bp: int) -> pl.DataFrame:
-    """compute_breakpoints with method "ff" and the named FF sorts."""
-    return compute_breakpoints(frame, "ff", af._ff_breakpoint_sorts(sorts), min_stocks_bp)
+    """compute_breakpoints with the named FF sorts and FF's size pool, the breakpoint pool."""
+    definitions = ff_sort_definitions()
+    return compute_breakpoints(
+        frame.with_columns(size_pool=pl.col("bp_pool")),
+        {s: (definitions[s][0], definitions[s][2]) for s in sorts},
+        min_stocks_bp,
+    )
 
 
 class TestFFBreakpoints:
@@ -509,72 +514,34 @@ class TestFFBreakpoints:
 
 
 class TestSizeBreakpoints:
-    """size_breakpoints: the FF and HXZ size-median pools."""
+    """size_breakpoints: the size median over the frame's size pool with ME > 0."""
 
-    # (excntry, me, bp_pool, is_fin, be_a). US pool: non-financial 1, 2, 3 (BE
-    # positive, null, negative), financial 4 and 5; out of the pool: 100 and ME <= 0.
-    US = [
-        (US_EXCNTRY, 1.0, True, False, 1.0),
-        (US_EXCNTRY, 2.0, True, False, None),
-        (US_EXCNTRY, 3.0, True, False, -1.0),
-        (US_EXCNTRY, 4.0, True, True, 1.0),
-        (US_EXCNTRY, 5.0, True, True, 1.0),
-        (US_EXCNTRY, 100.0, False, False, 1.0),
-        (US_EXCNTRY, 0.0, True, False, 1.0),
-        (US_EXCNTRY, -5.0, True, False, 1.0),
+    # (excntry, me, size_pool). Pool: 1..5; out of it: 100 and ME <= 0.
+    US = [(US_EXCNTRY, float(m), True) for m in range(1, 6)] + [
+        (US_EXCNTRY, 100.0, False),
+        (US_EXCNTRY, 0.0, True),
+        (US_EXCNTRY, -5.0, True),
     ]
-    # DEU pool: non-financial with BE > 0: 1, 2, 3; BE null or <= 0: 10, 11, 12;
-    # financial 4; out of the pool: 100.
-    DEU = [
-        ("DEU", 1.0, True, False, 1.0),
-        ("DEU", 2.0, True, False, 1.0),
-        ("DEU", 3.0, True, False, 1.0),
-        ("DEU", 10.0, True, False, None),
-        ("DEU", 11.0, True, False, 0.0),
-        ("DEU", 12.0, True, False, -1.0),
-        ("DEU", 4.0, True, True, 1.0),
-        ("DEU", 100.0, False, False, 1.0),
-    ]
+    DEU = [("DEU", float(m), True) for m in (1, 2, 3, 10, 11, 12, 4)] + [("DEU", 100.0, False)]
 
     @staticmethod
-    def _medians(rows: list[tuple], method: str, min_stocks_bp: int) -> dict[str, float]:
+    def _medians(rows: list[tuple], min_stocks_bp: int) -> dict[str, float]:
         frame = pl.DataFrame(
             rows,
-            schema={
-                "excntry": pl.Utf8,
-                "me": pl.Float64,
-                "bp_pool": pl.Boolean,
-                "is_fin": pl.Boolean,
-                "be_a": pl.Float64,
-            },
+            schema={"excntry": pl.Utf8, "me": pl.Float64, "size_pool": pl.Boolean},
             orient="row",
-        ).with_columns(
-            date=pl.lit(date(2020, 6, 30)), size_pool_any_be=pl.col("excntry") == US_EXCNTRY
-        )
-        out = size_breakpoints(frame, method, min_stocks_bp)
+        ).with_columns(date=pl.lit(date(2020, 6, 30)))
+        out = size_breakpoints(frame, min_stocks_bp)
         return dict(zip(out["excntry"], out["sizemedn"], strict=True))
 
-    def test_ff_pool_is_bp_pool_with_positive_me(self):
-        """FF keeps financials and ignores BE: pool 1..5, median 3, in every country."""
-        assert self._medians(self.US, "ff", 1) == {US_EXCNTRY: 3.0}
-        assert self._medians(self.DEU, "ff", 1) == {"DEU": 4.0}
+    def test_pool_with_positive_me(self):
+        assert self._medians(self.US, 1) == {US_EXCNTRY: 3.0}
+        assert self._medians(self.DEU, 1) == {"DEU": 4.0}
+        assert self._medians(self.US + self.DEU, 1) == {US_EXCNTRY: 3.0, "DEU": 4.0}
 
-    def test_ff_min_stocks_in_every_country(self):
-        assert self._medians(self.US, "ff", 6) == {}
-        assert self._medians(self.DEU, "ff", 8) == {}
-
-    def test_hxz_us_pool_drops_financials_and_counts_any_be(self):
-        """Pool 1, 2, 3 whatever their BE, with min_stocks_bp stocks."""
-        assert self._medians(self.US, "hxz", 3) == {US_EXCNTRY: 2.0}
-        assert self._medians(self.US, "hxz", 4) == {}
-
-    def test_hxz_other_country_pool_needs_positive_be(self):
-        """Pool 1, 2, 3 (BE > 0, non-financial), with min_stocks_bp stocks."""
-        assert self._medians(self.DEU, "hxz", 3) == {"DEU": 2.0}
-        assert self._medians(self.DEU, "hxz", 4) == {}
-
-    def test_hxz_countries_together(self):
-        assert self._medians(self.US + self.DEU, "hxz", 3) == {US_EXCNTRY: 2.0, "DEU": 2.0}
+    def test_min_stocks_in_every_country(self):
+        assert self._medians(self.US, 6) == {}
+        assert self._medians(self.DEU, 8) == {}
 
 
 def test_assign_bucket_integer_labels():

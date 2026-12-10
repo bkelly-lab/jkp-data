@@ -10858,46 +10858,32 @@ def ff_sort_definitions() -> dict[str, tuple[str, list[str], pl.Expr]]:
     }
 
 
-def size_breakpoints(
-    frame: pl.DataFrame, method: Literal["ff", "hxz"], min_stocks_bp: int
-) -> pl.DataFrame:
+def size_breakpoints(frame: pl.DataFrame, min_stocks_bp: int) -> pl.DataFrame:
     """
     Description:
-        The size median per (excntry, date) over the breakpoint pool with ME > 0.
-        - ff: the FF firm panel's bp_pool (in the US, firms with a NYSE class that
-          passes bp_screen; elsewhere size_grp), min_stocks_bp stocks in every
-          country.
-        - hxz: the universe's bp_pool (no FF screen) without financials (is_fin),
-          min_stocks_bp stocks in every country. Stocks flagged size_pool_any_be
-          (the US) count with any BE; other stocks need be_a > 0.
+        The size median per (excntry, date) over the frame's size pool (size_pool,
+        set by each builder: FF's is its breakpoint pool) with ME > 0, with
+        min_stocks_bp stocks in every country.
     Steps:
-        1) The method's pool; one country_breakpoints call over it.
+        1) One country_breakpoints call over the pool.
     Output:
         [excntry, date, sizemedn], one row per country-date with enough stocks.
     """
     keys = ["excntry", "date"]
     spec = [("me", 0.50, "sizemedn")]
-    pool = pl.col("bp_pool") & (pl.col("me") > 0)
-    if method == "hxz":
-        pool = pool & ~pl.col("is_fin") & (pl.col("size_pool_any_be") | (pl.col("be_a") > 0))
+    pool = pl.col("size_pool") & (pl.col("me") > 0)
     return country_breakpoints(frame, spec, group_keys=keys, pool=pool, min_stocks=min_stocks_bp)
-
-
-def _ff_breakpoint_sorts(sorts: list[str]) -> dict[str, tuple[str, pl.Expr]]:
-    """compute_breakpoints' sorts for the named FF sorts: name -> (signal, eligible)."""
-    return {s: (ff_sort_definitions()[s][0], ff_sort_definitions()[s][2]) for s in sorts}
 
 
 def compute_breakpoints(
     frame: pl.DataFrame,
-    method: Literal["ff", "hxz"],
     sorts: dict[str, tuple[str, pl.Expr]],
     min_stocks_bp: int,
 ) -> pl.DataFrame:
     """
     Description:
         Per-country breakpoints at each formation date: the size median over the
-        method's size pool (size_breakpoints), whatever the stock's sort
+        frame's size pool (size_breakpoints), whatever the stock's sort
         eligibility, and the 30th and 70th percentiles of each sort's signal over
         the bp_pool stocks eligible for that sort. sorts maps a sort name to its
         signal column and eligibility expression. A breakpoint needs min_stocks_bp
@@ -10910,7 +10896,7 @@ def compute_breakpoints(
         [excntry, date, sizemedn, <sort>_lo, <sort>_hi for each sort].
     """
     keys = ["excntry", "date"]
-    out = size_breakpoints(frame, method, min_stocks_bp)
+    out = size_breakpoints(frame, min_stocks_bp)
     for sort, (signal, eligible) in sorts.items():
         bps = country_breakpoints(
             frame,
@@ -10987,7 +10973,8 @@ def assign_ff_june_portfolios(
     Steps:
         1) June rows of the monthly panel, left-joined to the annual
            characteristics (compute_ff_annual_characteristics), so stocks without
-           accounting stay in the size-breakpoint pools.
+           accounting stay in the size-breakpoint pools; the size pool is the
+           breakpoint pool.
         2) Breakpoints per country and June (compute_breakpoints).
         3) Assignments (assign_ff_portfolios).
     Output:
@@ -10998,10 +10985,10 @@ def assign_ff_june_portfolios(
         monthly_panel.filter(pl.col("date").dt.month() == 6)
         .with_columns(port_year=pl.col("date").dt.year())
         .join(annual_characteristics, on=["id", "port_year"], how="left")
+        .with_columns(size_pool=pl.col("bp_pool"))
     )
-    june_breakpoints = compute_breakpoints(
-        june_characteristics, "ff", _ff_breakpoint_sorts(FF_JUNE_SORTS), FACTOR_MIN_STOCKS_BP
-    )
+    sorts = {s: (ff_sort_definitions()[s][0], ff_sort_definitions()[s][2]) for s in FF_JUNE_SORTS}
+    june_breakpoints = compute_breakpoints(june_characteristics, sorts, FACTOR_MIN_STOCKS_BP)
     return assign_ff_portfolios(june_characteristics, june_breakpoints, FF_JUNE_SORTS)
 
 
@@ -11163,7 +11150,8 @@ def assign_ff_momentum_portfolios(
         The UMD portfolio assignments at one frequency, re-formed every period. UMD
         holds the panel's units, with a return spanning a gap nulled.
     Steps:
-        1) Momentum signal (compute_ff_momentum_signal) on every panel row.
+        1) Momentum signal (compute_ff_momentum_signal) on every panel row; the
+           size pool is the breakpoint pool.
         2) Breakpoints per country and period (compute_breakpoints).
         3) Assignments (assign_ff_portfolios).
     Output:
@@ -11176,9 +11164,12 @@ def assign_ff_momentum_portfolios(
         "date",
         ret=pl.when(pl.col("ret_lag_dif") <= _max_return_gap(freq)).then(pl.col("ret")),
     )
-    momentum_data = compute_ff_momentum_signal(panel, rows, freq)
+    momentum_data = compute_ff_momentum_signal(panel, rows, freq).with_columns(
+        size_pool=pl.col("bp_pool")
+    )
+    signal, _, eligible = ff_sort_definitions()["mom"]
     momentum_breakpoints = compute_breakpoints(
-        momentum_data, "ff", _ff_breakpoint_sorts(["mom"]), FACTOR_MIN_STOCKS_BP
+        momentum_data, {"mom": (signal, eligible)}, FACTOR_MIN_STOCKS_BP
     )
     return assign_ff_portfolios(momentum_data, momentum_breakpoints, ["mom"])
 
