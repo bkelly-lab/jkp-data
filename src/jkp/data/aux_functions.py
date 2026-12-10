@@ -7161,16 +7161,24 @@ def _distress_sigma(dsf: pl.LazyFrame) -> pl.LazyFrame:
         .group_by("id", "eom")
         .agg(sum_sq_ret=(pl.col("ret") ** 2).sum(), n_days=pl.col("ret").is_not_null().sum())
     )
-    window = {
-        c: pl.col(c).rolling_sum_by("eom", "3mo", closed="left").over("id")
-        for c in ["sum_sq_ret", "n_days"]
-    }
-    return monthly.select(
-        "id",
-        "eom",
-        SIGMA=safe_div(
-            DISTRESS_DAYS_PER_YEAR * window["sum_sq_ret"], window["n_days"], "SIGMA"
-        ).sqrt(),
+    window = (
+        pl.concat(
+            monthly.with_columns(pl.col("eom").dt.offset_by(f"{k}mo").dt.month_end())
+            for k in (1, 2, 3)
+        )
+        .group_by("id", "eom")
+        .agg(pl.col("sum_sq_ret").sum(), pl.col("n_days").sum())
+    )
+    return (
+        monthly.select("id", "eom")
+        .join(window, on=["id", "eom"], how="left")
+        .select(
+            "id",
+            "eom",
+            SIGMA=safe_div(
+                DISTRESS_DAYS_PER_YEAR * pl.col("sum_sq_ret"), pl.col("n_days"), "SIGMA"
+            ).sqrt(),
+        )
     )
 
 
