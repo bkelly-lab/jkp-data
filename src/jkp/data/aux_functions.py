@@ -15919,14 +15919,13 @@ def assign_sy_portfolios(scores: pl.DataFrame, monthly_panel: pl.DataFrame) -> p
         with micro caps setting the score cutoffs, the big high-score portfolio often had
         fewer than SY_MIN_OBS_EXUS stocks and the month had no factors. Breakpoints are
         discrete quantiles (country_breakpoints, QUANTILE_DISC). A value equal to a
-        breakpoint goes to the upper group (strict <), as in SY's code, where FF and HXZ
-        use the lower. SMB holds the stocks neutral (port_var 2) in both legs with the
+        breakpoint goes to the upper group (_assign_bucket ties="upper"), as in SY's code,
+        where FF and HXZ use the lower. SMB holds the stocks neutral (port_var 2) in both legs with the
         same size group.
     Steps:
         1) Scores (compute_sy_scores) moved to the month after their eom, on the panel's
-           held rows, one per
-           (security-month, leg) with a score.
-        2) Breakpoints per (excntry, eom, leg); port_size and port_var.
+           held rows, one per (security-month, leg) with a score.
+        2) Breakpoints per (excntry, eom, leg) over each pool; port_size and port_var.
         3) SMB rows: mgmt-neutral stocks joined to perf-neutral stocks on (id, eom,
            port_size); tagged leg "smb", stacked under the two legs.
     Output:
@@ -15966,18 +15965,14 @@ def assign_sy_portfolios(scores: pl.DataFrame, monthly_panel: pl.DataFrame) -> p
         & pl.col("me_lag1").is_not_null()
     )
     breakpoints = country_breakpoints(
-        scored_stocks,
+        scored_stocks.filter((pl.col("excntry") == US_EXCNTRY) | size_pool),
         [("score", SY_SCORE_LOW_Q, "score_lo"), ("score", SY_SCORE_HIGH_Q, "score_hi")],
         group_keys=group,
-        pool=(pl.col("excntry") == US_EXCNTRY) | size_pool,
-        min_stocks=1,
     ).join(
         country_breakpoints(
-            scored_stocks,
+            scored_stocks.filter(size_pool),
             [("me_lag1", SY_SIZE_Q, "sizemedn")],
             group_keys=group,
-            pool=size_pool,
-            min_stocks=1,
         ),
         on=group,
         how="left",
@@ -15987,16 +15982,8 @@ def assign_sy_portfolios(scores: pl.DataFrame, monthly_panel: pl.DataFrame) -> p
         "excntry",
         "date",
         "leg",
-        port_size=pl.when((pl.col("me_lag1") > 0) & (pl.col("me_lag1") < pl.col("sizemedn")))
-        .then(1)
-        .when(pl.col("sizemedn") <= pl.col("me_lag1"))
-        .then(2),
-        port_var=pl.when(pl.col("score") < pl.col("score_lo"))
-        .then(1)
-        .when(pl.col("score") < pl.col("score_hi"))
-        .then(2)
-        .when(pl.col("score_hi") <= pl.col("score"))
-        .then(3),
+        port_size=_assign_bucket("me_lag1", ["sizemedn"], [1, 2], ties="upper"),
+        port_var=_assign_bucket("score", ["score_lo", "score_hi"], [1, 2, 3], ties="upper"),
     )
     neutral = assigned.filter(pl.col("port_var") == 2)
     smb = (

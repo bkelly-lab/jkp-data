@@ -96,9 +96,11 @@ aux_functions.py:
 - **Scores:** a stock's score in a leg is the mean of its percentiles in that
   leg, if it has at least 3 of them.
 - **Sort:** each leg is sorted on its own, in each month, into 2 size groups
-  and 3 score groups. Size is the ME at the end of the previous month, split at
-  the median of the stocks on NYSE at the end of that previous month. The score is split at the 20th and 80th percentiles
-  of the stocks in the ranking sample with a score. Both cut-offs are discrete
+  and 3 score groups. Both breakpoints are taken per leg, over the stocks in the
+  portfolio sample with a score in that leg, as in SY's code. Size is the ME at the
+  end of the previous month, split at the median of those stocks that were on NYSE
+  at the end of that previous month. The score is split at the 20th and 80th
+  percentiles of all of them (outside the US, see "Breakpoints, ex US"). Both cut-offs are discrete
   quantiles, as in the percentiles above. A stock is small below the median and
   big at or above it, and has a low score below the 20th percentile and a high
   one at or above the 80th.
