@@ -82,13 +82,14 @@ def _write_acc(path, rows, ni: str = "ni_x"):
 
 
 def _firms(rows: list[tuple]) -> pl.DataFrame:
-    """[id, port_year, firm, me] rows: each class's permco and ME in each period
+    """[id, formation_eom, firm, me] rows: each class's permco and ME in each period
     (ME null when a row gives only three values)."""
-    schema = {"id": pl.Int64, "port_year": pl.Int64, "firm": pl.Int64, "me": pl.Float64}
+    schema = {"id": pl.Int64, "formation_eom": pl.Date, "firm": pl.Int64, "me": pl.Float64}
     return pl.DataFrame([(*r, None)[:4] for r in rows], schema=schema, orient="row")
 
 
 _JAN, _FEB, _APR = date(2020, 1, 31), date(2020, 2, 29), date(2020, 4, 30)
+J20, J21 = date(2020, 6, 30), date(2021, 6, 30)
 
 
 def _write_panel_inputs(test_paths, rows: list[dict]) -> None:
@@ -405,67 +406,72 @@ class TestHxzUsClassFill:
     @staticmethod
     def _fill(
         firms: list[tuple],
-        records: list[tuple[int, int, float, float]],
+        records: list[tuple[int, date, float, float]],
     ) -> list[tuple]:
         annual = pl.DataFrame(
             records,
-            schema={"id": pl.Int64, "port_year": pl.Int64, "inv": pl.Float64, "be_a": pl.Float64},
+            schema={
+                "id": pl.Int64,
+                "formation_eom": pl.Date,
+                "inv": pl.Float64,
+                "be_a": pl.Float64,
+            },
             orient="row",
         )
-        out = _hxz_us_class_fill(annual, _firms(firms), "port_year")
+        out = _hxz_us_class_fill(annual, _firms(firms), "formation_eom")
         assert out.columns == annual.columns
-        return out.sort("id", "port_year").rows()
+        return out.sort("id", "formation_eom").rows()
 
     def test_secondary_class_gets_company_record(self):
-        # Class 1 is linked, class 2 is not (GOOGL/GOOG); class 2 lists in 2021 only
-        firms = [(1, 2020, 1), (1, 2021, 1), (2, 2021, 1)]
-        out = self._fill(firms, [(1, 2020, 0.1, 5.0), (1, 2021, 0.2, 6.0)])
-        assert out == [(1, 2020, 0.1, 5.0), (1, 2021, 0.2, 6.0), (2, 2021, 0.2, 6.0)]
+        # Class 1 is linked, class 2 is not (GOOGL/GOOG); class 2 lists in J21 only
+        firms = [(1, J20, 1), (1, J21, 1), (2, J21, 1)]
+        out = self._fill(firms, [(1, J20, 0.1, 5.0), (1, J21, 0.2, 6.0)])
+        assert out == [(1, J20, 0.1, 5.0), (1, J21, 0.2, 6.0), (2, J21, 0.2, 6.0)]
 
     def test_source_is_the_largest_class(self):
         # 31 and 32 both linked, 32 larger: 33 takes 32's record
-        firms = [(31, 2020, 30, 10.0), (32, 2020, 30, 50.0), (33, 2020, 30, 1.0)]
-        out = self._fill(firms, [(31, 2020, 0.1, 5.0), (32, 2020, 0.4, 7.0)])
-        assert out[-1] == (33, 2020, 0.4, 7.0)
+        firms = [(31, J20, 30, 10.0), (32, J20, 30, 50.0), (33, J20, 30, 1.0)]
+        out = self._fill(firms, [(31, J20, 0.1, 5.0), (32, J20, 0.4, 7.0)])
+        assert out[-1] == (33, J20, 0.4, 7.0)
 
     def test_class_with_own_record_keeps_it(self):
-        # 20 and 21 both linked in 2020 and keep their own records; 22 takes the
-        # smallest permno's; in 2021 only 20 has a record
-        firms = [(i, y, 20) for i in (20, 21, 22) for y in (2020, 2021)]
-        out = self._fill(firms, [(20, 2020, 0.1, 5.0), (21, 2020, 0.4, 5.0), (20, 2021, 0.2, 6.0)])
+        # 20 and 21 both linked in J20 and keep their own records; 22 takes the
+        # smallest permno's; in J21 only 20 has a record
+        firms = [(i, y, 20) for i in (20, 21, 22) for y in (J20, J21)]
+        out = self._fill(firms, [(20, J20, 0.1, 5.0), (21, J20, 0.4, 5.0), (20, J21, 0.2, 6.0)])
         assert out == [
-            (20, 2020, 0.1, 5.0),
-            (20, 2021, 0.2, 6.0),
-            (21, 2020, 0.4, 5.0),
-            (21, 2021, 0.2, 6.0),
-            (22, 2020, 0.1, 5.0),
-            (22, 2021, 0.2, 6.0),
+            (20, J20, 0.1, 5.0),
+            (20, J21, 0.2, 6.0),
+            (21, J20, 0.4, 5.0),
+            (21, J21, 0.2, 6.0),
+            (22, J20, 0.1, 5.0),
+            (22, J21, 0.2, 6.0),
         ]
 
 
 class TestComputeHxzAnnualCharacteristics:
-    """compute_hxz_annual_characteristics: I/A and BE per security and July-June year."""
+    """compute_hxz_annual_characteristics: I/A and BE per security and June sort (formation_eom)."""
 
     def test_annual_table(self, test_paths):
-        """Fiscal year y-1 applies to port_year y through the June-y gvkey; the
+        """Fiscal year y-1 enters the June-y sort through the June-y gvkey; the
         class 31 without one takes its permco's record."""
         _write_characteristic_inputs(test_paths)
         out = compute_hxz_annual_characteristics(test_paths, load_hxz_security_months(test_paths))
-        assert out.columns == ["id", "port_year", "inv", "be_a"]
+        assert out.columns == ["id", "formation_eom", "inv", "be_a"]
         assert out.rows() == [
-            (10, 2018, None, 1.0),
-            (10, 2019, 0.1, 1.0),
-            (10, 2020, 0.4, 1.0),
-            (30, 2018, None, 1.0),
-            (30, 2019, pytest.approx(0.07), 1.0),
-            (31, 2018, None, 1.0),
-            (31, 2019, pytest.approx(0.07), 1.0),
-            (200001, 2019, 0.05, 1.0),
+            (10, date(2018, 6, 30), None, 1.0),
+            (10, date(2019, 6, 30), 0.1, 1.0),
+            (10, date(2020, 6, 30), 0.4, 1.0),
+            (30, date(2018, 6, 30), None, 1.0),
+            (30, date(2019, 6, 30), pytest.approx(0.07), 1.0),
+            (31, date(2018, 6, 30), None, 1.0),
+            (31, date(2019, 6, 30), pytest.approx(0.07), 1.0),
+            (200001, date(2019, 6, 30), 0.05, 1.0),
         ]
 
     def test_row_report_announced_after_june_is_not_used(self, test_paths):
         """GBR g10's fiscal 2018 report is announced in August 2019, after the June 2019
-        sort: port_year 2019 has no record; the US rows are unchanged."""
+        sort: June 2019 has no record; the US rows are unchanged."""
         _write_characteristic_inputs(test_paths)
         pl.DataFrame(
             {
@@ -476,7 +482,7 @@ class TestComputeHxzAnnualCharacteristics:
             }
         ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
         out = compute_hxz_annual_characteristics(test_paths, load_hxz_security_months(test_paths))
-        assert out.select("id", "port_year").rows() == [
+        assert out.select("id", year=pl.col("formation_eom").dt.year()).rows() == [
             (10, 2018),
             (10, 2020),
             (30, 2018),
@@ -498,7 +504,9 @@ class TestComputeHxzAnnualCharacteristics:
             [("g30", d00, 0.5), ("g30", d01, 1.0)],
         )
         out = compute_hxz_annual_characteristics(test_paths, load_hxz_security_months(test_paths))
-        assert out.filter(pl.col("id") == 30).select("port_year", "inv").rows() == [
+        assert out.filter(pl.col("id") == 30).select(
+            pl.col("formation_eom").dt.year(), "inv"
+        ).rows() == [
             (2000, None),
             (2001, None),
             (2002, 1.0),
@@ -522,7 +530,9 @@ class TestComputeHxzAnnualCharacteristics:
             [("g30", d00, 0.5), ("g30", d01, 1.0)],
         )
         out = compute_hxz_annual_characteristics(test_paths, load_hxz_security_months(test_paths))
-        assert out.filter(pl.col("id") == 30).select("port_year", "inv").rows() == [
+        assert out.filter(pl.col("id") == 30).select(
+            pl.col("formation_eom").dt.year(), "inv"
+        ).rows() == [
             (2000, None),
             (2001, 0.5),
             (2002, 1.0),
@@ -1039,8 +1049,7 @@ class TestAssignHxzPortfolios:
 
     def _annual(self) -> pl.DataFrame:
         return pl.DataFrame(
-            {"id": [1, 1], "port_year": [2020, 2021], "inv": [0.1, 0.2], "be_a": [200.0, 210.0]},
-            schema_overrides={"port_year": pl.Int32},
+            {"id": [1, 1], "formation_eom": [J20, J21], "inv": [0.1, 0.2], "be_a": [200.0, 210.0]},
         )
 
     def _roe(self) -> pl.DataFrame:
@@ -1103,7 +1112,7 @@ class TestAssignHxzPortfolios:
             df.with_columns(date=pl.lit(d)).select(cols)
             for d in (date(2020, 6, 30), date(2020, 7, 31))
         )
-        annual = df.select("id", "inv", "be_a", port_year=pl.lit(2020))
+        annual = df.select("id", "inv", "be_a", formation_eom=pl.lit(J20))
         roe = df.select("id", "roe", eom=pl.lit(date(2020, 7, 31)))
         return (
             _assign_hxz(panel, annual, roe, min_stocks_bp)

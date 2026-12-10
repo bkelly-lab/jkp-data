@@ -4,10 +4,10 @@ the fiscal records linked by link_accounting_to_securities.
 
 DFF (2000) collected Moody's BE for NYSE firms absent from Compustat; the
 splice (add_dff_book_equity) unions the permno-keyed DFF rows with the linked Compustat rows,
-Compustat-first on any (id, year) collision (be = coalesce(comp, dff);
-the DFF BE fills years with no Compustat BE).
-DFF be(t) pairs with Dec(t-1) ME, so the unioned row carries year = t - 1
-(the annual characteristics use port_year = year + 1).
+Compustat-first on any (id, formation_eom) collision (be = coalesce(comp, dff);
+the DFF BE fills sorts with no Compustat BE).
+DFF be(t) enters the June t sort with Dec(t-1) ME, so the unioned row carries
+formation_eom = June 30 of t.
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ class TestDffSplice:
         )
         out = add_dff_book_equity(link_accounting_to_securities(test_paths, comp), dff)
 
-        row = out.filter((pl.col("id") == 20002) & (pl.col("year") == 1929))
+        row = out.filter((pl.col("id") == 20002) & (pl.col("formation_eom") == date(1930, 6, 30)))
         assert row.height == 1
         assert row["be"][0] == 5.0
         assert row["gvkey"][0] is None
@@ -63,18 +63,18 @@ class TestDffSplice:
         assert row["inv"][0] is None
 
     def test_year_offset_alignment(self, test_paths):
-        # DFF be(t=1930) must land as unioned year=1929 so port_year = year + 1 = 1930,
-        # pairing with Dec(1929) ME downstream.
+        # DFF be(t=1930) must land in the June 1930 sort, pairing with Dec(1929) ME
+        # downstream.
         comp = _compustat_inputs(test_paths)
         dff = _write_dff(test_paths.raw_tables_dir / "dff.txt", [(20002, 1930, 1930, {1930: 5.0})])
         out = add_dff_book_equity(link_accounting_to_securities(test_paths, comp), dff)
 
         dff_rows = out.filter(pl.col("id") == 20002)
-        assert dff_rows["year"].to_list() == [1929]
+        assert dff_rows["formation_eom"].to_list() == [date(1930, 6, 30)]
         assert dff_rows["datadate"].to_list() == [None]
 
     def test_collision_keeps_compustat_be_and_fields(self, test_paths):
-        # Compustat fiscal 2019 row (year=2019) vs DFF be(2020) (-> year=2019),
+        # Compustat fiscal 2019 row vs DFF be(2020), both in the June 2020 sort,
         # same permno: ONE row, the Compustat BE, identity and accounting.
         comp = _compustat_inputs(test_paths, permno=10001, years=(2018, 2019), inv={2019: 0.1})
         dff = _write_dff(
@@ -82,7 +82,7 @@ class TestDffSplice:
         )
         out = add_dff_book_equity(link_accounting_to_securities(test_paths, comp), dff)
 
-        rows = out.filter((pl.col("id") == 10001) & (pl.col("year") == 2019))
+        rows = out.filter((pl.col("id") == 10001) & (pl.col("formation_eom") == date(2020, 6, 30)))
         assert rows.height == 1
         assert rows["be"][0] == 51.0  # coalesce(comp, dff) -> Compustat value
         assert rows["gvkey"][0] == "001"  # Compustat row identity kept
@@ -95,7 +95,7 @@ class TestDffSplice:
         dff = _write_dff(test_paths.raw_tables_dir / "dff.txt", [(10001, 2020, 2020, {2020: 55.0})])
         out = add_dff_book_equity(link_accounting_to_securities(test_paths, comp), dff)
 
-        row = out.filter((pl.col("id") == 10001) & (pl.col("year") == 2019))
+        row = out.filter((pl.col("id") == 10001) & (pl.col("formation_eom") == date(2020, 6, 30)))
         assert row.height == 1
         assert row["be"][0] == 55.0
         assert row["gvkey"][0] == "001"
@@ -110,7 +110,7 @@ class TestDffSplice:
         out = add_dff_book_equity(link_accounting_to_securities(test_paths, comp), dff)
 
         assert out.height == base.height + 3
-        keyed = out.select("id", "year")
+        keyed = out.select("id", "formation_eom")
         assert keyed.height == keyed.unique().height
 
     def test_negative_dff_be_dropped(self, test_paths):
@@ -120,7 +120,7 @@ class TestDffSplice:
         )
         out = add_dff_book_equity(link_accounting_to_securities(test_paths, comp), dff)
 
-        assert out.filter(pl.col("id") == 20002)["year"].to_list() == [1930]
+        assert out.filter(pl.col("id") == 20002)["formation_eom"].to_list() == [date(1931, 6, 30)]
 
     def test_units_no_double_scaling(self, test_paths):
         # be flows through unchanged ($ millions, like Compustat); the 1000x
@@ -144,11 +144,21 @@ class TestDffSplice:
         )
         out = add_dff_book_equity(link_accounting_to_securities(test_paths, comp), dff)
 
-        keyed = out.select("id", "year")
+        keyed = out.select("id", "formation_eom")
         assert keyed.height == keyed.unique().height
         # Colliding cells merge into the Compustat rows; only the disjoint DFF
         # row carries a null gvkey.
         assert out.filter(pl.col("gvkey").is_null()).height == 1
         # And the colliding rows keep the Compustat be values.
-        assert out.filter((pl.col("id") == 10001) & (pl.col("year") == 2018))["be"][0] == 50.0
-        assert out.filter((pl.col("id") == 10001) & (pl.col("year") == 2019))["be"][0] == 51.0
+        assert (
+            out.filter((pl.col("id") == 10001) & (pl.col("formation_eom") == date(2019, 6, 30)))[
+                "be"
+            ][0]
+            == 50.0
+        )
+        assert (
+            out.filter((pl.col("id") == 10001) & (pl.col("formation_eom") == date(2020, 6, 30)))[
+                "be"
+            ][0]
+            == 51.0
+        )
