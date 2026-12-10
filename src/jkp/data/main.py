@@ -6,6 +6,7 @@ from .aux_functions import (
     ap_factors,
     bidask_hl,
     build_announcement_dates,
+    build_trading_day_returns,
     chs_distress,
     classify_stocks_size_groups,
     combine_ann_qtr_chars,
@@ -149,6 +150,7 @@ def run_pipeline(
     )
     build_announcement_dates(paths)
     chs_distress(paths)
+    build_trading_day_returns(paths)
     gen_ff_data(
         paths,
         interim / "ff_factors_monthly.parquet",

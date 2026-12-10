@@ -18,6 +18,7 @@ from pathlib import Path
 
 from jkp.data.aux_functions import (
     build_announcement_dates,
+    build_trading_day_returns,
     compute_announcement_returns,
     gen_dhs_data,
 )
@@ -43,6 +44,7 @@ def regenerate(out_dir: Path) -> None:
         stage_synthetic_slices(paths, slices_dir)
         build_announcement_dates(paths)
         compute_announcement_returns(paths)
+        build_trading_day_returns(paths)
         gen_dhs_data(paths, *(paths.interim_dir / name for name in OUTPUTS))
         for name in OUTPUTS:
             shutil.copy2(paths.interim_dir / name, out_dir / name)

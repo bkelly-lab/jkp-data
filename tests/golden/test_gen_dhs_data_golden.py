@@ -18,6 +18,7 @@ import pytest
 
 from jkp.data.aux_functions import (
     build_announcement_dates,
+    build_trading_day_returns,
     compute_announcement_returns,
     gen_dhs_data,
 )
@@ -39,6 +40,7 @@ def test_gen_dhs_data_golden(
     stage_synthetic_slices(test_paths, synthetic_wrds_dir)
     build_announcement_dates(test_paths)
     compute_announcement_returns(test_paths)
+    build_trading_day_returns(test_paths)
     gen_dhs_data(test_paths, *(test_paths.interim_dir / name for name in OUTPUTS))
 
     regen = request.config.getoption("--regen-golden")
