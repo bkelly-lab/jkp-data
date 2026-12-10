@@ -41,8 +41,8 @@ _PANEL_SCHEMA = {
     "me_lag1": pl.Float64,
     "bp_pool": pl.Boolean,
     "is_fin": pl.Boolean,
-    "is_fin_lag1": pl.Boolean,
-    "is_fin_june": pl.Boolean,
+    "fin_lag1": pl.Boolean,
+    "fin_june": pl.Boolean,
 }
 
 
@@ -51,7 +51,7 @@ def _panel(rows: list[dict]) -> pl.DataFrame:
     NYSE non-financial stock with ME 5 and me_lag1 5, in the pool and non-financial
     last month."""
     defaults = {"excntry": US_EXCNTRY, "ret": 0.01, "me": 5.0, "me_lag1": 5.0, "bp_pool": True,
-                "is_fin": False, "is_fin_lag1": False, "is_fin_june": False}  # fmt: skip
+                "is_fin": False, "fin_lag1": False, "fin_june": False}  # fmt: skip
     return pl.DataFrame([defaults | r for r in rows], schema=_PANEL_SCHEMA)
 
 
@@ -171,9 +171,9 @@ class TestBuildDhsPanel:
 
         assert out["is_fin"].to_list() == [True, False, True]
 
-    def test_is_fin_june_is_the_formation_months(self, test_paths):
+    def test_fin_june_is_the_formation_months(self, test_paths):
         """Security 1 is financial in June and not in July, security 2 the reverse:
-        July's is_fin_june is June's."""
+        July's fin_june is June's."""
         jun, jul = date(2020, 6, 30), date(2020, 7, 31)
         _write_panel_inputs(
             test_paths,
@@ -188,7 +188,7 @@ class TestBuildDhsPanel:
         out = build_dhs_panel(test_paths).filter(pl.col("date") == jul).sort("id")
 
         assert out["is_fin"].to_list() == [False, True]
-        assert out["is_fin_june"].to_list() == [True, False]
+        assert out["fin_june"].to_list() == [True, False]
 
 
 def _write_issuance_inputs(
@@ -539,7 +539,7 @@ class TestAssignDhsFinPortfolios:
         financial in July, after formation: sorted in July and August."""
         panel = pl.concat(
             [
-                self._held([1], months=(_JUL, _AUG), is_fin_june=True),
+                self._held([1], months=(_JUL, _AUG), fin_june=True),
                 self._held([2], months=(_JUN, _AUG)),
                 _panel([{"id": 2, "date": _JUL, "is_fin": True}]),
             ]
@@ -576,7 +576,7 @@ class TestAssignDhsPeadPortfolios:
             + [
                 {"id": 11, "date": _JUL, "me_lag1": None},
                 {"id": 12, "date": _JUN, "is_fin": True},
-                {"id": 12, "date": _JUL, "is_fin_lag1": True},
+                {"id": 12, "date": _JUL, "fin_lag1": True},
                 {"id": 13, "date": _JUN},
                 {"id": 13, "date": _JUL, "is_fin": True},
             ]
