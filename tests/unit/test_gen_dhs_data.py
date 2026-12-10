@@ -61,10 +61,10 @@ def _size_medians(rows: list[tuple[str, date, float]]) -> pl.DataFrame:
     )
 
 
-def _issuance(rows: list[tuple[int, int, float | None, float | None]]) -> pl.DataFrame:
+def _issuance(rows: list[tuple[int, date, float | None, float | None]]) -> pl.DataFrame:
     return pl.DataFrame(
         rows,
-        schema={"id": pl.Int64, "port_year": pl.Int32, "ns": pl.Float64, "ir": pl.Float64},
+        schema={"id": pl.Int64, "formation_eom": pl.Date, "ns": pl.Float64, "ir": pl.Float64},
         orient="row",
     )
 
@@ -255,7 +255,7 @@ class TestComputeDhsIssuanceCharacteristics:
 
         out = compute_dhs_issuance_characteristics(test_paths)
 
-        assert out.rows() == [(1, 2020, pytest.approx(math.log1p(-0.2)), None)]
+        assert out.rows() == [(1, _JUN, pytest.approx(math.log1p(-0.2)), None)]
 
     def test_negative_previous_be_and_zero_ns_drop(self, test_paths):
         _write_issuance_inputs(
@@ -292,7 +292,7 @@ class TestComputeDhsIssuanceCharacteristics:
 
         out = compute_dhs_issuance_characteristics(test_paths)
 
-        assert out.rows() == [(1, 2020, None, pytest.approx(0.3))]
+        assert out.rows() == [(1, _JUN, None, pytest.approx(0.3))]
 
     def test_us_ir_window_is_60_calendar_months(self, test_paths):
         """Permno 1 has 60 returns up to June 2020, but none from March to August
@@ -327,7 +327,7 @@ class TestComputeDhsIssuanceCharacteristics:
 
         out = compute_dhs_issuance_characteristics(test_paths)
 
-        assert out.rows() == [(101, 2020, pytest.approx(math.log1p(0.1)), pytest.approx(-0.2))]
+        assert out.rows() == [(101, _JUN, pytest.approx(math.log1p(0.1)), pytest.approx(-0.2))]
 
     def test_ex_us_report_announced_after_june_gives_no_signal(self, test_paths):
         """Fiscal 2019 reports for the June 2020 sort: gvkey 100 announced in April
@@ -377,8 +377,8 @@ class TestComputeDhsIssuanceCharacteristics:
         out = compute_dhs_issuance_characteristics(test_paths).sort("id")
 
         assert out.rows() == [
-            (101, 2020, pytest.approx(math.log1p(0.1)), None),
-            (201, 2020, pytest.approx(math.log1p(0.2)), None),
+            (101, _JUN, pytest.approx(math.log1p(0.1)), None),
+            (201, _JUN, pytest.approx(math.log1p(0.2)), None),
         ]
 
     def test_global_filer_fallback_fills_only_missing_us_non_crsp_signals(self, test_paths):
@@ -417,7 +417,7 @@ class TestComputeDhsIssuanceCharacteristics:
         assert out.select("id", "ns").rows() == [
             (1, late), (2, late), (3, known), (4, late), (5, known), (6, known)
         ]  # fmt: skip
-        assert out["port_year"].unique().to_list() == [2020]
+        assert out["formation_eom"].unique().to_list() == [_JUN]
 
 
 class TestComputeDhsPeadSignal:
@@ -446,11 +446,11 @@ class TestAssignDhsFinPortfolios:
 
     def test_ns_breakpoints_split_negatives_and_positives(self):
         """Negative NS split at their median, positive NS at their 70th percentile;
-        held July and August 2020 (port_year 2020), not June."""
+        held July and August 2020 (formed June 2020), not June."""
         ns = {1: -0.4, 2: -0.3, 3: -0.2, 4: -0.1, 5: 0.1, 6: 0.2, 7: 0.3, 8: 0.4, 9: 0.5}
         out = assign_dhs_fin_portfolios(
             self._held(list(ns)),
-            _issuance([(i, 2020, v, None) for i, v in ns.items()]),
+            _issuance([(i, _JUN, v, None) for i, v in ns.items()]),
             self._MEDIAN,
             min_stocks_bp=3,
         )
@@ -466,9 +466,9 @@ class TestAssignDhsFinPortfolios:
         with a missing class, is H; H with L is M."""
         ir = {i: i / 10 for i in range(1, 11)}
         ns = {1: None, 10: None, 9: 0.5}
-        rows = [(i, 2020, ns.get(i), v) for i, v in ir.items()]
-        rows += [(11, 2020, 0.4, None), (12, 2020, 0.3, None), (13, 2020, 0.1, None)]
-        rows += [(14, 2020, -0.5, None), (15, 2020, -0.4, None), (16, 2020, -0.1, None)]
+        rows = [(i, _JUN, ns.get(i), v) for i, v in ir.items()]
+        rows += [(11, _JUN, 0.4, None), (12, _JUN, 0.3, None), (13, _JUN, 0.1, None)]
+        rows += [(14, _JUN, -0.5, None), (15, _JUN, -0.4, None), (16, _JUN, -0.1, None)]
         out = assign_dhs_fin_portfolios(
             self._held(list(range(1, 17))), _issuance(rows), self._MEDIAN, min_stocks_bp=3
         )
@@ -484,7 +484,7 @@ class TestAssignDhsFinPortfolios:
         so no June ME, and is not sorted."""
         panel = pl.concat([self._held([1], me=20.0), self._held([2], months=(_JUL,))])
         out = assign_dhs_fin_portfolios(
-            panel, _issuance([(1, 2020, None, 0.1), (2, 2020, None, 0.2)]), self._MEDIAN,
+            panel, _issuance([(1, _JUN, None, 0.1), (2, _JUN, None, 0.2)]), self._MEDIAN,
             min_stocks_bp=1,
         )  # fmt: skip
 
@@ -502,7 +502,7 @@ class TestAssignDhsFinPortfolios:
         )
         ir = {1: 0.1, 2: 0.2, 3: 0.3, 4: 0.05, 5: 0.25, 6: 0.9}
         out = assign_dhs_fin_portfolios(
-            panel, _issuance([(i, 2020, None, v) for i, v in ir.items()]), self._MEDIAN,
+            panel, _issuance([(i, _JUN, None, v) for i, v in ir.items()]), self._MEDIAN,
             min_stocks_bp=3,
         )  # fmt: skip
 
@@ -514,7 +514,7 @@ class TestAssignDhsFinPortfolios:
         it makes the 3 stocks the breakpoints need."""
         panel = pl.concat([self._held([1, 2]), self._held([3], months=(_JUN,))])
         out = assign_dhs_fin_portfolios(
-            panel, _issuance([(i, 2020, None, i / 10) for i in (1, 2, 3)]), self._MEDIAN,
+            panel, _issuance([(i, _JUN, None, i / 10) for i in (1, 2, 3)]), self._MEDIAN,
             min_stocks_bp=3,
         )  # fmt: skip
 
@@ -533,7 +533,7 @@ class TestAssignDhsFinPortfolios:
         )
         ir = {1: 0.1, 2: 0.2, 3: 0.3, 4: 0.9}
         out = assign_dhs_fin_portfolios(
-            panel, _issuance([(i, 2020, None, v) for i, v in ir.items()]), self._MEDIAN,
+            panel, _issuance([(i, _JUN, None, v) for i, v in ir.items()]), self._MEDIAN,
             min_stocks_bp=3,
         )  # fmt: skip
 
@@ -550,7 +550,7 @@ class TestAssignDhsFinPortfolios:
             ]
         )
         out = assign_dhs_fin_portfolios(
-            panel, _issuance([(1, 2020, None, 0.1), (2, 2020, None, 0.2)]), self._MEDIAN,
+            panel, _issuance([(1, _JUN, None, 0.1), (2, _JUN, None, 0.2)]), self._MEDIAN,
             min_stocks_bp=1,
         )  # fmt: skip
 
@@ -559,7 +559,7 @@ class TestAssignDhsFinPortfolios:
     def test_below_min_stocks_bp_no_class(self):
         out = assign_dhs_fin_portfolios(
             self._held([1, 2]),
-            _issuance([(1, 2020, -0.1, None), (2, 2020, 0.1, None)]),
+            _issuance([(1, _JUN, -0.1, None), (2, _JUN, 0.1, None)]),
             self._MEDIAN,
             min_stocks_bp=3,
         )
