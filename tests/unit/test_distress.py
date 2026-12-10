@@ -94,7 +94,7 @@ class TestMarketPanel:
         sp500 = pl.LazyFrame(
             {"caldt": [date(2000, m, 28) for m in (1, 2, 4)], "sprtrn": 0.05, "totval": 1e5}
         )
-        out = af._distress_market_panel(msf, sp500).collect().filter(pl.col("gvkey") == "A")
+        out = af._distress_market_inputs(msf, sp500).collect().filter(pl.col("gvkey") == "A")
         feb, apr = out.row(1, named=True), out.row(2, named=True)
         assert feb["EXRET"] == pytest.approx(pl.Series([1.1]).log()[0] - pl.Series([1.05]).log()[0])
         assert feb["RSIZE"] == pytest.approx(pl.Series([0.3]).log()[0])  # 30e3 / 1e5
@@ -122,8 +122,8 @@ def _panel(rows: list[tuple], months: list[date]) -> pl.DataFrame:
             {
                 "gvkey": g,
                 "id": int(g),
-                "us": us,
-                "__base": base,
+                "us_rule": us,
+                "own_rule": base,
                 "excntry": "DEU",
                 "eom": m,
                 "EXRET": 0.01,
@@ -145,7 +145,7 @@ class TestInputs:
         df = pl.DataFrame(
             {
                 "gvkey": "A",
-                "us": False,
+                "us_rule": False,
                 "eom": [_eom(2000, m) for m in range(1, 11)],
                 "NIMTA": [float(m) for m in range(1, 11)],
             }
@@ -166,7 +166,7 @@ class TestInputs:
         panel = _panel(rows, months)
         sigma = panel.select("id", "eom", SIGMA=pl.lit(0.3)).unique()
         out = af._distress_inputs(panel, sigma).filter(pl.col("eom") == months[-1])
-        by_rule = {r["us"]: r for r in out.filter(pl.col("gvkey") == "1").to_dicts()}
+        by_rule = {r["us_rule"]: r for r in out.filter(pl.col("gvkey") == "1").to_dicts()}
         assert by_rule[True]["MB"] == 2.0
         assert by_rule[False]["MB"] == 4.0
         assert by_rule[True]["NIMTAAVG"] != pytest.approx(by_rule[False]["NIMTAAVG"])
@@ -197,8 +197,8 @@ class TestScore:
         return pl.DataFrame(
             {
                 "gvkey": [str(i) for i in range(total)],
-                "us": False,
-                "__base": [i < n for i in range(total)],
+                "us_rule": False,
+                "own_rule": [i < n for i in range(total)],
                 "excntry": "DEU",
                 "eom": _eom(2000, 1),
             }
@@ -346,7 +346,7 @@ class TestChsDistress:
         g = out.filter((pl.col("id") == 12) & (pl.col("eom") == SCORED))
         # G has no Compustat NA quarterly report, so the US rule gives nothing; it falls back.
         assert g.height == 1
-        assert g["distress_id"][0] == 12
+        assert g["distress_market_id"][0] == 12
 
     def test_crsp_security_of_a_global_filer_does_not_fall_back(
         self, test_paths: DataPaths
@@ -369,7 +369,7 @@ class TestChsDistress:
         assert us["distress_datadate"] == date(2001, 3, 31)
         assert deu["distress_datadate"] == date(2001, 4, 30)
         # Both use the primary security's market data, and the extreme TLMTA raises the score.
-        assert us["distress_id"] == deu["distress_id"] == 100
+        assert us["distress_market_id"] == deu["distress_market_id"] == 100
         assert deu["distress"] > us["distress"]
 
     def test_non_us_listing_leaves_other_securities_scores_unchanged(

@@ -54,6 +54,7 @@ from .config import (
     DHS_NS_NEG_BREAKPOINT,
     DHS_NS_POS_BREAKPOINT,
     DHS_QUINTILE_BREAKPOINTS,
+    DISTRESS_ACC_INPUTS,
     DISTRESS_BETAS,
     DISTRESS_DAYS_PER_YEAR,
     DISTRESS_DECAY,
@@ -7041,7 +7042,7 @@ def combine_ann_qtr_chars(
         """)
 
 
-def add_distress_acc_inputs(df: pl.LazyFrame, quarterly: bool) -> pl.LazyFrame:
+def add_distress_acc_inputs(reports: pl.LazyFrame, quarterly: bool) -> pl.LazyFrame:
     """
     Description:
         Accounting inputs of the Campbell, Hilscher and Szilagyi (2008) distress score per report,
@@ -7057,7 +7058,7 @@ def add_distress_acc_inputs(df: pl.LazyFrame, quarterly: bool) -> pl.LazyFrame:
         3) chs_nimta = NI / MTA, chs_tlmta = lt / MTA, chs_cashmta = che / MTA,
            chs_mb = me_fiscal / adjusted book equity.
     Output:
-        df with the columns DISTRESS_ACC_INPUTS.
+        reports with the columns DISTRESS_ACC_INPUTS.
     """
     txditc = pl.coalesce(pl.col("txditc_x"), pl.lit(0.0))
     be = (
@@ -7068,32 +7069,32 @@ def add_distress_acc_inputs(df: pl.LazyFrame, quarterly: bool) -> pl.LazyFrame:
         - pl.coalesce(pl.col("pstk_x"), pl.lit(0.0))
     )
     adj_be = be + 0.1 * (pl.col("me_fiscal") - be)
-    return (
-        df.with_columns(
-            __chs_mta=pl.col("lt") + pl.col("me_fiscal"),
-            __chs_ni=pl.col("nix_qtr")
-            if quarterly
-            else safe_div(pl.col("nix_x"), QTR_TO_ANNUAL_SCALE, "__chs_ni"),
-            __chs_adj_be=pl.when(adj_be < 0).then(pl.lit(DISTRESS_MIN_ADJ_BE)).otherwise(adj_be),
-        )
-        .with_columns(
-            safe_div("__chs_ni", "__chs_mta", "chs_nimta"),
-            safe_div("lt", "__chs_mta", "chs_tlmta"),
-            safe_div("che", "__chs_mta", "chs_cashmta"),
-            safe_div("me_fiscal", "__chs_adj_be", "chs_mb"),
-        )
-        .drop("__chs_mta", "__chs_ni", "__chs_adj_be")
+    mta = pl.col("lt") + pl.col("me_fiscal")
+    net_income = (
+        pl.col("nix_qtr")
+        if quarterly
+        else safe_div(pl.col("nix_x"), QTR_TO_ANNUAL_SCALE, "net_income")
+    )
+    return reports.with_columns(
+        safe_div(net_income, mta, "chs_nimta"),
+        safe_div(pl.col("lt"), mta, "chs_tlmta"),
+        safe_div(pl.col("che"), mta, "chs_cashmta"),
+        safe_div(
+            pl.col("me_fiscal"),
+            pl.when(adj_be < 0).then(pl.lit(DISTRESS_MIN_ADJ_BE)).otherwise(adj_be),
+            "chs_mb",
+        ),
     )
 
 
-def _distress_market_panel(msf: pl.LazyFrame, sp500: pl.LazyFrame) -> pl.LazyFrame:
+def _distress_market_inputs(msf: pl.LazyFrame, sp500: pl.LazyFrame) -> pl.LazyFrame:
     """
     Description:
         Market inputs of the distress score per (gvkey, eom), from the firm's primary security,
         against the S&P 500 in every country, as Stambaugh and Yuan do in the US.
     Steps:
-        1) Universe: primary, common, main-exchange, main-observation securities with a gvkey and
-           me > 0.
+        1) Main sample: primary, common, main-exchange, main-observation securities with a
+           gvkey and me > 0.
         2) Keep months with a one-month return and a positive price (Stambaugh and Yuan's CRSP
            screens); one security per (gvkey, eom), the largest.
         3) EXRET = log(1 + ret) - log(1 + sprtrn), RSIZE = log(me / totval), with sprtrn and
@@ -7103,25 +7104,26 @@ def _distress_market_panel(msf: pl.LazyFrame, sp500: pl.LazyFrame) -> pl.LazyFra
     Output:
         LazyFrame [gvkey, id, excntry, eom, EXRET, RSIZE, PRICE].
     """
-    universe = msf.filter(
-        pl.col("gvkey").is_not_null()
-        & (pl.col("primary_sec") == 1)
-        & (pl.col("common") == 1)
-        & (pl.col("exch_main") == 1)
-        & (pl.col("obs_main") == 1)
-        & (pl.col("me") > 0)
-    )
     lagged = ["EXRET", "RSIZE", "PRICE"]
-    sp = sp500.select(
+    sp500_monthly = sp500.select(
         eom=pl.col("caldt").dt.month_end(),
         sprtrn=pl.col("sprtrn").cast(pl.Float64, strict=False),
         totval=pl.col("totval").cast(pl.Float64, strict=False),
     )
+    lag_ok = year_month("eom") - year_month("eom").shift(1).over("gvkey", order_by="eom") == 1
     return (
-        universe.filter(
-            pl.col("ret").is_not_null() & (pl.col("ret_lag_dif") == 1) & (pl.col("prc") > 0)
+        msf.filter(
+            pl.col("gvkey").is_not_null()
+            & (pl.col("primary_sec") == 1)
+            & (pl.col("common") == 1)
+            & (pl.col("exch_main") == 1)
+            & (pl.col("obs_main") == 1)
+            & (pl.col("me") > 0)
+            & pl.col("ret").is_not_null()
+            & (pl.col("ret_lag_dif") == 1)
+            & (pl.col("prc") > 0)
         )
-        .join(sp, on="eom", how="left")
+        .join(sp500_monthly, on="eom", how="left")
         .sort(["gvkey", "eom", "me", "id"], descending=[False, False, True, False])
         .unique(["gvkey", "eom"], keep="first", maintain_order=True)
         .with_columns(
@@ -7130,10 +7132,9 @@ def _distress_market_panel(msf: pl.LazyFrame, sp500: pl.LazyFrame) -> pl.LazyFra
             PRICE=pl.col("prc").clip(upper_bound=DISTRESS_PRICE_CAP).log(),
         )
         .with_columns(
-            __gap=year_month("eom") - year_month("eom").shift(1).over("gvkey", order_by="eom"),
-            **{c: pl.col(c).shift(1).over("gvkey", order_by="eom") for c in lagged},
+            pl.when(lag_ok).then(pl.col(c).shift(1).over("gvkey", order_by="eom")).alias(c)
+            for c in lagged
         )
-        .with_columns(pl.when(pl.col("__gap") == 1).then(pl.col(c)).alias(c) for c in lagged)
         .select("gvkey", "id", "excntry", "eom", *lagged)
     )
 
@@ -7160,7 +7161,7 @@ def _distress_sigma(dsf: pl.LazyFrame) -> pl.LazyFrame:
             & (pl.col("obs_main") == 1)
         )
         .group_by("id", "eom")
-        .agg(__ss=(pl.col("ret") ** 2).sum(), __n=pl.col("ret").is_not_null().sum())
+        .agg(sum_sq_ret=(pl.col("ret") ** 2).sum(), n_days=pl.col("ret").is_not_null().sum())
     )
     window = (
         pl.concat(
@@ -7168,43 +7169,43 @@ def _distress_sigma(dsf: pl.LazyFrame) -> pl.LazyFrame:
             for k in (1, 2, 3)
         )
         .group_by("id", "eom")
-        .agg(pl.col("__ss").sum(), pl.col("__n").sum())
+        .agg(pl.col("sum_sq_ret").sum(), pl.col("n_days").sum())
     )
     return (
         monthly.select("id", "eom")
         .join(window, on=["id", "eom"], how="left")
-        .with_columns(
-            SIGMA=safe_div(DISTRESS_DAYS_PER_YEAR * pl.col("__ss"), pl.col("__n"), "SIGMA").sqrt()
+        .select(
+            "id",
+            "eom",
+            SIGMA=safe_div(
+                DISTRESS_DAYS_PER_YEAR * pl.col("sum_sq_ret"), pl.col("n_days"), "SIGMA"
+            ).sqrt(),
         )
-        .select("id", "eom", "SIGMA")
     )
 
 
-def _announcement_windows(
-    paths: DataPaths, reports: pl.LazyFrame, values: list[str]
+def _report_windows_by_rule(
+    paths: DataPaths, reports: pl.LazyFrame, value_cols: list[str]
 ) -> pl.LazyFrame:
     """
     Description:
-        Announcement timing for reports [gvkey, datadate, public_date, source, quarterly,
-        *values] under both rules (Stambaugh and Yuan's timing, as HXZ's Roe): the months each report sorts,
-        with a flag for months past its staleness cap. us marks the US rule, which a US
-        security-month takes (a caller may fall back to the ex-US rule for a US security
-        without CRSP data where the US rule has no value and the firm's ex-US-rule report in
-        force is from Compustat Global, i.e. it files outside North America); every other
-        security-month takes the ex-US rule. eom is the month whose return the report sorts.
+        The months each report is in force under two timing rules (us_rule), the
+        announcement timing of Stambaugh and Yuan (and of HXZ's Roe). US rule: Compustat
+        North America quarterly reports, dated by their earliest rdq. Ex-US rule: every
+        report, dated by the shared announcement date (_report_announcements). eom is the
+        month whose return the report sorts; stale marks months past its staleness cap.
     Steps:
-        1) Reports with at least one value, once per rule: the US rule keeps the Compustat
-           North America quarterly reports only, the ex-US rule all reports. Per (gvkey,
-           datadate, quarterly) the first public_date's, GLOBAL before NA on a tie, as the
-           accounting stage; of reports with the same datadate, the quarterly one.
+        1) Reports with at least one value, once per rule. Per (gvkey, datadate, quarterly)
+           the first public_date's, GLOBAL before NA on a tie, as the accounting stage; of
+           reports with the same datadate, the quarterly one.
         2) Announcement date: US rule, the earliest Compustat NA rdq (acc_std_qtr); ex-US
-           rule, the shared announcement date (_report_announcements: any source, at most
+           rule, the shared announcement date (any source, at most
            ANNOUNCEMENT_MAX_LAG_MONTHS after the period end).
         3) The months each report is in force per firm and rule, and stale
-           (report_windows, by gvkey and us).
+           (report_windows, by gvkey and us_rule).
     Output:
-        LazyFrame [gvkey, us, datadate, eom, source, *values, stale]; datadate and source
-        (Compustat "NA" or "GLOBAL") are those of the report in force.
+        LazyFrame [gvkey, us_rule, datadate, eom, source, *value_cols, stale]; datadate and
+        source (Compustat "NA" or "GLOBAL") are those of the report in force.
     """
     rdq = (
         pl.scan_parquet(paths.interim_dir / "acc_std_qtr.parquet")
@@ -7213,70 +7214,97 @@ def _announcement_windows(
         .agg(pl.col("rdq").min())
     )
     return report_windows(
-        reports.filter(pl.any_horizontal(pl.col(values).is_not_null()))
-        .with_columns(us=pl.lit([True, False]))
-        .explode("us")
-        .filter(~pl.col("us") | (pl.col("quarterly") & (pl.col("source") == "NA")))
-        .sort("gvkey", "us", "datadate", "quarterly", "public_date", "source")
-        .unique(["gvkey", "us", "datadate", "quarterly"], keep="first", maintain_order=True)
-        .sort("gvkey", "us", "datadate", "quarterly", descending=[False, False, False, True])
-        .unique(["gvkey", "us", "datadate"], keep="first", maintain_order=True)
+        reports.filter(pl.any_horizontal(pl.col(value_cols).is_not_null()))
+        .with_columns(us_rule=pl.lit([True, False]))
+        .explode("us_rule")
+        .filter(~pl.col("us_rule") | (pl.col("quarterly") & (pl.col("source") == "NA")))
+        .sort("gvkey", "us_rule", "datadate", "quarterly", "public_date", "source")
+        .unique(["gvkey", "us_rule", "datadate", "quarterly"], keep="first", maintain_order=True)
+        .sort("gvkey", "us_rule", "datadate", "quarterly", descending=[False, False, False, True])
+        .unique(["gvkey", "us_rule", "datadate"], keep="first", maintain_order=True)
         .with_columns(fye=pl.col("datadate").dt.month_end())
         .join(rdq, on=["gvkey", "datadate"], how="left", maintain_order="left")
         .join(_report_announcements(paths), on=["gvkey", "fye"], how="left", maintain_order="left")
         .select(
             "gvkey",
-            "us",
+            "us_rule",
             "datadate",
             "quarterly",
             "source",
-            *values,
-            announced=pl.when("us").then("rdq").otherwise("announced"),
+            *value_cols,
+            announced=pl.when("us_rule").then("rdq").otherwise("announced"),
         ),
-        ["gvkey", "us"],
+        ["gvkey", "us_rule"],
     )
 
 
-def _distress_cs_mean(df: pl.DataFrame, value: str) -> pl.DataFrame:
-    """Mean of `value` per (excntry, eom) over the firms' own-rule rows (__base) where at least
-    DISTRESS_MIN_STOCKS stocks have it."""
+def _distress_cross_section_mean(inputs: pl.DataFrame, value: str) -> pl.DataFrame:
+    """
+    Description:
+        The cross-sectional mean of a distress input per country and month, over each
+        firm's own-rule row, where at least DISTRESS_MIN_STOCKS stocks have it.
+    Steps:
+        1) Mean and count of `value` per (excntry, eom) over own_rule rows with a value;
+           keep months with DISTRESS_MIN_STOCKS or more.
+    Output:
+        DataFrame [excntry, eom, {value}_cs_mean].
+    """
     return (
-        df.filter(pl.col("__base") & pl.col(value).is_not_null())
+        inputs.filter(pl.col("own_rule") & pl.col(value).is_not_null())
         .group_by("excntry", "eom")
-        .agg(pl.col(value).mean().alias(f"__mean_{value}"), __n=pl.len())
-        .filter(pl.col("__n") >= DISTRESS_MIN_STOCKS)
-        .drop("__n")
+        .agg(pl.col(value).mean().alias(f"{value}_cs_mean"), n_stocks=pl.len())
+        .filter(pl.col("n_stocks") >= DISTRESS_MIN_STOCKS)
+        .drop("n_stocks")
     )
 
 
-def _distress_fill_cs_mean(df: pl.DataFrame, value: str) -> pl.DataFrame:
-    """Fill a missing `value` with its (excntry, eom) mean (_distress_cs_mean)."""
+def _distress_fill_cross_section_mean(inputs: pl.DataFrame, value: str) -> pl.DataFrame:
+    """
+    Description:
+        A missing distress input takes its country-month cross-sectional mean.
+    Steps:
+        1) Join _distress_cross_section_mean; coalesce.
+    Output:
+        inputs with `value` filled.
+    """
     return (
-        df.join(_distress_cs_mean(df, value), on=["excntry", "eom"], how="left")
-        .with_columns(pl.coalesce(value, f"__mean_{value}").alias(value))
-        .drop(f"__mean_{value}")
+        inputs.join(_distress_cross_section_mean(inputs, value), on=["excntry", "eom"], how="left")
+        .with_columns(pl.coalesce(value, f"{value}_cs_mean").alias(value))
+        .drop(f"{value}_cs_mean")
     )
 
 
 def _distress_decayed_average(value: str, lags: list[int], scale: float) -> pl.Expr:
-    """scale * sum_j DECAY^j * value lagged lags[j] rows within (gvkey, us); null unless every
-    lag is present and exactly that many months back (rows sorted by gvkey, us, eom)."""
-    ok = pl.lit(True)
+    """
+    Description:
+        A decay-weighted average of a distress input's last values, null if any of those
+        months is missing.
+    Steps:
+        1) scale * sum_j DISTRESS_DECAY^j * value lags[j] months back, within (gvkey,
+           us_rule) in eom order; null unless each lagged value exists and is exactly that
+           many months back.
+    Output:
+        A Float64 expression.
+    """
+    complete = pl.lit(True)
     total = pl.lit(0.0)
     for j, lag in enumerate(lags):
-        lagged = pl.col(value).shift(lag).over("gvkey", "us", order_by="eom")
-        back = year_month("eom") - year_month("eom").shift(lag).over("gvkey", "us", order_by="eom")
-        ok = ok & lagged.is_not_null() & (back == lag)
+        lagged = pl.col(value).shift(lag).over("gvkey", "us_rule", order_by="eom")
+        months_back = year_month("eom") - year_month("eom").shift(lag).over(
+            "gvkey", "us_rule", order_by="eom"
+        )
+        complete = complete & lagged.is_not_null() & (months_back == lag)
         total = total + lagged * DISTRESS_DECAY**j
-    return pl.when(ok).then(scale * total)
+    return pl.when(complete).then(scale * total)
 
 
 def _distress_inputs(panel: pl.DataFrame, sigma: pl.DataFrame) -> pl.DataFrame:
     """
     Description:
-        The eight distress inputs per (gvkey, us, eom), before winsorization, from the market
-        panel with its accounting inputs NIMTA, TLMTA, CASHMTA and MB under the timing rule us
-        (compute_distress). Cross-sectional statistics use each firm's own-rule row (__base) only.
+        The eight distress inputs per (gvkey, us_rule, eom), before winsorization, from the
+        market panel with its accounting inputs NIMTA, TLMTA, CASHMTA and MB under timing
+        rule us_rule (compute_distress). Cross-sectional means use only each firm's
+        own-rule row.
     Steps:
         1) NIMTA and EXRET filled with their (excntry, eom) means. NIMTAAVG weights NIMTA 0, 3, 6
            and 9 months back by DECAY^0..3 and EXRETAVG the last 12 EXRET by DECAY^0..11, scaled
@@ -7285,35 +7313,34 @@ def _distress_inputs(panel: pl.DataFrame, sigma: pl.DataFrame) -> pl.DataFrame:
         3) MB, TLMTA and CASHMTA from the previous row, null after a gap of
            DISTRESS_LAG_MAX_GAP_MONTHS or more.
     Output:
-        DataFrame [gvkey, us, __base, excntry, eom, NIMTAAVG, TLMTA, EXRETAVG, SIGMA, RSIZE,
-        CASHMTA, MB, PRICE].
+        DataFrame [gvkey, us_rule, own_rule, excntry, eom, NIMTAAVG, TLMTA, EXRETAVG, SIGMA,
+        RSIZE, CASHMTA, MB, PRICE].
     """
-    panel = panel.join(sigma.with_columns(__daily=pl.lit(True)), on=["id", "eom"], how="left").sort(
-        "gvkey", "us", "eom"
+    panel = panel.join(sigma.with_columns(has_daily=pl.lit(True)), on=["id", "eom"], how="left")
+    panel = _distress_fill_cross_section_mean(
+        _distress_fill_cross_section_mean(panel, "NIMTA"), "EXRET"
     )
-    panel = _distress_fill_cs_mean(_distress_fill_cs_mean(panel, "NIMTA"), "EXRET")
-    sigma_mean = _distress_cs_mean(panel, "SIGMA")
-    scale_n = (1 - DISTRESS_DECAY**3) / (1 - DISTRESS_DECAY**12)
-    scale_e = (1 - DISTRESS_DECAY) / (1 - DISTRESS_DECAY**12)
-    gap = year_month("eom") - year_month("eom").shift(1).over("gvkey", "us", order_by="eom")
+    nimta_avg_scale = (1 - DISTRESS_DECAY**3) / (1 - DISTRESS_DECAY**12)
+    exret_avg_scale = (1 - DISTRESS_DECAY) / (1 - DISTRESS_DECAY**12)
+    gap = year_month("eom") - year_month("eom").shift(1).over("gvkey", "us_rule", order_by="eom")
     return (
-        panel.join(sigma_mean, on=["excntry", "eom"], how="left")
-        .sort("gvkey", "us", "eom")
+        panel.join(_distress_cross_section_mean(panel, "SIGMA"), on=["excntry", "eom"], how="left")
+        .sort("gvkey", "us_rule", "eom")
         .with_columns(
-            NIMTAAVG=_distress_decayed_average("NIMTA", [0, 3, 6, 9], scale_n),
-            EXRETAVG=_distress_decayed_average("EXRET", list(range(12)), scale_e),
-            SIGMA=pl.when(pl.col("__daily")).then(pl.coalesce("SIGMA", "__mean_SIGMA")),
+            NIMTAAVG=_distress_decayed_average("NIMTA", [0, 3, 6, 9], nimta_avg_scale),
+            EXRETAVG=_distress_decayed_average("EXRET", list(range(12)), exret_avg_scale),
+            SIGMA=pl.when(pl.col("has_daily")).then(pl.coalesce("SIGMA", "SIGMA_cs_mean")),
             **{
                 c: pl.when(gap < DISTRESS_LAG_MAX_GAP_MONTHS).then(
-                    pl.col(c).shift(1).over("gvkey", "us", order_by="eom")
+                    pl.col(c).shift(1).over("gvkey", "us_rule", order_by="eom")
                 )
                 for c in ["MB", "TLMTA", "CASHMTA"]
             },
         )
         .select(
             "gvkey",
-            "us",
-            "__base",
+            "us_rule",
+            "own_rule",
             "excntry",
             "eom",
             "NIMTAAVG",
@@ -7335,45 +7362,49 @@ def _distress_score(inputs: pl.DataFrame) -> pl.DataFrame:
     Steps:
         1) Per (excntry, eom), the DISTRESS_WINSOR percentiles of every input except PRICE
            over the firms' own-rule rows (QUANTILE_DISC, as in Stambaugh and Yuan's code); a
-           bound needs DISTRESS_MIN_STOCKS values.
+           bound needs DISTRESS_MIN_STOCKS values of that input. (country_breakpoints counts
+           pool rows, not each input's non-null values, so it cannot give these bounds.)
         2) Clip each input to its bounds; keep rows with every input and every bound.
         3) distress = DISTRESS_BETAS["intercept"] + sum of DISTRESS_BETAS[input] * input.
     Output:
-        DataFrame [gvkey, us, eom, distress].
+        DataFrame [gvkey, us_rule, eom, distress].
     """
-    wins = ["NIMTAAVG", "TLMTA", "EXRETAVG", "SIGMA", "RSIZE", "CASHMTA", "MB"]
+    winsorized = ["NIMTAAVG", "TLMTA", "EXRETAVG", "SIGMA", "RSIZE", "CASHMTA", "MB"]
     lo, hi = DISTRESS_WINSOR
-    ctx = pl.SQLContext(src=inputs.lazy())
-    bounds = ctx.execute(
-        "SELECT excntry, eom, "
-        + ", ".join(
-            f"quantile_disc({c}, {lo}) AS __lo_{c}, quantile_disc({c}, {hi}) AS __hi_{c}, "
-            f"count({c}) AS __n_{c}"
-            for c in wins
+    bounds = (
+        pl.SQLContext(src=inputs.lazy())
+        .execute(
+            "SELECT excntry, eom, "
+            + ", ".join(
+                f"quantile_disc({c}, {lo}) AS {c}_lo, quantile_disc({c}, {hi}) AS {c}_hi, "
+                f"count({c}) AS {c}_n"
+                for c in winsorized
+            )
+            + " FROM src WHERE own_rule GROUP BY excntry, eom"
         )
-        + " FROM src WHERE __base GROUP BY excntry, eom"
-    ).collect()
-    bounds = bounds.with_columns(
-        pl.when(pl.col(f"__n_{c}") >= DISTRESS_MIN_STOCKS)
-        .then(pl.col(f"__{b}_{c}"))
-        .alias(f"__{b}_{c}")
-        for c in wins
-        for b in ("lo", "hi")
+        .collect()
+        .with_columns(
+            pl.when(pl.col(f"{c}_n") >= DISTRESS_MIN_STOCKS)
+            .then(pl.col(f"{c}_{b}"))
+            .alias(f"{c}_{b}")
+            for c in winsorized
+            for b in ("lo", "hi")
+        )
     )
     complete = pl.all_horizontal(
-        [pl.col(c).is_not_null() for c in [*wins, "PRICE"]]
-        + [pl.col(f"__{b}_{c}").is_not_null() for c in wins for b in ("lo", "hi")]
+        [pl.col(c).is_not_null() for c in [*winsorized, "PRICE"]]
+        + [pl.col(f"{c}_{b}").is_not_null() for c in winsorized for b in ("lo", "hi")]
     )
     return (
         inputs.join(bounds, on=["excntry", "eom"], how="left")
         .filter(complete)
-        .with_columns(pl.col(c).clip(pl.col(f"__lo_{c}"), pl.col(f"__hi_{c}")) for c in wins)
+        .with_columns(pl.col(c).clip(pl.col(f"{c}_lo"), pl.col(f"{c}_hi")) for c in winsorized)
         .select(
             "gvkey",
-            "us",
+            "us_rule",
             "eom",
             distress=pl.lit(DISTRESS_BETAS["intercept"])
-            + pl.sum_horizontal([DISTRESS_BETAS[c] * pl.col(c) for c in [*wins, "PRICE"]]),
+            + pl.sum_horizontal([DISTRESS_BETAS[c] * pl.col(c) for c in [*winsorized, "PRICE"]]),
         )
     )
 
@@ -7384,30 +7415,28 @@ def compute_distress(paths: DataPaths) -> None:
     Description:
         Campbell, Hilscher and Szilagyi (2008) distress score as Stambaugh and Yuan (2017)
         compute it, per security-month: the firm's accounting inputs on announcement timing
-        under the rule of the security's country (US or not; a US security without CRSP data
-        and without a US-rule score whose firm's report in force is from Compustat Global
-        takes the ex-US score), its primary security's market data.
+        under the rule of the security's country (global_filer_fallback for a US security
+        without CRSP data), its primary security's market data.
     Steps:
         1) Market inputs per (gvkey, eom) from the firm's primary security against the S&P 500
-           (CRSP msp500; _distress_market_panel), SIGMA from its daily returns
+           (CRSP msp500; _distress_market_inputs), SIGMA from its daily returns
            (_distress_sigma).
         2) Accounting inputs NIMTA, TLMTA, CASHMTA and MB per report (qchars_world *_qitem,
-           achars_world) on announcement windows under both rules (_announcement_windows).
-        3) Rows per (gvkey, us, eom) for each rule the firm needs (the ex-US rule, and the
-           US rule if it has a US security); __base marks the rule of its primary security's country,
-           the row that enters the cross-sectional fills and winsorization bounds. Average,
+           achars_world) in the months each is in force under both rules
+           (_report_windows_by_rule).
+        3) A firm is scored under each rule it needs, the ex-US rule and, if it has a US
+           security, the US rule; the cross-sectional fills and winsorization bounds use only
+           its own-rule row (own_rule: the rule of its primary security's country). Average,
            fill and lag (_distress_inputs); winsorize and score (_distress_score); drop the
            months past the report's staleness cap.
-        4) Each world_msf security-month takes the score of its gvkey under its own rule; a
-           US security-month without CRSP data and without a US-rule score whose firm's
-           ex-US-rule report in force is from Compustat Global (the firm files outside North
-           America) takes the ex-US score (global_filer_fallback); the report and market
-           security come with the score.
+        4) Each world_msf security-month takes the score of its gvkey under its own rule, or
+           the ex-US score (global_filer_fallback); the report and market security come with
+           the score.
     Output:
-        interim/distress.parquet [id, eom, distress, distress_datadate, distress_id]: the
-        report in force and the security whose market data the score uses.
+        interim/distress.parquet [id, eom, distress, distress_datadate, distress_market_id]:
+        the report in force and the security whose market data the score uses.
     """
-    names = {"chs_nimta": "NIMTA", "chs_tlmta": "TLMTA", "chs_cashmta": "CASHMTA", "chs_mb": "MB"}
+    names = {c: c.removeprefix("chs_").upper() for c in DISTRESS_ACC_INPUTS}
     reports = pl.concat(
         [
             pl.scan_parquet(paths.interim_dir / file).select(
@@ -7429,16 +7458,18 @@ def compute_distress(paths: DataPaths) -> None:
     )
     is_us = (pl.col("excntry") == US_EXCNTRY).fill_null(False)
     gvkey = pl.col("gvkey").cast(pl.Utf8)
-    rules = pl.concat([msf.select(gvkey, us=is_us), msf.select(gvkey, us=pl.lit(False))]).unique()
-    acc = _announcement_windows(paths, reports, list(names.values()))
+    firm_rules = pl.concat(
+        [msf.select(gvkey, us_rule=is_us), msf.select(gvkey, us_rule=pl.lit(False))]
+    ).unique()
+    acc = _report_windows_by_rule(paths, reports, list(names.values()))
     market = (
-        _distress_market_panel(
+        _distress_market_inputs(
             msf, pl.scan_parquet(paths.raw_tables_dir / "crsp_a_indexes_msp500.parquet")
         )
         .with_columns(pl.col("gvkey").cast(pl.Utf8))
-        .join(rules, on="gvkey")
-        .with_columns(__base=pl.col("us") == is_us)
-        .join(acc, on=["gvkey", "us", "eom"], how="left")
+        .join(firm_rules, on="gvkey")
+        .with_columns(own_rule=pl.col("us_rule") == is_us)
+        .join(acc, on=["gvkey", "us_rule", "eom"], how="left")
         .collect()
     )
     sigma = (
@@ -7446,29 +7477,35 @@ def compute_distress(paths: DataPaths) -> None:
         .join(market.lazy().select("id").unique(), on="id")
         .collect(engine="streaming")
     )
-    score = (
+    report_cols = ["distress", "distress_datadate", "distress_market_id"]
+    score_by_rule = (
         _distress_score(_distress_inputs(market, sigma))
         .join(
             market.select(
-                "gvkey", "us", "eom", "stale", distress_datadate="datadate", distress_id="id"
+                "gvkey",
+                "us_rule",
+                "eom",
+                "stale",
+                distress_datadate="datadate",
+                distress_market_id="id",
             ),
-            on=["gvkey", "us", "eom"],
+            on=["gvkey", "us_rule", "eom"],
             how="left",
         )
         .filter(~pl.col("stale").fill_null(False))
+        .select("gvkey", "us_rule", "eom", *report_cols)
+        .lazy()
     )
-    files_global = market.filter(~pl.col("us")).select(
+    global_filer = market.filter(~pl.col("us_rule")).select(
         "gvkey", "eom", global_filer=(pl.col("source") != "NA").fill_null(False)
     )
-    out = ["distress", "distress_datadate", "distress_id"]
-    by_rule = score.lazy().select("gvkey", "us", "eom", *out)
-    us_score = pl.col("us") & pl.col("distress").is_not_null()
+    has_us_score = pl.col("us") & pl.col("distress").is_not_null()
     (
         msf.select("id", "eom", gvkey, us=is_us, crsp=pl.col("source_crsp") == 1)
-        .join(files_global.lazy(), on=["gvkey", "eom"], how="left")
-        .join(by_rule.filter("us").drop("us"), on=["gvkey", "eom"], how="left")
+        .join(global_filer.lazy(), on=["gvkey", "eom"], how="left")
+        .join(score_by_rule.filter("us_rule").drop("us_rule"), on=["gvkey", "eom"], how="left")
         .join(
-            by_rule.filter(~pl.col("us")).drop("us"),
+            score_by_rule.filter(~pl.col("us_rule")).drop("us_rule"),
             on=["gvkey", "eom"],
             how="left",
             suffix="_ex_us",
@@ -7477,7 +7514,7 @@ def compute_distress(paths: DataPaths) -> None:
             "id",
             "eom",
             distress=global_filer_fallback("distress", "distress_ex_us", 1.0),
-            **{c: pl.when(us_score).then(c).otherwise(f"{c}_ex_us") for c in out[1:]},
+            **{c: pl.when(has_us_score).then(c).otherwise(f"{c}_ex_us") for c in report_cols[1:]},
         )
         .filter(pl.col("distress").is_not_null())
     ).sink_parquet(paths.interim_dir / "distress.parquet")
@@ -15391,7 +15428,7 @@ def compute_sy_announced_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> 
             .over("id", "in_univ"),
         )
         .select(
-            distress_id="id",
+            distress_market_id="id",
             eom="eom",
             sec_months=pl.when("in_univ")
             .then(pl.int_range(1, pl.len() + 1).over("id", "in_univ", "spell_univ"))
@@ -15401,7 +15438,7 @@ def compute_sy_announced_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> 
     scored = rows.lazy().filter("scored").select("id", "gvkey", "eom")
     distress = (
         pl.scan_parquet(paths.interim_dir / "distress.parquet")
-        .join(sec_months, on=["distress_id", "eom"], how="left")
+        .join(sec_months, on=["distress_market_id", "eom"], how="left")
         .filter(pl.col("sec_months") >= SY_DISTRESS_MIN_SEC_MONTHS)
         .select("id", "eom", "distress", datadate="distress_datadate")
         .join(scored, on=["id", "eom"])
@@ -15434,7 +15471,7 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
            SY_ROA_MAX_QTR_GAP_M months earlier and total assets (nonzero) in the quarter three
            months before; of overlapping quarters the latest datadate wins.
         2) Ex US: quarterly niq_at times QTR_TO_ANNUAL_SCALE and annual ni_atl1 on the same
-           announcement windows (_announcement_windows), so the most recently announced
+           announcement windows (_report_windows_by_rule), so the most recently announced
            report with a value is in force and, for the same period end, the quarterly one; stale
            months dropped. A security takes the report in force for the gvkey on its row
            that month, if it carried that gvkey in the month of the report's period end
@@ -15547,7 +15584,9 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
             ),
         ]
     )
-    windows = _announcement_windows(paths, reports, ["roa"]).filter(~pl.col("us")).drop("us")
+    windows = (
+        _report_windows_by_rule(paths, reports, ["roa"]).filter(~pl.col("us_rule")).drop("us_rule")
+    )
     exus = (
         rows.lazy()
         .select("id", "gvkey", "eom")

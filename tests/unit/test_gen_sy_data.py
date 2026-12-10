@@ -18,7 +18,7 @@ import pytest
 
 from jkp.data import aux_functions as af
 from jkp.data.aux_functions import (
-    _announcement_windows,
+    _report_windows_by_rule,
     assign_sy_portfolios,
     build_sy_panel,
     build_sy_return_data,
@@ -541,7 +541,7 @@ def _link_msf(rows: list[tuple]) -> pl.DataFrame:
 def _windows_inputs(
     paths: DataPaths, msf: list[tuple], rdq: list[tuple] = (), ann: list[tuple] = ()
 ) -> None:
-    """Files _announcement_windows reads. rdq: (gvkey, datadate, rdq) for acc_std_qtr;
+    """Files _report_windows_by_rule reads. rdq: (gvkey, datadate, rdq) for acc_std_qtr;
     ann: (gvkey, datadate, rdq) for announcement_dates."""
     _write(paths, "world_msf.parquet", _link_msf(msf))
     sch = {"gvkey": pl.Utf8, "datadate": T, "rdq": T}
@@ -575,8 +575,8 @@ class TestAnnouncementWindows:
     Q1 = D(2000, 3, 31)
 
     def _first_month(self, paths: DataPaths, reports: list[tuple], us: bool = False) -> date:
-        out = _announcement_windows(paths, _reports(reports), ["val"]).collect()
-        return out.filter(pl.col("us") == us)["eom"].min()
+        out = _report_windows_by_rule(paths, _reports(reports), ["val"]).collect()
+        return out.filter(pl.col("us_rule") == us)["eom"].min()
 
     def test_us_rule_uses_only_na_quarterly_reports_and_na_rdq(self, test_paths: DataPaths) -> None:
         _windows_inputs(
@@ -591,21 +591,21 @@ class TestAnnouncementWindows:
             ("G1", self.Q1, False, "NA"),
             ("G1", D(2000, 6, 30), True, "NA"),
         ]
-        out = _announcement_windows(test_paths, _reports(reports), ["val"]).collect()
-        out = out.filter(pl.col("us"))
+        out = _report_windows_by_rule(test_paths, _reports(reports), ["val"]).collect()
+        out = out.filter(pl.col("us_rule"))
         assert out["datadate"].unique().to_list() == [D(2000, 6, 30)]
         # With the March NA quarterly report present, its NA rdq (May) is the announcement,
         # so it sorts from June (not April, the shared announcement date).
         reports = [("G1", self.Q1, True, "NA"), ("G1", D(2000, 6, 30), True, "NA")]
-        out = _announcement_windows(test_paths, _reports(reports), ["val"]).collect()
-        out = out.filter(pl.col("us"))
+        out = _report_windows_by_rule(test_paths, _reports(reports), ["val"]).collect()
+        out = out.filter(pl.col("us_rule"))
         assert out.filter(pl.col("datadate") == self.Q1)["eom"].min() == D(2000, 6, 30)
 
     def test_last_report_is_held_until_its_staleness_cap(self, test_paths: DataPaths) -> None:
         _windows_inputs(test_paths, [("G1", self.Q1, XX)])
         out = (
-            _announcement_windows(test_paths, _reports([("G1", self.Q1, True)]), ["val"])
-            .filter(~pl.col("us"))
+            _report_windows_by_rule(test_paths, _reports([("G1", self.Q1, True)]), ["val"])
+            .filter(~pl.col("us_rule"))
             .collect()
         )
         # Fallback announcement (July) starts the window; a quarterly first report is held to
@@ -627,19 +627,21 @@ class TestAnnouncementWindows:
             ("G1", self.Q1, False, "NA"),
             ("G1", D(2000, 6, 30), True, "NA"),
         ]
-        out = _announcement_windows(test_paths, _reports(reports), ["val"]).collect()
-        assert set(out["us"].to_list()) == {True, False}
+        out = _report_windows_by_rule(test_paths, _reports(reports), ["val"]).collect()
+        assert set(out["us_rule"].to_list()) == {True, False}
         # US rule: GLOBAL quarterly and annual reports are ignored.
-        us = out.filter(pl.col("us"))
+        us = out.filter(pl.col("us_rule"))
         assert us["datadate"].unique().to_list() == [D(2000, 6, 30)]
         # Ex-US rule: the March quarterly (GLOBAL) report is kept, announced April 15.
-        exus = out.filter(~pl.col("us"))
+        exus = out.filter(~pl.col("us_rule"))
         assert exus["datadate"].min() == self.Q1
         assert exus.filter(pl.col("datadate") == self.Q1)["eom"].min() == D(2000, 5, 31)
         # Same firm and report with an NA quarterly report: NA rdq (May) -> June vs April -> May.
         reports = [("G1", self.Q1, True, "NA"), ("G1", D(2000, 6, 30), True, "NA")]
-        out = _announcement_windows(test_paths, _reports(reports), ["val"]).collect()
-        first = out.filter(pl.col("datadate") == self.Q1).group_by("us").agg(pl.col("eom").min())
+        out = _report_windows_by_rule(test_paths, _reports(reports), ["val"]).collect()
+        first = (
+            out.filter(pl.col("datadate") == self.Q1).group_by("us_rule").agg(pl.col("eom").min())
+        )
         assert dict(first.iter_rows()) == {True: D(2000, 6, 30), False: D(2000, 5, 31)}
 
     @pytest.mark.parametrize(
@@ -663,8 +665,8 @@ class TestAnnouncementWindows:
         )
         # A later report keeps this one from being the last (which is held only to its cap).
         reports = [("G1", self.Q1, True), ("G1", D(2001, 3, 31), True)]
-        out = _announcement_windows(test_paths, _reports(reports), ["val"]).collect()
-        out = out.filter(~pl.col("us"))
+        out = _report_windows_by_rule(test_paths, _reports(reports), ["val"]).collect()
+        out = out.filter(~pl.col("us_rule"))
         assert out.filter(pl.col("datadate") == self.Q1)["eom"].min() == first_month
 
     def test_exus_without_any_date_uses_fallback_months(self, test_paths: DataPaths) -> None:
@@ -1011,14 +1013,14 @@ class TestComputeSyAnnouncedAnomalies:
                 "eom": [jun, jun],
                 "distress": [1.5, 1.5],
                 "distress_datadate": [mar, mar],
-                "distress_id": [1, 2],
+                "distress_market_id": [1, 2],
             },
             schema={
                 "id": pl.Int64,
                 "eom": T,
                 "distress": pl.Float64,
                 "distress_datadate": T,
-                "distress_id": pl.Int64,
+                "distress_market_id": pl.Int64,
             },
         ).write_parquet(test_paths.interim_dir / "distress.parquet")
         monkeypatch.setattr(
