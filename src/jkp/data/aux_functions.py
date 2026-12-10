@@ -10975,7 +10975,9 @@ def assign_ff_portfolios(
     )
 
 
-def assign_ff_june_portfolios(paths: DataPaths, monthly_panel: pl.DataFrame) -> pl.DataFrame:
+def assign_ff_june_portfolios(
+    monthly_panel: pl.DataFrame, annual_characteristics: pl.DataFrame
+) -> pl.DataFrame:
     """
     Description:
         The June portfolio assignments for the B/M, OP and INV sorts, formed once a
@@ -10993,11 +10995,7 @@ def assign_ff_june_portfolios(paths: DataPaths, monthly_panel: pl.DataFrame) -> 
     june_characteristics = (
         monthly_panel.filter(pl.col("date").dt.month() == 6)
         .with_columns(port_year=pl.col("date").dt.year())
-        .join(
-            compute_ff_annual_characteristics(paths, monthly_panel),
-            on=["id", "port_year"],
-            how="left",
-        )
+        .join(annual_characteristics, on=["id", "port_year"], how="left")
     )
     june_breakpoints = compute_breakpoints(
         june_characteristics, "ff", _ff_breakpoint_sorts(FF_JUNE_SORTS), FACTOR_MIN_STOCKS_BP
@@ -11341,8 +11339,10 @@ def gen_ff_data(
         documentation/ff_factors.md. Reads interim/announcement_dates.parquet, so
         build_announcement_dates must run first (main.py does).
     Steps:
-        1) Monthly: June sorts (assign_ff_june_portfolios) and momentum sorts
-           (assign_ff_momentum_portfolios) on the firm panel; then the held rows
+        1) Monthly: the firm panel (build_ff_firm_panel), the annual
+           characteristics (compute_ff_annual_characteristics), June sorts
+           (assign_ff_june_portfolios) and momentum sorts
+           (assign_ff_momentum_portfolios); then the held rows
            (build_ff_return_data), each holding's exit month
            (compute_ff_june_exits) and the factor returns.
         2) Daily: the monthly holdings on each trading day (build_daily_return_data)
@@ -11355,7 +11355,9 @@ def gen_ff_data(
     # 1) Monthly: June sorts, exits, momentum, factor returns. Each frame is dropped
     # once used, so the daily build runs with only the June sorts and exits.
     monthly_panel = build_ff_firm_panel(paths, "monthly")
-    june_assignments = assign_ff_june_portfolios(paths, monthly_panel)
+    annual_characteristics = compute_ff_annual_characteristics(paths, monthly_panel)
+    june_assignments = assign_ff_june_portfolios(monthly_panel, annual_characteristics)
+    del annual_characteristics
     monthly_momentum_assignments = assign_ff_momentum_portfolios(monthly_panel, "monthly")
     del monthly_panel
     monthly_return_data = build_ff_return_data(paths)
