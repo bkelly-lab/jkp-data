@@ -69,7 +69,7 @@ as it does in main.py.
   these stocks have the characteristics but don't enter the sorts.
 - **Size median, every country:** one per country and date, shared by the B/M,
   OP and INV sorts, over every breakpoint-pool stock with ME > 0, whatever its
-  sort eligibility (`compute_ff_breakpoints`).
+  sort eligibility (`size_breakpoints`).
 - **No minimum number of years on Compustat, in any country.** Fama and French
   (1993) required two, against the backfill bias of firms Compustat adds with
   past years of data; their later descriptions of the factors and French's data
