@@ -49,6 +49,11 @@ from .config import (
     CRSP_V_PRICE_CHANGE_TOL,
     DAILY_TURNOVER_FIXED_POINT_SCALE,
     DFF_BE_FIRST_YEAR,
+    DHS_FIRST_YEAR,
+    DHS_IR_MONTHS,
+    DHS_NS_NEG_BREAKPOINT,
+    DHS_NS_POS_BREAKPOINT,
+    DHS_QUINTILE_BREAKPOINTS,
     DOWNLOAD_SPLIT_FIRST_YEAR,
     END_DATE,
     FACTOR_BP_HI_Q,
@@ -11710,13 +11715,13 @@ def _abr_calendar(paths: DataPaths) -> pl.LazyFrame:
         3) The dates with a market return or a share above ABR_REGULAR_DAY_SHARE, numbered in
            date order.
     Output:
-        Lazy [excntry, date, day]; two days differ by the number of calendar days
+        Lazy [excntry, date, day_number]; two days differ by the number of calendar days
         between them.
     """
     traded = pl.scan_parquet(paths.interim_dir / "market_returns_daily.parquet").select(
         "excntry", "date"
     )
-    regular = (
+    weekday_trade_share = (
         pl.col("traded")
         .mean()
         .over("excntry", pl.col("date").dt.truncate("1y"), pl.col("date").dt.weekday())
@@ -11727,9 +11732,9 @@ def _abr_calendar(paths: DataPaths) -> pl.LazyFrame:
         .explode("date")
         .join(traded.unique().with_columns(traded=pl.lit(True)), on=["excntry", "date"], how="left")
         .with_columns(pl.col("traded").fill_null(False))
-        .filter(pl.col("traded") | (regular > ABR_REGULAR_DAY_SHARE))
+        .filter(pl.col("traded") | (weekday_trade_share > ABR_REGULAR_DAY_SHARE))
         .sort("excntry", "date")
-        .select("excntry", "date", day=pl.int_range(pl.len()).over("excntry"))
+        .select("excntry", "date", day_number=pl.int_range(pl.len()).over("excntry"))
     )
 
 
@@ -11755,50 +11760,95 @@ def load_announcement_dates(paths: DataPaths) -> pl.LazyFrame:
     )
 
 
-@measure_time
-def compute_announcement_returns(paths: DataPaths) -> None:
+def _expand_to_rules(frame: pl.LazyFrame) -> pl.LazyFrame:
     """
     Description:
-        Earnings announcement return (abr) of each security-month: the security's return
-        minus its country's market return over the days around its latest earnings
-        announcement, known at the month end as every JKP characteristic, the signal of the post-earnings-announcement drift factor of
-        Daniel, Hirshleifer and Sun (2020).
+        Which rule each security takes: a US security the US rule, a security
+        without CRSP data the ex-US rule, so a US security without CRSP data takes
+        both and _combine_rules chooses between them.
     Steps:
-        1) Announcements (build_announcement_dates): Compustat rdq for US securities, IBES
-           anndats elsewhere, each matched to the securities that carry its gvkey in
-           world_msf at the fiscal period end (Compustat, as Daniel, Hirshleifer and
-           Sun's CCM link) or in the announcement month (IBES). A date in or before
-           the month of the period end, or more than ANNOUNCEMENT_MAX_LAG_MONTHS
-           after it, counts as no date. A
-           security keeps one announcement per fiscal period end, the earliest (on
-           the same day, the shortest periodicity).
-        2) abr of an announcement: the sum of ret - mkt_vw (market_returns_daily) over the
-           days ABR_WINDOW around it on its country's calendar (_abr_calendar; an
-           announcement on a day off takes the day before), from world_dsf returns at most
-           ABR_MAX_RET_LAG_DAYS days after the security's previous return, with at
-           least ABR_MIN_DAYS returns. An announcement whose window ends after its month
-           end gives no abr.
-        3) Each month t, what is known at its end: a security takes the abr of its
-           announcement of the latest fiscal period (as JKP's accounting) announced up
-           to month t, so a later announcement of an earlier period does not replace
-           it, and has none when month t + 1 is more than ABR_MAX_AGE_MONTHS (by the
-           report's periodicity) after that period end. abr of month t is the signal
-           Daniel, Hirshleifer and Sun's drift portfolio holds in month t + 1. Two
-           departures from their code: they measure the age from the latest
-           announcement up to and including the holding month, so an announcement
-           inside it keeps a stock in (look-ahead); and they carry the latest
-           announcement, of whichever period, and of two in one month one in
-           arbitrary order.
+        1) One copy of each row per rule (us_rule).
+        2) The US-rule copy of US rows, the ex-US-rule copy of rows without CRSP
+           data.
     Output:
-        interim/announcement_return.parquet: [id, eom, abr], one row per world_msf
-        security-month with an abr.
+        Lazy frame with us_rule; needs us and crsp.
+    """
+    return frame.join(pl.LazyFrame({"us_rule": [True, False]}), how="cross").filter(
+        pl.when(pl.col("us_rule")).then("us").otherwise(~pl.col("crsp"))
+    )
+
+
+def _combine_rules(frame: pl.LazyFrame, keys: list[str], values: list[str]) -> pl.LazyFrame:
+    """
+    Description:
+        One row per keys from the per-rule rows of _expand_to_rules: each value
+        under the security's rule, and for a US security without CRSP data the
+        ex-US-rule value where the US rule gives none and its firm files with
+        Compustat Global (global_filer_fallback).
+    Steps:
+        1) Per keys: us, crsp, each value under each rule, and the ex-US rule's
+           global_filer.
+        2) global_filer_fallback per value.
+    Output:
+        Lazy [*keys, *values].
+    """
+    us_rule = pl.col("us_rule")
+    return (
+        frame.group_by(keys)
+        .agg(
+            pl.col("us", "crsp").first(),
+            *[pl.col(v).filter(us_rule).first().alias(f"{v}_us") for v in values],
+            *[pl.col(v).filter(~us_rule).first().alias(f"{v}_ex_us") for v in values],
+            global_filer=pl.col("global_filer").filter(~us_rule).first(),
+        )
+        .select(
+            *keys, *[global_filer_fallback(f"{v}_us", f"{v}_ex_us", 1).alias(v) for v in values]
+        )
+    )
+
+
+def link_announcements_to_securities(paths: DataPaths) -> pl.LazyFrame:
+    """
+    Description:
+        Earnings announcements (load_announcement_dates) linked to securities, per
+        rule. US rule: Compustat rdq, for every US security; a report goes to the
+        securities that carried its gvkey at the end of its fiscal period, as the
+        authors' CCM link. Ex-US rule: IBES anndats, for every security without
+        CRSP data, linked through the gvkey in the announcement month. A security
+        keeps one announcement per fiscal period end and rule, the earliest (on the
+        same day, the shortest periodicity).
+    Steps:
+        1) Announcements with their age limit (ABR_MAX_AGE_MONTHS by periodicity)
+           and link month.
+        2) Joined to the securities that carried the gvkey in the link month
+           (load_security_gvkeys), each rule on its securities (_expand_to_rules).
+        3) global_filer: the fiscal period has a Compustat Global report
+           (acc_std_ann or acc_std_qtr).
+        4) The earliest announcement per (id, us_rule, datadate).
+    Output:
+        Lazy [id, excntry, us, us_rule, eom, datadate, rdq, max_age, global_filer],
+        eom the announcement month.
     """
     interim = paths.interim_dir
-    first, last = ABR_WINDOW
-    periodicity = (
+    report_periodicity = (
         pl.when(pl.col("source") == "comp_na").then(pl.lit("QTR")).otherwise("periodicity")
     )
-    announcements = (
+    global_periods = (
+        pl.concat(
+            [
+                pl.scan_parquet(interim / f"{f}.parquet").select("gvkey", "datadate", "source")
+                for f in ("acc_std_ann", "acc_std_qtr")
+            ]
+        )
+        .filter(pl.col("source") == "GLOBAL")
+        .select(
+            pl.col("gvkey").cast(pl.Utf8),
+            period_end=pl.col("datadate").dt.month_end(),
+            global_filer=pl.lit(True),
+        )
+        .unique(["gvkey", "period_end"])
+    )
+    return (
         load_announcement_dates(paths)
         .select(
             "source",
@@ -11806,25 +11856,58 @@ def compute_announcement_returns(paths: DataPaths) -> None:
             "datadate",
             "rdq",
             eom=pl.col("rdq").dt.month_end(),
-            max_age=periodicity.replace_strict(ABR_MAX_AGE_MONTHS, return_dtype=pl.Int64),
-            # Compustat reports link at the fiscal period end, as the authors' CCM link
+            max_age=report_periodicity.replace_strict(ABR_MAX_AGE_MONTHS, return_dtype=pl.Int64),
+            us_rule=pl.col("source") == "comp_na",
             link_eom=pl.when(pl.col("source") == "comp_na")
             .then(pl.col("datadate"))
             .otherwise(pl.col("rdq"))
             .dt.month_end(),
         )
         .join(
-            pl.scan_parquet(interim / "world_msf.parquet").select(
-                "id", link_eom="eom", excntry="excntry", gvkey=pl.col("gvkey").cast(pl.Utf8)
+            _expand_to_rules(load_security_gvkeys(paths)).select(
+                "id", "excntry", "gvkey", "us", "us_rule", link_eom="eom"
             ),
-            on=["gvkey", "link_eom"],
+            on=["gvkey", "link_eom", "us_rule"],
         )
-        # US securities take Compustat's dates, the others IBES's
-        .filter((pl.col("excntry") == US_EXCNTRY) == (pl.col("source") == "comp_na"))
-        .sort("id", "datadate", "rdq", "max_age")
-        .unique(["id", "datadate"], keep="first", maintain_order=True)
-        .select("id", "excntry", "eom", "datadate", "rdq", "max_age")
+        .join(
+            global_periods,
+            left_on=["gvkey", pl.col("datadate").dt.month_end()],
+            right_on=["gvkey", "period_end"],
+            how="left",
+        )
+        .sort("id", "us_rule", "datadate", "rdq", "max_age")
+        .unique(["id", "us_rule", "datadate"], keep="first", maintain_order=True)
+        .select(
+            "id",
+            "excntry",
+            "us",
+            "us_rule",
+            "eom",
+            "datadate",
+            "rdq",
+            "max_age",
+            global_filer=pl.col("global_filer").fill_null(False),
+        )
     )
+
+
+def compute_abr_by_announcement(paths: DataPaths, announcements: pl.LazyFrame) -> pl.LazyFrame:
+    """
+    Description:
+        abr of each announcement: the sum of the stock's return minus its market's
+        (mkt_vw, market_returns_daily) over the days ABR_WINDOW around it on its
+        country's calendar (_abr_calendar; an announcement on a day off takes the
+        day before), from world_dsf returns at most ABR_MAX_RET_LAG_DAYS days after
+        the stock's previous return, with at least ABR_MIN_DAYS returns. An
+        announcement whose window ends after its month end has no abr.
+    Steps:
+        1) The calendar days of each announcement's window, if it ends by the month
+           end.
+        2) Excess returns on calendar days; summed in day order per announcement.
+    Output:
+        Lazy [id, rdq, abr].
+    """
+    window_start, window_end = ABR_WINDOW
     calendar = _abr_calendar(paths).sort("date")
     window_days = (
         announcements.select("id", "excntry", "rdq")
@@ -11833,64 +11916,100 @@ def compute_announcement_returns(paths: DataPaths) -> None:
         # an announcement or month end on a day off takes the calendar day before it
         .sort("rdq")
         .join_asof(calendar, left_on="rdq", right_on="date", by="excntry")
-        .rename({"day": "rdq_day"})
+        .rename({"day_number": "rdq_day_number"})
         .sort("month_end")
         .join_asof(calendar, left_on="month_end", right_on="date", by="excntry")
-        .filter(pl.col("rdq_day") + last <= pl.col("day"))
-        .with_columns(day=pl.int_ranges(pl.col("rdq_day") + first, pl.col("rdq_day") + last + 1))
-        .select("id", "rdq", "day")
-        .explode("day")
+        .filter(pl.col("rdq_day_number") + window_end <= pl.col("day_number"))
+        .with_columns(
+            day_number=pl.int_ranges(
+                pl.col("rdq_day_number") + window_start, pl.col("rdq_day_number") + window_end + 1
+            )
+        )
+        .select("id", "rdq", "day_number")
+        .explode("day_number")
     )
     excess_returns = (
-        pl.scan_parquet(interim / "world_dsf.parquet")
+        pl.scan_parquet(paths.interim_dir / "world_dsf.parquet")
         .filter(pl.col("ret").is_not_null() & (pl.col("ret_lag_dif") <= ABR_MAX_RET_LAG_DAYS))
         .join(
-            pl.scan_parquet(interim / "market_returns_daily.parquet").select(
+            pl.scan_parquet(paths.interim_dir / "market_returns_daily.parquet").select(
                 "excntry", "date", "mkt_vw"
             ),
             on=["excntry", "date"],
         )
         .join(calendar, on=["excntry", "date"])
-        .select("id", "day", excess=pl.col("ret") - pl.col("mkt_vw"))
+        .select("id", "day_number", excess_ret=pl.col("ret") - pl.col("mkt_vw"))
     )
-    abr = (
-        window_days.join(excess_returns, on=["id", "day"])
+    return (
+        window_days.join(excess_returns, on=["id", "day_number"])
         .group_by("id", "rdq")
         # added day by day in calendar order, so the same returns give the same abr on
         # every run (a cumulative sum keeps the order; a plain sum may be reordered)
         .agg(
-            abr=pl.col("excess").sort_by("day").cum_sum().last(),
-            n_days=pl.col("excess").count(),
+            abr=pl.col("excess_ret").sort_by("day_number").cum_sum().last(),
+            n_days=pl.col("excess_ret").count(),
         )
         .filter(pl.col("n_days") >= ABR_MIN_DAYS)
+        .select("id", "rdq", "abr")
     )
-    # Each month's announcement of the latest fiscal period so far carries forward to
-    # the months without one
+
+
+@measure_time
+def compute_announcement_returns(paths: DataPaths) -> None:
+    """
+    Description:
+        Earnings announcement return (abr) of each security-month: the stock's
+        return minus its market's over the days around its latest announcement
+        known at month end; the PEAD signal of Daniel, Hirshleifer and Sun (2020).
+        A security takes the abr of the announcement of its latest fiscal period
+        announced so far, as JKP's accounting, and none once the next month is more
+        than ABR_MAX_AGE_MONTHS after that period end. A US security without CRSP
+        data keeps its US-rule abr, and where that is missing and the ex-US-rule
+        announcement in force is of a Compustat Global report, takes the ex-US-rule
+        abr (global_filer_fallback). The departures from the authors' code are in
+        documentation/dhs_factors.md.
+    Steps:
+        1) Announcements linked to securities (link_announcements_to_securities).
+        2) abr per announcement (compute_abr_by_announcement).
+        3) Per security, rule and month, the announcement in force, carried forward
+           to the months without one until its age limit.
+        4) Per security-month, the US-rule abr, else the Compustat Global fallback.
+    Output:
+        interim/announcement_return.parquet: [id, eom, abr], one row per world_msf
+        security-month with an abr.
+    """
+    by_rule = ["id", "us_rule"]
+    carried_cols = ["datadate", "max_age", "abr", "global_filer"]
     next_month = pl.col("eom").dt.offset_by("1mo").dt.month_end()
     age_limit = pl.col("datadate").dt.offset_by(pl.format("{}mo", "max_age")).dt.month_end()
-    (
-        pl.scan_parquet(interim / "world_msf.parquet")
-        .select("id", "eom")
+    announcements = link_announcements_to_securities(paths)
+    in_force = (
+        _expand_to_rules(load_security_gvkeys(paths).select("id", "eom", "us", "crsp"))
         .join(
-            announcements.join(abr, on=["id", "rdq"])
-            .sort("id", "eom", "datadate", "rdq")
-            .group_by("id", "eom", maintain_order=True)
-            .agg(pl.col("datadate", "max_age", "abr").last())
+            announcements.join(compute_abr_by_announcement(paths, announcements), on=["id", "rdq"])
+            .sort(*by_rule, "eom", "datadate", "rdq")
+            .group_by(*by_rule, "eom", maintain_order=True)
+            .agg(pl.col(carried_cols).last())
             # a later announcement of an earlier fiscal period does not replace one
             .filter(
-                (pl.col("datadate") > pl.col("datadate").cum_max().shift(1).over("id")).fill_null(
-                    True
-                )
+                (
+                    pl.col("datadate")
+                    > pl.col("datadate").cum_max().shift(1).over(by_rule, order_by="eom")
+                ).fill_null(True)
             ),
-            on=["id", "eom"],
+            on=[*by_rule, "eom"],
             how="left",
         )
-        .sort("id", "eom")
-        .with_columns(pl.col("datadate", "max_age", "abr").forward_fill().over("id"))
+        .sort(*by_rule, "eom")
+        .with_columns(pl.col(carried_cols).forward_fill().over(by_rule, order_by="eom"))
         # none once the next month is too long after the period end
         .filter(next_month <= age_limit)
-        .select("id", "eom", "abr")
-        .sink_parquet(interim / "announcement_return.parquet")
+    )
+    (
+        _combine_rules(in_force, ["id", "eom"], ["abr"])
+        .filter(pl.col("abr").is_not_null())
+        .sort("id", "eom")
+        .sink_parquet(paths.interim_dir / "announcement_return.parquet")
     )
 
 
@@ -12021,7 +12140,7 @@ def is_financial() -> pl.Expr:
     )
 
 
-def global_filer_fallback(us_value: str, ex_us_value: str) -> pl.Expr:
+def global_filer_fallback(us_value: str, ex_us_value: str, scale: float) -> pl.Expr:
     """
     Description:
         A security-month's value when a characteristic has a US and an ex-US rule.
@@ -12029,8 +12148,9 @@ def global_filer_fallback(us_value: str, ex_us_value: str) -> pl.Expr:
         security without CRSP data (crsp false: an ADR or over-the-counter line)
         whose firm's report in force under the ex-US rule is from Compustat Global
         (global_filer: the firm files outside North America) takes the ex-US value
-        divided by QTR_TO_ANNUAL_SCALE, to the US quarterly scale. Every other
-        security takes the ex-US value.
+        divided by scale (HXZ's Roe: QTR_TO_ANNUAL_SCALE, to the US quarterly scale;
+        1 for a value on the same scale under both rules). Every other security
+        takes the ex-US value.
     Steps:
         1) pl.when(us): coalesce(us_value, the scaled fallback); otherwise ex_us_value.
     Output:
@@ -12042,9 +12162,7 @@ def global_filer_fallback(us_value: str, ex_us_value: str) -> pl.Expr:
         .then(
             pl.coalesce(
                 us_value,
-                pl.when(fallback).then(
-                    safe_div(ex_us_value, pl.lit(QTR_TO_ANNUAL_SCALE), "fallback")
-                ),
+                pl.when(fallback).then(safe_div(ex_us_value, pl.lit(scale), "fallback")),
             )
         )
         .otherwise(ex_us_value)
@@ -12438,7 +12556,7 @@ def compute_hxz_roe_by_month(
         .select(
             "id",
             "eom",
-            roe=global_filer_fallback("roe_us", "roe_row"),
+            roe=global_filer_fallback("roe_us", "roe_row", QTR_TO_ANNUAL_SCALE),
         )
         .pipe(
             _hxz_us_class_fill,
@@ -12690,6 +12808,621 @@ def gen_hxz_data(
     )
     del monthly_return_data
     compute_hxz_factor_returns(daily_return_data, FACTOR_MIN_STOCKS_PF).write_parquet(
+        daily_factors_path
+    )
+
+
+def build_dhs_panel(paths: DataPaths, first_year: int = DHS_FIRST_YEAR) -> pl.DataFrame:
+    """
+    Description:
+        The monthly stock panel of the DHS factors: the FF universe (load_factor_universe),
+        each security its own stock, restricted to the stock-months Daniel, Hirshleifer
+        and Sun keep: a return and a positive ME (price and shares). The universe
+        keeps a month in which the stock was in the sample at its start, so a stock
+        that leaves its exchange that month earns the month's return; their code
+        checks the exchange at month end, which would drop it with information from
+        after the portfolio is formed. A US row whose CRSP price is from before the
+        month's last trading day (last_day_prc false) keeps its return but has no ME,
+        as in the FF and HXZ factors: it can't be sized, set breakpoints or give the
+        next month's weight. From first_year (DHS_FIRST_YEAR).
+    Steps:
+        1) load_factor_universe; id = the security (sec); a return spanning a gap
+           (ret_lag_dif over one month) is null.
+        2) Keep rows with a return and ME > 0; null ME where last_day_prc is false.
+        3) is_fin from JKP's world_msf (is_financial); fin_june, FIN's financial
+           screen at formation: is_fin of the stock's last world_msf month up to the
+           June the portfolio was formed (formation_eom), else the month's.
+        4) me_lag1, the weight, and fin_lag1, PEAD's financial screen at
+           formation: ME and is_fin of the stock's previous kept row when that row is
+           the previous calendar month, else null.
+    Output:
+        Eager [excntry, id, date, ret, me, me_lag1, bp_pool, is_fin, fin_lag1,
+        fin_june].
+    """
+    financial = pl.scan_parquet(paths.interim_dir / "world_msf.parquet").select(
+        pl.col("id").cast(pl.Int64), "eom", is_fin=is_financial()
+    )
+    return (
+        load_factor_universe(paths, "monthly")
+        .select(
+            "excntry",
+            "date",
+            "me",
+            "bp_pool",
+            "last_day_prc",
+            id="sec",
+            ret=pl.when(pl.col("ret_lag_dif") <= _max_return_gap("monthly")).then(pl.col("ret")),
+        )
+        .filter(
+            pl.col("ret").is_not_null()
+            & (pl.col("me") > 0)
+            & (pl.col("date").dt.year() >= first_year)
+        )
+        .with_columns(me=pl.when("last_day_prc").then(pl.col("me")))
+        .join(financial.rename({"eom": "date"}), on=["id", "date"], how="left")
+        .with_columns(formation_eom=formation_eom())
+        # FIN's screen at formation: the stock's last world_msf month up to the June
+        .sort("formation_eom")
+        .join_asof(
+            financial.select("id", formation_eom="eom", fin_june="is_fin").sort("formation_eom"),
+            on="formation_eom",
+            by="id",
+        )
+        .with_columns(fin_june=pl.coalesce("fin_june", "is_fin"))
+        .sort("id", "date")
+        .with_columns(
+            me_lag1=previous_month_value("me", "id"),
+            fin_lag1=previous_month_value("is_fin", "id"),
+        )
+        .select(
+            "excntry",
+            "id",
+            "date",
+            "ret",
+            "me",
+            "me_lag1",
+            "bp_pool",
+            "is_fin",
+            "fin_lag1",
+            "fin_june",
+        )
+        .collect()
+    )
+
+
+def select_dhs_reports(paths: DataPaths) -> pl.LazyFrame:
+    """
+    Description:
+        The fiscal reports the FIN signals use, per rule: the latest acc_std_ann
+        report of each gvkey and June sort it first enters (formation_eom, the June
+        after the calendar year of its fiscal year end). The
+        US rule takes every report, as the authors' code; the ex-US rule only those
+        known at the June sort (add_known_at_june), so an earlier report of the
+        year that was public by June takes the place of a later one.
+    Steps:
+        1) JKP's annual accounting with a gvkey and a source, flagged known or not
+           at the June sort.
+        2) One copy per rule (us_rule); the ex-US copy keeps the known reports.
+        3) The latest report per (gvkey, formation_eom, us_rule).
+    Output:
+        Lazy [gvkey, datadate, source, be_x, csho_gr1, formation_eom, us_rule].
+    """
+    jkp_acc = (
+        pl.scan_parquet(paths.interim_dir / "acc_std_ann.parquet")
+        .filter(pl.col("gvkey").is_not_null() & pl.col("source").is_not_null())
+        .select(
+            pl.col("gvkey").cast(pl.Utf8),
+            "datadate",
+            "source",
+            "be_x",
+            "csho_gr1",
+            formation_eom=pl.date(pl.col("datadate").dt.year() + 1, 6, 30),
+        )
+    )
+    return (
+        add_known_at_june(jkp_acc.collect(), _report_announcements(paths))
+        .lazy()
+        .join(pl.LazyFrame({"us_rule": [True, False]}), how="cross")
+        .filter(pl.col("us_rule") | pl.col("known_at_june"))
+        .sort("gvkey", "us_rule", "formation_eom", "datadate")
+        .unique(["gvkey", "formation_eom", "us_rule"], keep="last", maintain_order=True)
+        .drop("known_at_june")
+    )
+
+
+def link_dhs_reports_to_securities(
+    paths: DataPaths, reports: pl.LazyFrame, first_year: int
+) -> pl.LazyFrame:
+    """
+    Description:
+        Each report of select_dhs_reports linked to its securities, one per
+        security, rule and June sort, with the book equity of the previous fiscal year.
+        US rule, as the authors' code: a report goes to the securities that
+        carried its gvkey at the end of its fiscal period, from Compustat fiscal
+        year first_year; the previous book equity is the security's, so for a CRSP
+        permno it may come from its previous gvkey. Ex-US rule, as the FF and HXZ
+        factors: a report goes to the security that carries its gvkey in the June
+        after its fiscal year, from the June of first_year; a security with that
+        June row and no report through its June gvkey takes the report through the
+        gvkey it carried at the end of the fiscal period. The previous book equity
+        is the gvkey's.
+    Steps:
+        1) Reports from first_year, joined to the securities that carried their
+           gvkey in the link month (load_security_gvkeys), each rule on its
+           securities: the US rule on US ones, the ex-US rule on those without
+           CRSP data.
+        2) The ex-US fiscal-year-end fallback for June securities without a link.
+        3) The latest report per (id, us_rule, formation_eom); be_prev, the previous fiscal
+           year's be_x of the security (US rule) or of the gvkey (ex-US rule).
+    Output:
+        Lazy [gvkey, datadate, source, be_x, csho_gr1, formation_eom, compustat_fyear,
+        us_rule, id, us, crsp, be_prev]; compustat_fyear is Compustat's fiscal year.
+    """
+    us_rule = pl.col("us_rule")
+    by_rule = ["id", "us_rule"]
+    # Compustat's fiscal year: one ending in January to May belongs to the year before
+    compustat_fyear = pl.col("datadate").dt.year() - (pl.col("datadate").dt.month() <= 5).cast(
+        pl.Int32
+    )
+    # US rule: the fiscal period end; ex-US rule: the June after the fiscal year
+    link_month = pl.when(us_rule).then(pl.col("datadate").dt.month_end()).otherwise("formation_eom")
+    linked_cols = [
+        "gvkey",
+        "datadate",
+        "source",
+        "be_x",
+        "csho_gr1",
+        "formation_eom",
+        "compustat_fyear",
+        "us_rule",
+        "id",
+        "us",
+        "crsp",
+    ]
+    security_gvkeys = _expand_to_rules(load_security_gvkeys(paths))
+    reports_in_sample = reports.with_columns(compustat_fyear=compustat_fyear).filter(
+        pl.when(us_rule)
+        .then(pl.col("compustat_fyear") >= first_year)
+        .otherwise(pl.col("formation_eom").dt.year() >= first_year)
+    )
+    at_link_month = reports_in_sample.join(
+        security_gvkeys.filter(pl.col("gvkey").is_not_null()),
+        left_on=["us_rule", "gvkey", link_month],
+        right_on=["us_rule", "gvkey", "eom"],
+    ).select(linked_cols)
+    june_securities = security_gvkeys.filter(~us_rule & (pl.col("eom").dt.month() == 6)).select(
+        "id", formation_eom="eom"
+    )
+    # a report goes to the securities that carried its gvkey at the end of its fiscal period
+    at_fiscal_end = (
+        reports_in_sample.filter(~us_rule)
+        .join(
+            security_gvkeys.filter(pl.col("gvkey").is_not_null()),
+            left_on=["us_rule", "gvkey", pl.col("datadate").dt.month_end()],
+            right_on=["us_rule", "gvkey", "eom"],
+        )
+        .select(linked_cols)
+        .join(june_securities, on=["id", "formation_eom"], how="semi")
+        .join(at_link_month.filter(~us_rule), on=["id", "formation_eom"], how="anti")
+    )
+    along_security = {"partition_by": by_rule, "order_by": "formation_eom"}
+    return (
+        pl.concat([at_link_month, at_fiscal_end])
+        .sort(*by_rule, "formation_eom", "datadate", "gvkey")
+        .unique([*by_rule, "formation_eom"], keep="last", maintain_order=True)
+        .with_columns(
+            be_prev_security=pl.when(
+                pl.col("formation_eom").shift(1).over(**along_security)
+                == pl.col("formation_eom").dt.offset_by("-1y")
+            ).then(pl.col("be_x").shift(1).over(**along_security))
+        )
+        .join(
+            reports.filter(us_rule).select(
+                "gvkey",
+                be_prev_gvkey="be_x",
+                formation_eom=pl.col("formation_eom").dt.offset_by("1y"),
+            ),
+            on=["gvkey", "formation_eom"],
+            how="left",
+        )
+        .select(
+            *linked_cols,
+            be_prev=pl.when(us_rule).then("be_prev_security").otherwise("be_prev_gvkey"),
+        )
+    )
+
+
+def compute_dhs_ir(
+    security_months: pl.LazyFrame, linked_reports: pl.LazyFrame, first_year: int
+) -> pl.LazyFrame:
+    """
+    Description:
+        IR, the composite issuance of the FIN factor: minus JKP's eqnpo_60m in
+        June, null when the be_x of the report of the fiscal year before the June
+        is missing or negative. Under the US rule, as the authors' code, IR also
+        needs a return in each of the DHS_IR_MONTHS calendar months up to the June,
+        counting from first_year.
+    Steps:
+        1) Per security and rule, the months with a return over the DHS_IR_MONTHS
+           calendar months to each month.
+        2) June rows from first_year; IR, null under the US rule without every
+           return.
+        3) The be_x of the security's report of the year before the June.
+    Output:
+        Lazy [id, us_rule, formation_eom, ir]; formation_eom is the June.
+    """
+    us_rule = pl.col("us_rule")
+    by_rule = ["id", "us_rule"]
+    counts_for_ir = (
+        pl.col("ret").is_not_null()
+        & (pl.col("ret_lag_dif") == 1)
+        & (pl.col("eom").dt.year() >= first_year)
+    )
+    has_all_returns = pl.col("months_with_return") == DHS_IR_MONTHS
+    return (
+        security_months.with_columns(
+            months_with_return=counts_for_ir.cast(pl.Int32)
+            .rolling_sum_by("eom", f"{DHS_IR_MONTHS}mo")
+            .over(by_rule)
+        )
+        .filter((pl.col("eom").dt.month() == 6) & (pl.col("eom").dt.year() >= first_year))
+        .select(*by_rule, formation_eom="eom", ir=pl.when(~us_rule | has_all_returns).then("ir"))
+        # the IR of a June needs only the report of the fiscal year before it, known by then
+        .join(
+            linked_reports.select(*by_rule, "be_x", "formation_eom"), on=[*by_rule, "formation_eom"]
+        )
+        .select(*by_rule, "formation_eom", ir=pl.when(pl.col("be_x") >= 0).then(pl.col("ir")))
+    )
+
+
+def compute_dhs_issuance_characteristics(
+    paths: DataPaths, first_year: int = DHS_FIRST_YEAR
+) -> pl.DataFrame:
+    """
+    Description:
+        The two issuance signals of the FIN factor of Daniel, Hirshleifer and Sun
+        (2020) for the sort of each June: NS, log(1 + csho_gr1) of the report of
+        the year before the June, null when zero or when the be_x of the year
+        before that report is missing or negative; and IR (compute_dhs_ir). A US
+        security takes the US rule, any other the ex-US rule; a US security
+        without CRSP data takes the ex-US-rule signal where the US rule gives none
+        and its firm files with Compustat Global (global_filer_fallback). Under the
+        US rule the first fiscal year (first_year) has no NS. The departures from
+        the authors' code are in documentation/dhs_factors.md.
+    Steps:
+        1) The securities of each rule: world_data_prelim, US securities under the
+           US rule and those without CRSP data under the ex-US rule.
+        2) Reports (select_dhs_reports), linked to securities
+           (link_dhs_reports_to_securities); NS.
+        3) IR (compute_dhs_ir).
+        4) Per security and June, each rule's signals; the Compustat Global
+           fallback.
+    Output:
+        Eager [id, formation_eom, ns, ir], one row per security and June
+        (formation_eom) with either signal.
+    """
+    us_rule = pl.col("us_rule")
+    by_rule = ["id", "us_rule"]
+    security_months = _expand_to_rules(
+        pl.scan_parquet(paths.interim_dir / "world_data_prelim.parquet").select(
+            "eom",
+            "ret",
+            "ret_lag_dif",
+            pl.col("id").cast(pl.Int64),
+            gvkey=pl.col("gvkey").cast(pl.Utf8),
+            ir=-pl.col("eqnpo_60m"),
+            us=pl.col("excntry") == US_EXCNTRY,
+            crsp=pl.col("source_crsp") == 1,
+        )
+    )
+    linked_reports = link_dhs_reports_to_securities(paths, select_dhs_reports(paths), first_year)
+    valid_ns = (pl.col("be_prev") >= 0) & (pl.col("csho_gr1").log1p() != 0)
+    return (
+        linked_reports.select(
+            *by_rule,
+            "us",
+            "crsp",
+            "formation_eom",
+            ns=pl.when(valid_ns & (~us_rule | (pl.col("compustat_fyear") > first_year))).then(
+                pl.col("csho_gr1").log1p()
+            ),
+            global_filer=pl.col("source") == "GLOBAL",
+        )
+        .join(
+            compute_dhs_ir(security_months, linked_reports, first_year),
+            on=[*by_rule, "formation_eom"],
+            how="left",
+        )
+        .pipe(_combine_rules, ["id", "formation_eom"], ["ns", "ir"])
+        .filter(pl.col("ns").is_not_null() | pl.col("ir").is_not_null())
+        .collect()
+    )
+
+
+def compute_dhs_pead_signal(paths: DataPaths) -> pl.DataFrame:
+    """
+    Description:
+        The signal of the PEAD factor of Daniel, Hirshleifer and Sun (2020) on its
+        holding month: the announcement return (abr, compute_announcement_returns)
+        known at the end of month t, for holding in month t + 1.
+    Steps:
+        1) interim/announcement_return.parquet, eom moved to the next month-end.
+    Output:
+        Eager [id, date, abr], date the holding month.
+    """
+    return pl.read_parquet(paths.interim_dir / "announcement_return.parquet").select(
+        id=pl.col("id").cast(pl.Int64),
+        date=pl.col("eom").dt.offset_by("1mo").dt.month_end(),
+        abr="abr",
+    )
+
+
+def assign_dhs_fin_portfolios(
+    monthly_panel: pl.DataFrame,
+    issuance_characteristics: pl.DataFrame,
+    size_medians: pl.DataFrame,
+    min_stocks_bp: int,
+) -> pl.DataFrame:
+    """
+    Description:
+        The FIN portfolios of Daniel, Hirshleifer and Sun (2020): size (S, B) x
+        issuance (L, M, H), formed each June and held from July to June. NS is L at
+        or below the median of the negative NS and H above the 70th percentile of
+        the positive NS; IR is L at or below its 20th and H above its 80th
+        percentile. Issuance is H when one class is H and the other H or missing, L
+        likewise, else M. Size is the June ME against the June size median.
+    Steps:
+        1) Sorted stock-months: not financial in June (fin_june), with NS or IR for
+           the year; one row per stock and year, its first.
+        2) NS and IR breakpoints per (excntry, formation_eom) from the June rows of the
+           non-financial pool stocks with ME (country_breakpoints); the issuance
+           class, none without breakpoints.
+        3) June size; fin_port on every sorted month.
+    Output:
+        Eager [id, date, fin_port], e.g. "SL".
+    """
+    formation_keys = ["excntry", "formation_eom"]
+    ir_lo_q, ir_hi_q = DHS_QUINTILE_BREAKPOINTS
+    sorted_months = (
+        monthly_panel.filter(~pl.col("fin_june"))
+        .with_columns(formation_eom=formation_eom())
+        .join(issuance_characteristics, on=["id", "formation_eom"])
+    )
+    june_pool = (
+        monthly_panel.filter(
+            (pl.col("date").dt.month() == 6)
+            & ~pl.col("is_fin")
+            & pl.col("bp_pool").fill_null(False)
+            & pl.col("me").is_not_null()
+        )
+        .select("excntry", "id", formation_eom="date")
+        .join(issuance_characteristics, on=["id", "formation_eom"])
+    )
+    ns_lo, ns_hi, ir_breakpoints = (
+        country_breakpoints(
+            june_pool.filter(signal), spec, group_keys=formation_keys, min_stocks=min_stocks_bp
+        )
+        for spec, signal in [
+            ([("ns", DHS_NS_NEG_BREAKPOINT, "ns_lo")], pl.col("ns") < 0),
+            ([("ns", DHS_NS_POS_BREAKPOINT, "ns_hi")], pl.col("ns") > 0),
+            ([("ir", ir_lo_q, "ir_lo"), ("ir", ir_hi_q, "ir_hi")], pl.col("ir").is_not_null()),
+        ]
+    )
+    ns_class = (
+        pl.when(pl.col("ns") < 0)
+        .then(_assign_bucket("ns", ["ns_lo"], ["L", "M"]))
+        .when(pl.col("ns") > 0)
+        .then(_assign_bucket("ns", ["ns_hi"], ["M", "H"]))
+    )
+    ir_class = _assign_bucket("ir", ["ir_lo", "ir_hi"], ["L", "M", "H"])
+    class_cols = pl.col("ns_class", "ir_class")
+    issuance_class = (
+        sorted_months.sort("id", "date")
+        .unique(["id", "formation_eom"], keep="first", maintain_order=True)
+        .join(ns_lo, on=formation_keys, how="left")
+        .join(ns_hi, on=formation_keys, how="left")
+        .join(ir_breakpoints, on=formation_keys, how="left")
+        .with_columns(ns_class=ns_class, ir_class=ir_class)
+        .filter(pl.any_horizontal(class_cols.is_not_null()))
+        .select(
+            "id",
+            "formation_eom",
+            issuance=pl.when(pl.all_horizontal(class_cols.fill_null("H") == "H"))
+            .then(pl.lit("H"))
+            .when(pl.all_horizontal(class_cols.fill_null("L") == "L"))
+            .then(pl.lit("L"))
+            .otherwise(pl.lit("M")),
+        )
+    )
+    june_me = monthly_panel.filter(pl.col("date").dt.month() == 6).select(
+        "id", me_june="me", formation_eom="date"
+    )
+    june_median = size_medians.filter(pl.col("date").dt.month() == 6).select(
+        "excntry", "sizemedn", formation_eom="date"
+    )
+    size = _assign_bucket("me_june", ["sizemedn"], ["S", "B"])
+    return (
+        sorted_months.join(issuance_class, on=["id", "formation_eom"])
+        .join(june_me, on=["id", "formation_eom"], how="left")
+        .join(june_median, on=formation_keys, how="left")
+        .select("id", "date", fin_port=size + pl.col("issuance"))
+        .filter(pl.col("fin_port").is_not_null())
+    )
+
+
+def assign_dhs_pead_portfolios(
+    monthly_panel: pl.DataFrame,
+    pead_signal: pl.DataFrame,
+    size_medians: pl.DataFrame,
+    min_stocks_bp: int,
+) -> pl.DataFrame:
+    """
+    Description:
+        The PEAD portfolios of Daniel, Hirshleifer and Sun (2020): size (S, B) x
+        announcement return (L, M, H), formed each month. abr is L at or below its
+        20th and H above its 80th percentile, else M. Size is the previous month's
+        ME against the previous month's size median.
+    Steps:
+        1) Sorted stock-months: not financial at the end of the previous month
+           (fin_lag1), with an abr then (compute_dhs_pead_signal) and ME then
+           (me_lag1).
+        2) abr breakpoints per (excntry, date) from the previous month's rows of the
+           non-financial pool stocks with ME (country_breakpoints).
+        3) The previous month's size median; pead_port.
+    Output:
+        Eager [id, date, pead_port], e.g. "BH".
+    """
+    month_keys = ["excntry", "date"]
+    abr_lo_q, abr_hi_q = DHS_QUINTILE_BREAKPOINTS
+    in_pool = ~pl.col("is_fin") & pl.col("bp_pool").fill_null(False) & pl.col("me").is_not_null()
+    sorted_months = monthly_panel.join(pead_signal, on=["id", "date"]).filter(
+        ~pl.col("fin_lag1").fill_null(True) & pl.col("me_lag1").is_not_null()
+    )
+    previous_month_rows = monthly_panel.with_columns(
+        date=pl.col("date").dt.offset_by("1mo").dt.month_end()
+    ).join(pead_signal, on=["id", "date"])
+    breakpoints = country_breakpoints(
+        previous_month_rows.filter(in_pool),
+        [("abr", abr_lo_q, "abr_lo"), ("abr", abr_hi_q, "abr_hi")],
+        group_keys=month_keys,
+        min_stocks=min_stocks_bp,
+    )
+    previous_median = size_medians.select(
+        "excntry", "sizemedn", date=pl.col("date").dt.offset_by("1mo").dt.month_end()
+    )
+    size = _assign_bucket("me_lag1", ["sizemedn"], ["S", "B"])
+    return (
+        sorted_months.join(breakpoints, on=month_keys)
+        .join(previous_median, on=month_keys, how="left")
+        .select(
+            "id",
+            "date",
+            pead_port=size + _assign_bucket("abr", ["abr_lo", "abr_hi"], ["L", "M", "H"]),
+        )
+        .filter(pl.col("pead_port").is_not_null())
+    )
+
+
+def build_dhs_return_data(
+    monthly_panel: pl.DataFrame, fin_assignments: pl.DataFrame, pead_assignments: pl.DataFrame
+) -> pl.DataFrame:
+    """
+    Description:
+        The monthly holdings of the DHS factors: each panel stock-month held in a
+        FIN or a PEAD portfolio, with its return and its weight, the ME at the end
+        of the previous month.
+    Steps:
+        1) The FIN and PEAD portfolios on the panel rows; keep rows in either.
+    Output:
+        Eager [excntry, id, date, ret, w, fin_port, pead_port, sec]; sec = id, each
+        security its own stock (build_daily_return_data reads it).
+    """
+    return (
+        monthly_panel.join(fin_assignments, on=["id", "date"], how="left")
+        .join(pead_assignments, on=["id", "date"], how="left")
+        .filter(pl.col("fin_port").is_not_null() | pl.col("pead_port").is_not_null())
+        .select(
+            "excntry",
+            "id",
+            "date",
+            "ret",
+            w="me_lag1",
+            fin_port="fin_port",
+            pead_port="pead_port",
+            sec="id",
+        )
+    )
+
+
+def compute_dhs_factor_returns(return_data: pl.DataFrame, min_stocks_pf: int) -> pl.DataFrame:
+    """
+    Description:
+        FIN and PEAD returns per (excntry, date) from their six size x signal
+        portfolios, value-weighted by w (compute_portfolio_returns): monthly the ME at the
+        end of the previous month, daily that weight grown by the stock's daily
+        returns since the start of the month (build_daily_return_data). A portfolio
+        with fewer than min_stocks_pf stocks is null, and so is a factor with a null
+        portfolio.
+    Steps:
+        1) The six portfolio returns of each factor.
+        2) fin_dhs = low minus high issuance, (SL + BL)/2 - (SH + BH)/2; pead_dhs =
+           high minus low announcement return (_long_short_spread).
+    Output:
+        [excntry, date, fin_dhs, pead_dhs], sorted by (excntry, date).
+    """
+    labels = [f"{size}{signal}" for size in "SB" for signal in "LMH"]
+    held = return_data.filter(pl.col("w").is_finite() & pl.col("ret").is_finite())
+    legs = [compute_portfolio_returns(held, s, labels, min_stocks_pf) for s in ("fin", "pead")]
+    return (
+        functools.reduce(
+            lambda a, b: a.join(b, on=["excntry", "date"], how="full", coalesce=True), legs
+        )
+        .select(
+            "excntry",
+            "date",
+            fin_dhs=_long_short_spread("fin", ["SL", "BL"], ["SH", "BH"]),
+            pead_dhs=_long_short_spread("pead", ["SH", "BH"], ["SL", "BL"]),
+        )
+        .sort("excntry", "date")
+    )
+
+
+@measure_time
+def gen_dhs_data(
+    paths: DataPaths,
+    monthly_factors_path: Path,
+    daily_factors_path: Path,
+    first_year: int = DHS_FIRST_YEAR,
+) -> None:
+    """
+    Description:
+        Build the FIN and PEAD factors of Daniel, Hirshleifer and Sun (2020) for
+        every country, monthly and daily. The rules, which of them follow the
+        authors and which are our implementation choices, are in
+        documentation/dhs_factors.md. first_year (DHS_FIRST_YEAR) starts the data
+        in that year; the default precedes the data, 1966 reproduces the authors'.
+        Reads interim/announcement_return.parquet, so compute_announcement_returns
+        must run first (main.py does).
+    Steps:
+        1) Panel: the monthly stock panel (build_dhs_panel).
+        2) Signals: NS and IR (compute_dhs_issuance_characteristics); the
+           announcement return on its holding month (compute_dhs_pead_signal).
+        3) Portfolios: FIN (assign_dhs_fin_portfolios) and PEAD
+           (assign_dhs_pead_portfolios), sized against the FF size medians
+           (size_breakpoints over build_ff_firm_panel).
+        4) Return data: the monthly holdings (build_dhs_return_data) and their daily
+           rows (build_daily_return_data, the weight grown by the stock's daily
+           returns since the start of the month).
+        5) Factor returns (compute_dhs_factor_returns), monthly and daily.
+    Output:
+        - <monthly_factors_path> [excntry, eom, fin_dhs, pead_dhs]
+        - <daily_factors_path> [excntry, date, fin_dhs, pead_dhs]
+    """
+    monthly_panel = build_dhs_panel(paths, first_year)
+    issuance_characteristics = compute_dhs_issuance_characteristics(paths, first_year)
+    pead_signal = compute_dhs_pead_signal(paths)
+    size_medians = size_breakpoints(
+        build_ff_firm_panel(paths, "monthly"), pl.col("bp_pool"), FACTOR_MIN_STOCKS_BP
+    )
+    fin_assignments = assign_dhs_fin_portfolios(
+        monthly_panel, issuance_characteristics, size_medians, FACTOR_MIN_STOCKS_BP
+    )
+    pead_assignments = assign_dhs_pead_portfolios(
+        monthly_panel, pead_signal, size_medians, FACTOR_MIN_STOCKS_BP
+    )
+    del issuance_characteristics, pead_signal, size_medians
+    monthly_return_data = build_dhs_return_data(monthly_panel, fin_assignments, pead_assignments)
+    del monthly_panel, fin_assignments, pead_assignments
+    compute_dhs_factor_returns(monthly_return_data, FACTOR_MIN_STOCKS_PF).rename(
+        {"date": "eom"}
+    ).write_parquet(monthly_factors_path)
+    daily_return_data = build_daily_return_data(
+        paths,
+        monthly_return_data,
+        pl.col("w_month") * (1.0 + pl.col("ret")).cum_prod().shift(1).fill_null(1.0),
+        label_cols=("fin_port", "pead_port"),
+    )
+    compute_dhs_factor_returns(daily_return_data, FACTOR_MIN_STOCKS_PF).write_parquet(
         daily_factors_path
     )
 
