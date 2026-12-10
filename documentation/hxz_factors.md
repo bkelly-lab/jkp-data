@@ -56,8 +56,9 @@ aux_functions.py:
    signals.
 4. `assign_hxz_june_portfolios` forms the June size and I/A portfolios and
    `assign_hxz_roe_portfolios` the monthly Roe portfolios.
-5. `build_hxz_return_data` and `build_hxz_daily_return_data` attach the
-   portfolios and weights to the monthly and daily returns.
+5. `build_hxz_return_data` attaches the portfolios and weights to the monthly
+   returns, and the shared `build_daily_return_data` carries them to the daily
+   returns.
 6. `compute_hxz_factor_returns` turns the 18 portfolio returns into the
    factors, monthly and daily.
 
