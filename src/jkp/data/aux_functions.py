@@ -11640,6 +11640,21 @@ def _report_announcements(paths: DataPaths) -> pl.LazyFrame:
     )
 
 
+def months_between(later: str, earlier: pl.Expr) -> pl.Expr:
+    """
+    Description:
+        The calendar months from earlier to later, e.g. 3 from 2020-03-31 to
+        2020-06-30; null when either date is null.
+    Steps:
+        1) 12 times the difference in years plus the difference in months.
+    Output:
+        An integer expression.
+    """
+    return (pl.col(later).dt.year() - earlier.dt.year()) * 12 + (
+        pl.col(later).dt.month() - earlier.dt.month()
+    )
+
+
 def report_windows(reports: pl.LazyFrame, by: list[str]) -> pl.LazyFrame:
     """
     Description:
@@ -11664,9 +11679,7 @@ def report_windows(reports: pl.LazyFrame, by: list[str]) -> pl.LazyFrame:
     """
     fixed = {*by, "datadate", "quarterly", "source", "announced"}
     values = [c for c in reports.collect_schema().names() if c not in fixed]
-    interval = year_month("datadate") - year_month("datadate").shift(1).over(
-        by, order_by="datadate"
-    )
+    interval = months_between("datadate", pl.col("datadate").shift(1).over(by, order_by="datadate"))
     cap_months = pl.coalesce(
         interval.clip(upper_bound=12), pl.when("quarterly").then(3).otherwise(12)
     )
@@ -11940,7 +11953,9 @@ def compute_hxz_us_quarterly_roe(paths: DataPaths) -> pl.DataFrame:
     )
 
 
-def _hxz_us_class_fill(crsp: pl.DataFrame, firms: pl.DataFrame, period: str) -> pl.DataFrame:
+def _hxz_us_class_fill(
+    crsp: pl.DataFrame | pl.LazyFrame, firms: pl.DataFrame | pl.LazyFrame, period: str
+) -> pl.DataFrame | pl.LazyFrame:
     """
     Description:
         Gives a US share class without its own linked record its company's
@@ -11956,7 +11971,8 @@ def _hxz_us_class_fill(crsp: pl.DataFrame, firms: pl.DataFrame, period: str) -> 
         Rows whose id has no firm in `firms` (Compustat securities, every security
         outside the US) pass through unchanged.
     Output:
-        crsp plus the filled rows, same columns, keyed by (id = permno, period).
+        crsp plus the filled rows, same columns, keyed by (id = permno, period);
+        eager or lazy as the inputs (both the same kind).
     """
     source = (
         crsp.join(firms, on=["id", period])
@@ -11968,7 +11984,7 @@ def _hxz_us_class_fill(crsp: pl.DataFrame, firms: pl.DataFrame, period: str) -> 
         firms.drop("me")
         .join(source, on=["firm", period])
         .join(crsp, on=["id", period], how="anti")
-        .select(crsp.columns)
+        .select(crsp.collect_schema().names())
     )
     return pl.concat([crsp, filled], how="vertical_relaxed")
 
@@ -12142,8 +12158,9 @@ def compute_hxz_roe_by_month(
     )
     has_fallback = ~pl.col("crsp") & pl.col("global_filer").fill_null(False)
     return (
-        security_months.join(us.collect(), on=["gvkey", "eom"], how="left")
-        .join(ex_us.collect(), on=["gvkey", "eom"], how="left")
+        security_months.lazy()
+        .join(us, on=["gvkey", "eom"], how="left")
+        .join(ex_us, on=["gvkey", "eom"], how="left")
         .filter(
             pl.when("us")
             .then(pl.col("has_us").fill_null(False) | has_fallback)
@@ -12156,13 +12173,14 @@ def compute_hxz_roe_by_month(
         )
         .pipe(
             _hxz_us_class_fill,
-            security_months.filter(pl.col("firm").is_not_null()).select(
-                "id", "eom", "firm", me="me_lag1"
-            ),
+            security_months.lazy()
+            .filter(pl.col("firm").is_not_null())
+            .select("id", "eom", "firm", me="me_lag1"),
             "eom",
         )
         .filter(pl.col("roe").is_not_null())
         .sort("id", "eom")
+        .collect()
     )
 
 
