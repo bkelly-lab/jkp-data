@@ -762,8 +762,9 @@ def gen_world_msf(
     permco = reg_us.join(reg.select("permno", "permco"), on="permno").select(
         pl.col("world_id").cast(pl.Int64).alias("id"), pl.col("permco").cast(pl.Int64)
     )
+    # gics is null: the HXZ ex-US industry rule takes NAICS, then SIC, first
     return world.join(permco, on="id", how="left", maintain_order="left").with_columns(
-        me_lag1=pl.col("me").shift(1).over("id")
+        me_lag1=pl.col("me").shift(1).over("id"), gics=pl.lit(None, dtype=pl.Int64)
     )
 
 
@@ -946,6 +947,7 @@ def gen_acc_std_ann(funda: pl.DataFrame, g_funda: pl.DataFrame) -> pl.DataFrame:
             mibt=pl.col("mibt"),
             mibn=pl.col("mibn"),
             at_x=pl.col("at"),
+            ni_x=pl.col("ib"),
         )
 
     reports = pl.concat(
@@ -1135,6 +1137,34 @@ def gen_comp_fundq(reg: pl.DataFrame, rng: np.random.Generator) -> pl.DataFrame:
     return _gen_fundq(reg, rng, is_global=False)
 
 
+def gen_acc_std_qtr(fundq: pl.DataFrame) -> pl.DataFrame:
+    """Synthesize jkp's standardized quarterly accounting panel (``acc_std_qtr``) for
+    the US HXZ Roe (``compute_hxz_us_quarterly_roe``): a monthly grid per gvkey from the first
+    to the last NA quarterly report, with ``source``, quarterly book equity (be_x, by
+    jkp's identities on the quarterly items, null when <= 0) and ni_qtr (IBQ) on the
+    report months only."""
+    pstk_x = pl.coalesce("pstkrq", "pstkq")
+    seq_x = pl.coalesce("seqq", pl.col("ceqq") + pstk_x, pl.col("atq") - pl.col("ltq"))
+    be_x = seq_x - pl.coalesce(pstk_x, pl.lit(0.0))
+    reports = fundq.select(
+        "gvkey",
+        "datadate",
+        source=pl.lit("NA"),
+        be_x=pl.when(be_x > 0).then(be_x).otherwise(None),
+        ni_qtr=pl.col("ibq"),
+    ).unique(["gvkey", "datadate"], keep="first")
+    grid = (
+        reports.group_by("gvkey")
+        .agg(lo=pl.col("datadate").min(), hi=pl.col("datadate").max())
+        .with_columns(datadate=pl.date_ranges("lo", "hi", interval="1mo"))
+        .explode("datadate")
+        .select("gvkey", curcd=pl.lit("USD"), datadate=pl.col("datadate").dt.month_end())
+    )
+    return grid.join(reports, on=["gvkey", "datadate"], how="left").sort(
+        ["gvkey", "curcd", "datadate"]
+    )
+
+
 def write_synthetic_wrds(out_dir: Path, seed: int = SEED) -> None:
     """Generate the synthetic WRDS-shaped parquets into ``out_dir``.
 
@@ -1172,10 +1202,12 @@ def write_synthetic_wrds(out_dir: Path, seed: int = SEED) -> None:
     _write(gen_achars_world(acc_std_ann), out_dir, "achars_world")
     _write(gen_crsp_stksecurityinfohist(reg), out_dir, "crsp_stksecurityinfohist")
 
-    # Announcement-date inputs, from their own stream so the inputs above do not
-    # depend on them.
+    # Announcement-date and HXZ inputs, from their own stream so the inputs above do
+    # not depend on them.
     hrng = np.random.default_rng(seed + 2)
-    _write(gen_comp_fundq(reg, hrng).with_columns(rp=pl.lit("Q")), out_dir, "comp_fundq")
+    fundq = gen_comp_fundq(reg, hrng)
+    _write(fundq.with_columns(rp=pl.lit("Q")), out_dir, "comp_fundq")
+    _write(gen_acc_std_qtr(fundq), out_dir, "acc_std_qtr")
     # No IBES rows: the synthetic firms are North American, dated by Compustat's rdq.
     write_empty_ibes_inputs(out_dir)
 
