@@ -493,6 +493,9 @@ DISTRESS_MIN_STOCKS = 10
 DISTRESS_MIN_ADJ_BE = 0.001
 # MB, TLMTA and CASHMTA carry the previous month's value unless the gap is this many months or more.
 DISTRESS_LAG_MAX_GAP_MONTHS = 6
+# SIGMA annualizes the mean squared daily return with this many trading days, as Stambaugh
+# and Yuan's code.
+DISTRESS_DAYS_PER_YEAR = 252
 # Stambaugh and Yuan (2017) mispricing factors (gen_sy_data). Each constant says whether
 # SY set it or it is our choice; documentation/sy_factors.md gives the rules.
 # The 11 anomalies, in SY's order.

@@ -55,6 +55,7 @@ from .config import (
     DHS_NS_POS_BREAKPOINT,
     DHS_QUINTILE_BREAKPOINTS,
     DISTRESS_BETAS,
+    DISTRESS_DAYS_PER_YEAR,
     DISTRESS_DECAY,
     DISTRESS_LAG_MAX_GAP_MONTHS,
     DISTRESS_MIN_ADJ_BE,
@@ -7051,8 +7052,8 @@ def add_distress_acc_inputs(df: pl.LazyFrame, quarterly: bool) -> pl.LazyFrame:
            txditc_x for fiscal periods ending before BE_DEFERRED_TAX_END_YEAR, minus pstk_x
            (missing txditc_x and pstk_x as 0). Adjusted book equity = BE + 0.1 * (me_fiscal -
            BE), set to DISTRESS_MIN_ADJ_BE when negative, as Stambaugh and Yuan do.
-        2) Net income: the quarter's nix_qtr in quarterly data, a quarter of the fiscal year's
-           nix_x in annual data.
+        2) Net income: the quarter's nix_qtr in quarterly data, the fiscal year's nix_x
+           divided by QTR_TO_ANNUAL_SCALE in annual data.
         3) chs_nimta = NI / MTA, chs_tlmta = lt / MTA, chs_cashmta = che / MTA,
            chs_mb = me_fiscal / adjusted book equity.
     Output:
@@ -7070,7 +7071,9 @@ def add_distress_acc_inputs(df: pl.LazyFrame, quarterly: bool) -> pl.LazyFrame:
     return (
         df.with_columns(
             __chs_mta=pl.col("lt") + pl.col("me_fiscal"),
-            __chs_ni=pl.col("nix_qtr") if quarterly else pl.col("nix_x") / 4,
+            __chs_ni=pl.col("nix_qtr")
+            if quarterly
+            else safe_div(pl.col("nix_x"), QTR_TO_ANNUAL_SCALE, "__chs_ni"),
             __chs_adj_be=pl.when(adj_be < 0).then(pl.lit(DISTRESS_MIN_ADJ_BE)).otherwise(adj_be),
         )
         .with_columns(
@@ -7123,7 +7126,7 @@ def _distress_market_panel(msf: pl.LazyFrame, sp500: pl.LazyFrame) -> pl.LazyFra
         .unique(["gvkey", "eom"], keep="first", maintain_order=True)
         .with_columns(
             EXRET=(1 + pl.col("ret")).log() - (1 + pl.col("sprtrn")).log(),
-            RSIZE=(pl.col("me") * 1000 / pl.col("totval")).log(),
+            RSIZE=safe_div(pl.col("me") * 1000, pl.col("totval"), "RSIZE").log(),
             PRICE=pl.col("prc").clip(upper_bound=DISTRESS_PRICE_CAP).log(),
         )
         .with_columns(
@@ -7144,7 +7147,8 @@ def _distress_sigma(dsf: pl.LazyFrame) -> pl.LazyFrame:
         1) Per (id, month): sum of squared daily USD returns and their count, for main-universe
            securities.
         2) For each (id, eom) with daily data, sum both over months eom-1 to eom-3;
-           SIGMA = sqrt(252 / count * sum), null without returns in the window.
+           SIGMA = sqrt(DISTRESS_DAYS_PER_YEAR * sum / count), null without returns in the
+           window.
     Output:
         LazyFrame [id, eom, SIGMA], one row per (id, eom) with daily data.
     """
@@ -7170,7 +7174,7 @@ def _distress_sigma(dsf: pl.LazyFrame) -> pl.LazyFrame:
         monthly.select("id", "eom")
         .join(window, on=["id", "eom"], how="left")
         .with_columns(
-            SIGMA=pl.when(pl.col("__n") > 0).then((252.0 / pl.col("__n") * pl.col("__ss")).sqrt())
+            SIGMA=safe_div(DISTRESS_DAYS_PER_YEAR * pl.col("__ss"), pl.col("__n"), "SIGMA").sqrt()
         )
         .select("id", "eom", "SIGMA")
     )
