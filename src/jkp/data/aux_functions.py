@@ -12739,9 +12739,9 @@ def build_dhs_panel(paths: DataPaths, first_year: int = DHS_FIRST_YEAR) -> pl.Da
         .sort("id", "date")
         .with_columns(
             **{
-                f"{c}_lag1": pl.when(pl.col("date").shift(1).over("id") == previous_month).then(
-                    pl.col(c).shift(1).over("id")
-                )
+                f"{c}_lag1": pl.when(
+                    pl.col("date").shift(1).over("id", order_by="date") == previous_month
+                ).then(pl.col(c).shift(1).over("id", order_by="date"))
                 for c in ("me", "is_fin")
             }
         )
