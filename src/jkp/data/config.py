@@ -330,16 +330,17 @@ HXZ_ROW_START = date(1967, 1, 1)
 # so a quarter ending in month m serves holding months up to m + 7.
 HXZ_US_ROE_MAX_LAG_MONTHS = 7
 
-# Ex-US Roe, from annual and quarterly reports (Stambaugh and Yuan's timing, as the
-# SY builder): a report without an announcement date (announcement_dates; one more
-# than ANNOUNCEMENT_MAX_LAG_MONTHS after the period end counts as none) counts as
-# announced at the end of the FALLBACK-th month after its period end, so it is usable
-# from the month after. A month more than the firm's reporting interval (at most 12
-# months) plus STALE_EXTRA months after the period end has no Roe. Quarterly Roe is
-# multiplied by QTR_SCALE, to the annual scale of the annual reports it is sorted with.
-HXZ_ROW_ROE_FALLBACK_LAG_MONTHS = 3
-HXZ_ROW_ROE_STALE_EXTRA_MONTHS = 3
-HXZ_ROW_ROE_QTR_SCALE = 4
+# Announcement timing of reports (report_windows; Stambaugh and Yuan's timing, used
+# by HXZ's ex-US Roe and the SY builder): a report without a valid announcement date
+# counts as announced at the end of this many months after its period end, so it is
+# usable from the month after.
+REPORT_FALLBACK_MONTHS = 3
+# A report is stale this many months after its period end plus the firm's reporting
+# interval (the months since its previous report, at most 12).
+REPORT_STALE_EXTRA_MONTHS = 3
+# A quarterly ratio of a flow (income) times this is on the annual scale of the annual
+# reports it is sorted with.
+QTR_TO_ANNUAL_SCALE = 4
 
 # Floor on the standard deviation of raw USD `ret` over a rolling window. At or
 # below it the window counts as constant and the return-based statistics

@@ -54,20 +54,22 @@ aux_functions.py:
 3. `compute_hxz_annual_characteristics` and `compute_hxz_roe_by_month` (with
    the US quarters of `compute_hxz_us_quarterly_roe`) build the I/A and Roe
    signals.
-4. `build_hxz_june_assignments` forms the June size and I/A portfolios and
-   `build_hxz_roe_assignments` the monthly Roe portfolios.
+4. `assign_hxz_june_portfolios` forms the June size and I/A portfolios and
+   `assign_hxz_roe_portfolios` the monthly Roe portfolios.
 5. `build_hxz_return_data` and `build_hxz_daily_return_data` attach the
    portfolios and weights to the monthly and daily returns.
 6. `compute_hxz_factor_returns` turns the 18 portfolio returns into the
    factors, monthly and daily.
 
 Rules that differ between the US and other countries are not separate code
-paths: `load_ff_universe` sets them as row columns (`fin_sic_only`,
-`size_pool_any_be`, `hxz_start`, alongside FF's `bp_pool` and the others), and
-the later steps read the columns.
+paths: `load_factor_universe` sets them as row columns (`size_pool_any_be`,
+`hxz_start`, alongside FF's `bp_pool` and the others), and the later steps read
+the columns or the row's country (`is_financial`, `global_filer_fallback`).
 
 The stock universe, the breakpoint and portfolio-assignment helpers, the
-value-weighted portfolio returns and the daily holdings are shared with the
+value-weighted portfolio returns, the daily return data and the
+announcement timing of reports (`report_windows`, also used by the SY builder)
+are shared with the
 Fama-French builder (documentation/ff_factors.md).
 
 ## Rules from Hou, Xue and Zhang
@@ -108,7 +110,7 @@ Fama-French builder (documentation/ff_factors.md).
 
 ## Implementation choices
 
-- **Universe:** the Fama-French builder's universe (`load_ff_universe`): in the
+- **Universe:** the Fama-French builder's universe (`load_factor_universe`): in the
   US, CRSP CIZ common shares of US companies on NYSE, AMEX and NASDAQ;
   elsewhere, JKP's main sample.
 - **Unit, US:** the share class (CRSP permno), sorted and weighted by its own
@@ -163,7 +165,7 @@ Fama-French builder (documentation/ff_factors.md).
   Stambaugh and Yuan (2017) time them in the SY builder. Quarterly Roe is the US
   formula (quarterly income before extraordinary items over book equity 3 months
   earlier, from Compustat Global or North America) times 4
-  (`HXZ_ROW_ROE_QTR_SCALE`), so it is on the annual scale of the reports it is
+  (`QTR_TO_ANNUAL_SCALE`), so it is on the annual scale of the reports it is
   sorted with. A firm that reports semi-annually or annually has no book equity
   3 months before its period end, so it has no quarterly Roe and uses its annual
   reports. Annual Roe is net income over book equity 12 months earlier,
@@ -173,11 +175,11 @@ Fama-French builder (documentation/ff_factors.md).
   equity is not positive. When an annual and a quarterly report share a period
   end, the quarterly one is used. Each report is used from the month after its
   announcement (defined as for I/A above), or, without an announcement date,
-  from the 4th month after its period end (`HXZ_ROW_ROE_FALLBACK_LAG_MONTHS`,
+  from the 4th month after its period end (`REPORT_FALLBACK_MONTHS`,
   3), until the firm's next report is usable: the most recently announced
   report is in force. A month more than the firm's reporting interval (the
   months since its previous report, at most 12) plus 3 months
-  (`HXZ_ROW_ROE_STALE_EXTRA_MONTHS`) after the period end has no Roe.
+  (`REPORT_STALE_EXTRA_MONTHS`) after the period end has no Roe.
 - **Minimums, every country, the US included:** `FACTOR_MIN_STOCKS_BP` (10)
   stocks to set a breakpoint and `FACTOR_MIN_STOCKS_PF` (3) stocks for a
   portfolio return. A portfolio below the minimum drops out of its factor's
@@ -187,7 +189,7 @@ Fama-French builder (documentation/ff_factors.md).
   (2019) is not applied. Elsewhere the series start in January 1967 at the
   earliest (`HXZ_ROW_START`), each country when its data begin.
 - **Daily factors** use the Fama-French builder's daily holdings
-  (`build_ff_daily_holdings`). A stock held in month t is held on every trading
+  (`build_daily_return_data`). A stock held in month t is held on every trading
   day of its country that month, earning 0 on a day without a return, with a
   return that spans several days kept whole. Its weight on the month's first
   trading day is its monthly weight, the ME at the end of the previous month.

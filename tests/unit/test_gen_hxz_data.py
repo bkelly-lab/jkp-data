@@ -3,7 +3,7 @@ Unit tests for HXZ q-factor builder helpers in aux_functions.py.
 
 One test class per build step: compute_hxz_us_quarterly_roe, _hxz_us_class_fill,
 compute_hxz_annual_characteristics, compute_hxz_roe_by_month, build_hxz_panel,
-the portfolio assignments (build_hxz_june_assignments, build_hxz_roe_assignments
+the portfolio assignments (assign_hxz_june_portfolios, assign_hxz_roe_portfolios
 and build_hxz_return_data, together) and compute_hxz_factor_returns.
 
 Does NOT call gen_hxz_data (covered by golden test) and does NOT require
@@ -20,11 +20,11 @@ import pytest
 
 from jkp.data.aux_functions import (
     _hxz_us_class_fill,
+    assign_hxz_june_portfolios,
+    assign_hxz_roe_portfolios,
     build_announcement_dates,
-    build_hxz_june_assignments,
     build_hxz_panel,
     build_hxz_return_data,
-    build_hxz_roe_assignments,
     compute_hxz_annual_characteristics,
     compute_hxz_factor_returns,
     compute_hxz_roe_by_month,
@@ -33,7 +33,7 @@ from jkp.data.aux_functions import (
 )
 from jkp.data.config import (
     FACTOR_MIN_STOCKS_BP,
-    HXZ_ROW_ROE_QTR_SCALE,
+    QTR_TO_ANNUAL_SCALE,
     US_EXCNTRY,
 )
 from tests.golden.generate_synthetic_wrds import write_empty_ibes_inputs
@@ -734,7 +734,7 @@ class TestComputeHxzRoeByMonth:
         """g70 files in Compustat Global (annual Roe 20/100 from Apr 2020, no
         announcement date). Its GBR listing (70) takes it; its US line (71) has a US
         quarter in force Mar-Jul 2020 and keeps it, then, with no US Roe, takes the
-        Global Roe divided by HXZ_ROW_ROE_QTR_SCALE. A CRSP US line (72) never falls
+        Global Roe divided by QTR_TO_ANNUAL_SCALE. A CRSP US line (72) never falls
         back."""
         _write_msf(
             test_paths,
@@ -767,7 +767,7 @@ class TestComputeHxzRoeByMonth:
 
         assert at(70, date(2020, 4, 30)) == [pytest.approx(0.2)]
         assert at(71, date(2020, 4, 30)) == [pytest.approx(0.03)]
-        assert at(71, date(2020, 8, 31)) == [pytest.approx(0.2 / HXZ_ROW_ROE_QTR_SCALE)]
+        assert at(71, date(2020, 8, 31)) == [pytest.approx(0.2 / QTR_TO_ANNUAL_SCALE)]
         assert at(71, date(2020, 2, 29)) == []
         assert at(72, date(2020, 4, 30)) == [pytest.approx(0.03)]
         assert at(72, date(2020, 8, 31)) == []
@@ -987,13 +987,13 @@ def _assign_hxz(
     )
     return build_hxz_return_data(
         panel,
-        build_hxz_june_assignments(panel, annual, min_stocks_bp),
-        build_hxz_roe_assignments(panel, roe, min_stocks_bp),
+        assign_hxz_june_portfolios(panel, annual, min_stocks_bp),
+        assign_hxz_roe_portfolios(panel, roe, min_stocks_bp),
     )
 
 
 class TestAssignHxzPortfolios:
-    """build_hxz_june_assignments and build_hxz_roe_assignments, attached to the
+    """assign_hxz_june_portfolios and assign_hxz_roe_portfolios, attached to the
     monthly panel by build_hxz_return_data: June size and I/A sorts from the annual table,
     monthly Roe sorts from the Roe table, both attached to the monthly panel; then
     the sorts themselves on one June date: size 1 at or below the size median, else

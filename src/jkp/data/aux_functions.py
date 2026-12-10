@@ -61,14 +61,14 @@ from .config import (
     FF_UMD_MONTHLY_SKIP,
     FF_US_BP_EXCLUDE_NAICS,
     FF_US_BP_EXCLUDE_SIC,
-    HXZ_ROW_ROE_FALLBACK_LAG_MONTHS,
-    HXZ_ROW_ROE_QTR_SCALE,
-    HXZ_ROW_ROE_STALE_EXTRA_MONTHS,
     HXZ_ROW_START,
     HXZ_US_ROE_MAX_LAG_MONTHS,
     HXZ_US_START,
     MAIN_FILTERS,
     NI_AT_MIN_STD,
+    QTR_TO_ANNUAL_SCALE,
+    REPORT_FALLBACK_MONTHS,
+    REPORT_STALE_EXTRA_MONTHS,
     RES_MOM_MIN_STD,
     RET_MIN_STD,
     US_EXCNTRY,
@@ -10119,14 +10119,8 @@ def load_factor_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) ->
           breakpoint pool needs both (build_ff_firm_panel), HXZ's only bp_pool.
           last_day_prc, false on a monthly row priced before the month's last
           trading day, keeps the row out of portfolio formation
-          (build_ff_firm_panel). active_rw, monthly only (true on daily rows), is
-          CIZ's trading status active (A) and regular-way trading (RW) at the
-          row's own month end, HXZ's listing condition at formation
-          (build_hxz_panel); FF doesn't use it. Three more HXZ rule columns,
-          also unused by FF (build_hxz_panel, gen_hxz_data): fin_sic_only (financial
-          firms by SIC alone), size_pool_any_be (the size median counts stocks with
-          any book equity) and hxz_start (HXZ_US_START), all true or set in the US.
-          ret_lag_dif is the world file's, as in every country: JKP sets it to 1 on
+          (build_ff_firm_panel). active_rw, size_pool_any_be and hxz_start are
+          HXZ's rule columns, which FF doesn't use (build_hxz_panel). ret_lag_dif is the world file's, as in every country: JKP sets it to 1 on
           every CRSP row, so the gap rule never nulls a US return.
         - Elsewhere: JKP's main sample (common stock, main observation, primary
           security, main exchange). Monthly, as in the US, a security keeps a month
@@ -10137,8 +10131,7 @@ def load_factor_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) ->
           security; last_day_prc and bp_screen are true. size_grp small, large or
           mega forms the breakpoint pool (daily rows take it from the previous
           month's world_msf row, the latest known on every day of the month).
-          active_rw is true; fin_sic_only and size_pool_any_be are false;
-          hxz_start is HXZ_ROW_START.
+          active_rw is true, size_pool_any_be false and hxz_start HXZ_ROW_START.
         Returns are JKP's: in the US, CIZ's return plus CRSP's delisting return, and
         -30% where a bad delisting has none (prepare_crsp_sf).
     Steps:
@@ -10152,8 +10145,8 @@ def load_factor_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) ->
         3) Each rule column set per row from is_us; id = permco in the US.
     Output:
         Lazy [excntry, id, sec, date, ret, me, me_company, prc, ret_lag_dif, w_cls,
-        bp_pool, bp_screen, last_day_prc, active_rw, fin_sic_only, size_pool_any_be,
-        hxz_start], one row per US class or other security.
+        bp_pool, bp_screen, last_day_prc, active_rw, size_pool_any_be, hxz_start],
+        one row per US class or other security.
     """
     monthly = freq == "monthly"
     is_us = pl.col("source_crsp") == 1
@@ -10244,7 +10237,6 @@ def load_factor_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) ->
             pl.when(is_us).then(pl.col("bp_screen")).otherwise(True).alias("bp_screen"),
             pl.when(is_us).then(pl.col("last_day_prc")).otherwise(True).alias("last_day_prc"),
             pl.when(is_us).then(pl.col("active_rw")).otherwise(True).alias("active_rw"),
-            is_us.alias("fin_sic_only"),
             is_us.alias("size_pool_any_be"),
             pl.when(is_us)
             .then(pl.lit(HXZ_US_START))
@@ -11611,6 +11603,131 @@ def _report_announcements(paths: DataPaths) -> pl.LazyFrame:
     )
 
 
+def report_windows(reports: pl.LazyFrame, by: list[str]) -> pl.LazyFrame:
+    """
+    Description:
+        The months each report is in force, Stambaugh and Yuan's timing (HXZ's ex-US
+        Roe; the SY builder under both of its rules). reports carry [*by, datadate,
+        quarterly, source, announced, *values], one row per (*by, datadate); by is
+        the firm (and, for a caller with two rules, the rule). The caller chooses the
+        reports (e.g. without those whose value is null) and their announced date.
+    Steps:
+        1) start: the month after announced when announced is after datadate, else
+           the month after the end of the REPORT_FALLBACK_MONTHS-th month after
+           datadate. Of reports with the same start, the latest datadate.
+        2) Window: from start to the month before the firm's next start; the last
+           report to its cap.
+        3) cap: the end of the month the firm's reporting interval plus
+           REPORT_STALE_EXTRA_MONTHS after datadate, the interval being the months
+           since its previous report under by, at most 12 (first report: 3 if
+           quarterly, else 12). stale: the month is after the cap.
+    Output:
+        LazyFrame [*by, datadate, eom, source, *values, stale]; eom is the month the
+        report sorts.
+    """
+    fixed = {*by, "datadate", "quarterly", "source", "announced"}
+    values = [c for c in reports.collect_schema().names() if c not in fixed]
+    interval = year_month("datadate") - year_month("datadate").shift(1).over(
+        by, order_by="datadate"
+    )
+    cap_months = pl.coalesce(
+        interval.clip(upper_bound=12), pl.when("quarterly").then(3).otherwise(12)
+    )
+    fallback = pl.col("datadate").dt.offset_by(f"{REPORT_FALLBACK_MONTHS}mo").dt.month_end()
+    return (
+        reports.with_columns(
+            start=pl.when(pl.col("announced") > pl.col("datadate"))
+            .then(pl.col("announced"))
+            .otherwise(fallback)
+            .dt.offset_by("1mo")
+            .dt.month_end(),
+            cap=pl.col("datadate")
+            .dt.offset_by(pl.format("{}mo", cap_months + REPORT_STALE_EXTRA_MONTHS))
+            .dt.month_end(),
+        )
+        .sort(*by, "start", "datadate")
+        .unique([*by, "start"], keep="last", maintain_order=True)
+        .with_columns(
+            last=pl.coalesce(
+                pl.col("start")
+                .shift(-1)
+                .over(by, order_by="start")
+                .dt.offset_by("-1mo")
+                .dt.month_end(),
+                "cap",
+            )
+        )
+        .filter(pl.col("last") >= pl.col("start"))
+        .select(
+            *by,
+            "datadate",
+            "source",
+            "cap",
+            *values,
+            eom=pl.date_ranges(
+                pl.col("start").dt.month_start(), pl.col("last").dt.month_start(), "1mo"
+            ),
+        )
+        .explode("eom")
+        .with_columns(pl.col("eom").dt.month_end())
+        .with_columns(stale=pl.col("eom") > pl.col("cap"))
+        .drop("cap")
+    )
+
+
+def is_financial() -> pl.Expr:
+    """
+    Description:
+        Financial firm, from JKP world_msf's sic, naics and gics of the row's month.
+    Steps:
+        1) US (excntry USA): SIC 6000-6999.
+        2) Elsewhere the first classification present: NAICS sector 52 or 53, else
+           SIC 6000-6999, else GICS sector 40 or 60. With no code, non-financial.
+    Output:
+        A Boolean expression over excntry, sic, naics and gics.
+    """
+    return (
+        pl.when(pl.col("excntry") == US_EXCNTRY)
+        .then(pl.col("sic").is_between(6000, 6999))
+        .when(pl.col("naics").is_not_null())
+        .then(pl.col("naics").cast(pl.Utf8).str.slice(0, 2).is_in(["52", "53"]))
+        .when(pl.col("sic").is_not_null())
+        .then(pl.col("sic").is_between(6000, 6999))
+        .otherwise(pl.col("gics").cast(pl.Utf8).str.slice(0, 2).is_in(["40", "60"]))
+        .fill_null(False)
+    )
+
+
+def global_filer_fallback(us_value: str, ex_us_value: str) -> pl.Expr:
+    """
+    Description:
+        A security-month's value when a characteristic has a US and an ex-US rule.
+        A US security (us) takes the US rule's value. Where it has none, a US
+        security without CRSP data (crsp false: an ADR or over-the-counter line)
+        whose firm's report in force under the ex-US rule is from Compustat Global
+        (global_filer: the firm files outside North America) takes the ex-US value
+        divided by QTR_TO_ANNUAL_SCALE, to the US quarterly scale. Every other
+        security takes the ex-US value.
+    Steps:
+        1) pl.when(us): coalesce(us_value, the scaled fallback); otherwise ex_us_value.
+    Output:
+        An expression over us, crsp, global_filer, us_value and ex_us_value.
+    """
+    fallback = ~pl.col("crsp") & pl.col("global_filer").fill_null(False)
+    return (
+        pl.when("us")
+        .then(
+            pl.coalesce(
+                us_value,
+                pl.when(fallback).then(
+                    safe_div(ex_us_value, pl.lit(QTR_TO_ANNUAL_SCALE), "fallback")
+                ),
+            )
+        )
+        .otherwise(ex_us_value)
+    )
+
+
 def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
     """
     Description:
@@ -11618,7 +11735,13 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
         each security its own stock, so a US share class is sized and weighted by its
         own ME (permno level), as Hou, Xue and Zhang define ME per stock. The
         breakpoint pool (bp_pool) is the FF universe's: NYSE in the US, size_grp
-        small, large or mega elsewhere.
+        small, large or mega elsewhere. The universe carries HXZ's rule columns:
+        active_rw, CIZ's trading status active (A) and regular-way trading (RW) at
+        the row's own month end (monthly; true outside the US), HXZ's listing
+        condition at formation; size_pool_any_be, true in the US, where the size
+        median counts stocks with any book equity (assign_hxz_june_portfolios
+        otherwise needs BE > 0); and hxz_start, the first month: HXZ_US_START in
+        the US, HXZ_ROW_START elsewhere.
     Steps:
         1) load_factor_universe; id = the security (sec).
         2) A return spanning a gap (ret_lag_dif over one month) is null. US: ME is
@@ -11633,20 +11756,16 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
            security's ME and bp_pool in the previous calendar month, when the Roe
            sort is formed; null when it has no row there. A row without ME stays, in
            every country.
-        4) Industry, which decides sort eligibility, from JKP's world_msf. Where the
-           universe sets fin_sic_only (the US), is_fin is SIC 6000-6999; elsewhere
-           the first classification present: NAICS sector 52 or 53, else SIC
-           6000-6999, else GICS sector 40 or 60. With no code, non-financial.
-           fin_lag1 is is_fin in the previous calendar month, when the Roe sort is
-           formed; the security's own month when it has no row there.
-           size_pool_any_be (the size median counts stocks with any BE;
-           size_breakpoints, "hxz") and hxz_start come from the universe.
+        4) is_fin, which decides sort eligibility, from JKP's world_msf industry
+           codes (is_financial). fin_lag1 is is_fin in the previous calendar month,
+           when the Roe sort is formed; the security's own month when it has no row
+           there.
     Output:
         Eager [excntry, id, date, ret, me, me_lag1, bp_pool, pool_lag1, is_fin,
         fin_lag1, size_pool_any_be, hxz_start].
     """
     previous_month = pl.col("date").dt.offset_by("-1mo").dt.month_end()
-    lag_ok = pl.col("date").shift(1).over("sec") == previous_month
+    lag_ok = pl.col("date").shift(1).over("sec", order_by="date") == previous_month
     panel = (
         load_factor_universe(paths, "monthly")
         .with_columns(
@@ -11659,13 +11778,12 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
             "date",
             "me",
             "bp_pool",
-            "fin_sic_only",
             "size_pool_any_be",
             "hxz_start",
             id="sec",
             ret=pl.when(pl.col("ret_lag_dif") <= _max_return_gap("monthly")).then(pl.col("ret")),
-            me_lag1=pl.when(lag_ok).then(pl.col("me").shift(1).over("sec")),
-            pool_lag1=pl.when(lag_ok).then(pl.col("bp_pool").shift(1).over("sec")),
+            me_lag1=pl.when(lag_ok).then(pl.col("me").shift(1).over("sec", order_by="date")),
+            pool_lag1=pl.when(lag_ok).then(pl.col("bp_pool").shift(1).over("sec", order_by="date")),
         )
     )
     panel = panel.join(
@@ -11675,16 +11793,7 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
         on=["id", "date"],
         how="left",
     )
-    is_fin = (
-        pl.when(pl.col("fin_sic_only"))
-        .then(pl.col("sic").is_between(6000, 6999))
-        .when(pl.col("naics").is_not_null())
-        .then(pl.col("naics").cast(pl.Utf8).str.slice(0, 2).is_in(["52", "53"]))
-        .when(pl.col("sic").is_not_null())
-        .then(pl.col("sic").is_between(6000, 6999))
-        .otherwise(pl.col("gics").cast(pl.Utf8).str.slice(0, 2).is_in(["40", "60"]))
-        .fill_null(False)
-    )
+    is_fin = is_financial()
     return panel.select(
         "excntry",
         "id",
@@ -11865,7 +11974,7 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
            safe_div mode 4, null without a report exactly 12 months earlier, e.g.
            after a gap year or a fiscal year-end change. Quarterly Roe is the US
            formula on acc_std_qtr (Compustat North America or Global) times
-           HXZ_ROW_ROE_QTR_SCALE, to the annual scale. A report without a Roe (a
+           QTR_TO_ANNUAL_SCALE, to the annual scale. A report without a Roe (a
            quarter without a report 3 months earlier: a semi-annual or annual
            reporter; a year without one 12 months earlier; book equity <= 0) is not
            a report, so the previous one stays in force until it goes stale. Both are in USD, each record at the FX rate of its own
@@ -11873,25 +11982,18 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
            the quarterly one. Each report is usable from the month after its
            announcement (_report_announcements: the earliest date in
            announcement_dates for the gvkey's period ending in that month, after it
-           and at most ANNOUNCEMENT_MAX_LAG_MONTHS later; without one, the end of the
-           HXZ_ROW_ROE_FALLBACK_LAG_MONTHS-th month after the period end) until the
-           firm's next report becomes usable: the most recently announced report is
-           in force. Of reports first usable in the same month, the
-           latest period end. A month more than the firm's reporting interval (the
-           months since its previous report, at most 12; first report: 3 if
-           quarterly, else 12) plus HXZ_ROW_ROE_STALE_EXTRA_MONTHS after the period
-           end has no Roe. This is Stambaugh and Yuan's timing (_sy_announcement_windows
-           on the SY builder).
+           and at most ANNOUNCEMENT_MAX_LAG_MONTHS later) until the firm's next report
+           becomes usable, and a stale month has no Roe: Stambaugh and Yuan's timing
+           (report_windows, with the fallback date and the staleness rule).
         3) US: each quarter over its window; per (gvkey, month) the latest fiscal
            quarter wins, even with a null Roe.
         4) Each security-month takes the Roe of the gvkey on its world_msf row (for a
            CRSP security, JKP's CCM link), the US table in the US; a US security
            without CRSP data and without a US Roe whose firm's report in force under
            the ex-US rule is from Compustat Global (a firm filing outside North
-           America, e.g. an ADR or an over-the-counter line)
-           takes that Roe divided by HXZ_ROW_ROE_QTR_SCALE, to the US quarterly
-           scale; a
-           CRSP class without one takes its permco's Roe (_hxz_us_class_fill; the
+           America, e.g. an ADR or an over-the-counter line) takes that Roe divided
+           by QTR_TO_ANNUAL_SCALE, to the US quarterly scale (global_filer_fallback);
+           a CRSP class without one takes its permco's Roe (_hxz_us_class_fill; the
            class with the largest ME at the end of the previous calendar month;
            null after a gap). Null
            Roe rows are dropped last, so a class whose own report has no Roe does
@@ -11918,14 +12020,11 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
         .select(
             "gvkey",
             pl.col("datadate").cast(pl.Date),
-            pl.col("roe") * HXZ_ROW_ROE_QTR_SCALE,
+            pl.col("roe") * QTR_TO_ANNUAL_SCALE,
             "source",
             quarterly=pl.lit(True),
         )
     )
-    interval = year_month("datadate") - year_month("datadate").shift(1).over("gvkey")
-    first_interval = pl.when("quarterly").then(3).otherwise(12)
-    stale_after = pl.coalesce(interval.clip(upper_bound=12), first_interval)
     row = (
         pl.concat([annual, quarterly])
         .with_columns(pl.col("gvkey").cast(pl.Utf8))
@@ -11936,42 +12035,14 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
             nulls_last=True,
         )
         .unique(["gvkey", "datadate"], keep="first", maintain_order=True)
-        .with_columns(
-            fye=fye,
-            cap=fye.dt.offset_by(
-                pl.format("{}mo", stale_after + HXZ_ROW_ROE_STALE_EXTRA_MONTHS)
-            ).dt.month_end(),
-        )
+        .with_columns(fye=fye)
         .join(_report_announcements(paths), on=["gvkey", "fye"], how="left")
-        .with_columns(
-            first=pl.coalesce(
-                "announced",
-                fye.dt.offset_by(f"{HXZ_ROW_ROE_FALLBACK_LAG_MONTHS}mo").dt.month_end(),
-            )
-            .dt.offset_by("1mo")
-            .dt.month_end()
-        )
-        .sort("gvkey", "first", "datadate")
-        .unique(["gvkey", "first"], keep="last", maintain_order=True)
-        .with_columns(
-            last=pl.coalesce(
-                pl.col("first").shift(-1).over("gvkey").dt.offset_by("-1mo").dt.month_end(),
-                "cap",
-            ).clip(upper_bound=pl.col("cap"))
-        )
-        .filter(pl.col("last") >= pl.col("first"))
+        .drop("fye")
+        .pipe(report_windows, ["gvkey"])
+        .filter(~pl.col("stale"))
         .select(
             "gvkey",
-            "roe",
-            "source",
-            eom=pl.date_ranges(
-                pl.col("first").dt.month_start(), pl.col("last").dt.month_start(), "1mo"
-            ),
-        )
-        .explode("eom")
-        .select(
-            "gvkey",
-            pl.col("eom").dt.month_end(),
+            "eom",
             roe_row="roe",
             global_filer=pl.col("source") == "GLOBAL",
             has_row=pl.lit(True),
@@ -12018,34 +12089,20 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
         )
         .collect()
     )
-    # A US security without CRSP data and without a US Roe whose firm's report in force
-    # under the ex-US rule is from Compustat Global (it files outside North America)
-    # takes that Roe, divided by HXZ_ROW_ROE_QTR_SCALE to the US quarterly scale.
     us_listing = pl.col("us")
-    fallback = (
-        us_listing
-        & ~pl.col("crsp")
-        & pl.col("roe_us").is_null()
-        & pl.col("global_filer").fill_null(False)
-    )
+    has_fallback = ~pl.col("crsp") & pl.col("global_filer").fill_null(False)
     return (
         months.join(us.collect(), on=["gvkey", "eom"], how="left")
         .join(row.collect(), on=["gvkey", "eom"], how="left")
         .filter(
             pl.when(us_listing)
-            .then(pl.col("has_us").fill_null(False) | fallback)
+            .then(pl.col("has_us").fill_null(False) | has_fallback)
             .otherwise(pl.col("has_row").fill_null(False))
         )
         .select(
             "id",
             "eom",
-            roe=pl.when(us_listing)
-            .then(
-                pl.coalesce(
-                    "roe_us", pl.when(fallback).then(pl.col("roe_row") / HXZ_ROW_ROE_QTR_SCALE)
-                )
-            )
-            .otherwise("roe_row"),
+            roe=global_filer_fallback("roe_us", "roe_row"),
         )
         .pipe(
             _hxz_us_class_fill,
@@ -12057,7 +12114,7 @@ def compute_hxz_roe_by_month(paths: DataPaths, us_quarters: pl.DataFrame) -> pl.
     )
 
 
-def build_hxz_june_assignments(
+def assign_hxz_june_portfolios(
     monthly_panel: pl.DataFrame,
     annual: pl.DataFrame,
     min_stocks_bp: int = FACTOR_MIN_STOCKS_BP,
@@ -12108,7 +12165,7 @@ def build_hxz_june_assignments(
     )
 
 
-def build_hxz_roe_assignments(
+def assign_hxz_roe_portfolios(
     monthly_panel: pl.DataFrame,
     roe: pl.DataFrame,
     min_stocks_bp: int = FACTOR_MIN_STOCKS_BP,
@@ -12277,8 +12334,8 @@ def gen_hxz_data(
            (compute_hxz_roe_by_month, with the US quarters of
            compute_hxz_us_quarterly_roe, from the announcement dates main.py builds
            first).
-        3) Portfolios: the June size and I/A sorts (build_hxz_june_assignments) and
-           the monthly Roe sorts (build_hxz_roe_assignments).
+        3) Portfolios: the June size and I/A sorts (assign_hxz_june_portfolios) and
+           the monthly Roe sorts (assign_hxz_roe_portfolios).
         4) Return data: monthly rows from each row's hxz_start, weighted by ME at
            the end of the previous month (build_hxz_return_data); daily, the monthly
            holdings on each trading day, weighted by ME at the end of the previous
@@ -12291,8 +12348,8 @@ def gen_hxz_data(
     monthly_panel = build_hxz_panel(paths)
     annual = compute_hxz_annual_characteristics(paths)
     roe = compute_hxz_roe_by_month(paths, compute_hxz_us_quarterly_roe(paths))
-    june_assignments = build_hxz_june_assignments(monthly_panel, annual)
-    roe_assignments = build_hxz_roe_assignments(monthly_panel, roe)
+    june_assignments = assign_hxz_june_portfolios(monthly_panel, annual)
+    roe_assignments = assign_hxz_roe_portfolios(monthly_panel, roe)
     del annual, roe
     monthly_return_data = build_hxz_return_data(monthly_panel, june_assignments, roe_assignments)
     del monthly_panel, june_assignments, roe_assignments
