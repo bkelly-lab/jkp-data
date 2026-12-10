@@ -8,6 +8,7 @@ Covers:
   - load_factor_universe (rule columns, US vs elsewhere, monthly and daily)
   - build_ff_firm_panel (class aggregation, ME, null-ME rows kept)
   - build_ff_return_data (buy-and-hold weights, gap-spanning returns, null-ME rows kept)
+  - build_trading_day_returns (world_dsf returns on the country's trading days)
   - build_daily_return_data (monthly holdings on every trading day, 0 without a return)
   - assign_ff_portfolios
   - compute_portfolio_returns
@@ -30,6 +31,7 @@ from jkp.data.aux_functions import (
     build_daily_return_data,
     build_ff_firm_panel,
     build_ff_return_data,
+    build_trading_day_returns,
     compute_breakpoints,
     compute_ff_annual_characteristics,
     compute_ff_factor_returns,
@@ -1582,9 +1584,11 @@ class TestBuildFFDailyHoldings:
             .shift(1)
             .fill_null(pl.col("w_month"))
         )
+        build_trading_day_returns(test_paths)
         out = build_daily_return_data(test_paths, monthly, prior_day_me, ("port",)).sort("date")
         assert out["w"].to_list() == [100.0, 110.0, 110.0]
         assert out["port"].to_list() == ["SH"] * 3
+        build_trading_day_returns(test_paths)
         out = build_daily_return_data(test_paths, monthly, pl.col("w_month"))
         assert out["w"].to_list() == [100.0] * 3
 
@@ -1618,6 +1622,7 @@ class TestBuildFFDailyHoldings:
                 "w": [100.0, 50.0, 10.0, None],
             }
         )
+        build_trading_day_returns(test_paths)
         out = build_daily_return_data(test_paths, monthly, _grown_weight()).sort("id", "date")
         assert out["id"].to_list() == [1, 1, 1, 2, 2, 2]
         assert out["date"].to_list() == jul * 2
@@ -1650,6 +1655,7 @@ class TestBuildFFDailyHoldings:
                 "w": [100.0, 50.0],
             }
         )
+        build_trading_day_returns(test_paths)
         out = build_daily_return_data(test_paths, monthly, _grown_weight()).sort("id", "date")
         assert out["date"].to_list() == [jul[0], jul[2]] * 2
         assert out["ret"].to_list() == pytest.approx([0.1, 1.5 * 1.2 * 1.1 - 1, 0.0, -0.5])
