@@ -370,6 +370,8 @@ ABR_MAX_AGE_MONTHS = {"QTR": 6, "SAN": 9, "ANN": 15}
 # (December 1925), so it keeps JKP's full history; 1966 reproduces the authors' data,
 # whose CRSP download starts then (the first US IR is June 1971).
 DHS_FIRST_YEAR = 1925
+# Their IR window in the US: a return in each of the 60 calendar months up to the June.
+DHS_IR_MONTHS = 60
 # Their NS breakpoints: the negative issuers split at their median (low issuance at
 # or below it), the positive ones at their 70th percentile (high issuance above it).
 DHS_NS_NEG_BREAKPOINT = 0.50
