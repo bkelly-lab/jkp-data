@@ -161,7 +161,7 @@ announcement's value until that value's age limit.
 
 ## Implementation choices
 
-- **Universe:** the Fama-French builder's universe (`load_ff_universe`): in the
+- **Universe:** the Fama-French builder's universe (`load_factor_universe`): in the
   US, CRSP CIZ common shares of US companies on NYSE, AMEX and NASDAQ;
   elsewhere, JKP's main sample. A stock is in the sample for a month if it was
   in the sample at the start of that month, so a stock that leaves its exchange
@@ -224,7 +224,7 @@ announcement's value until that value's age limit.
   `FACTOR_MIN_STOCKS_BP` (10) stocks in the breakpoint pool to set a breakpoint
   and `FACTOR_MIN_STOCKS_PF` (3) stocks for a portfolio return. A factor is null
   in a month in which any of the four portfolios that enter it is null.
-- **Daily factors** hold the monthly portfolios (`build_ff_daily_holdings`, as
+- **Daily factors** hold the monthly portfolios (`build_daily_return_data`, as
   in the Fama-French builder). A stock held in month t is held on every trading
   day of its country that month, at its monthly weight grown by its daily
   returns since the start of the month, and earns 0 on a day without a return.
