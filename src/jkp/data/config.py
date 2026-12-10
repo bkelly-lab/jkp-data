@@ -539,8 +539,10 @@ SY_START_FACTOR = date(1963, 1, 1)
 # SY: the US sample excludes stocks priced at $5 or less at t-1. Ours: ex US, nano caps at t-1.
 SY_US_MIN_PRC = 5.0
 SY_EXUS_EXCLUDED_SIZE_GRP = "nano"
-# Ex US, the size median is taken over these size groups at the end of the previous
-# month, as the Fama-French breakpoint pool outside the US (load_factor_universe bp_pool).
+# Ex US, the size median and the score cutoffs are taken over these size groups at the end
+# of the previous month, as the Fama-French breakpoint pool outside the US
+# (load_factor_universe bp_pool). Ours: one pool for both keeps the big high-score portfolio
+# from falling below SY_MIN_OBS_EXUS stocks, which dropped whole country-months.
 SY_EXUS_SIZE_POOL_GRPS = ["small", "large", "mega"]
 # SY: an annual report sorts months SY_LAG_M + 1 to SY_LAG_M + 12 after its period end.
 SY_LAG_M = 4

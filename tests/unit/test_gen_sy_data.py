@@ -259,9 +259,10 @@ class TestAssignPortfolios:
         assert smb["port_size"].to_list() == [1, 2, 2, 2]
         assert out.columns == ["id", "excntry", "date", "leg", "port_size", "port_var"]
 
-    def test_exus_size_median_uses_small_large_and_mega_caps(self) -> None:
-        # me_lag1 10 * id; ids 1-4 were micro caps, so the pool is me_lag1 50..100 and its
-        # median the 3rd smallest, 70: ids 1-6 are small, 7-10 big.
+    def test_exus_breakpoints_use_small_large_and_mega_caps(self) -> None:
+        # me_lag1 10 * id, score id; ids 1-4 were micro caps, so the pool is ids 5-10. Size
+        # median = 3rd smallest me_lag1, 70: ids 1-6 small, 7-10 big. Score p20 = 2nd
+        # smallest pool score, 6; p80 = 5th, 9. The micro caps are still sorted.
         scores, panel = _scores([(i, XX, i, i, 10 * i, False, True) for i in range(1, 11)])
         panel = panel.with_columns(
             size_grp_lag1=pl.when(pl.col("id") <= 4)
@@ -270,6 +271,7 @@ class TestAssignPortfolios:
         )
         mgmt = assign_sy_portfolios(scores, panel).filter(pl.col("leg") == "mgmt").sort("id")
         assert mgmt["port_size"].to_list() == [1] * 6 + [2] * 4
+        assert mgmt["port_var"].to_list() == [1] * 5 + [2] * 3 + [3] * 2
 
     def test_us_size_median_uses_nyse_stocks_only(self) -> None:
         # NYSE mktcaps 100..400: median = 2nd smallest = 200. Non-NYSE stocks are placed

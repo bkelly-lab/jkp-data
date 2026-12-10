@@ -15909,10 +15909,14 @@ def assign_sy_portfolios(scores: pl.DataFrame, monthly_panel: pl.DataFrame) -> p
     """
     Description:
         SY's 2x3 sorts of the ranking sample, per leg and country-month: size split at the
-        median me_lag1 (US: of stocks on NYSE at the end of the previous month, when
-        me_lag1 is measured; ex US: of the small, large and mega caps at that month end,
-        FF's pool), score split at the 20th and 80th percentiles (port_var 1 = low score =
-        underpriced). Breakpoints are
+        median me_lag1, score split at the 20th and 80th percentiles (port_var 1 = low
+        score = underpriced). Both are taken over the leg's scored held stocks: US, the
+        median over those on NYSE at the end of the previous month (when me_lag1 is
+        measured) and the score cutoffs over all of them, as SY's code; ex US, both over
+        those that were small, large or mega caps at that month end (FF's pool). Micro
+        caps ex US are held and sorted but set neither breakpoint; ours, to keep coverage:
+        with micro caps setting the score cutoffs, the big high-score portfolio often had
+        fewer than SY_MIN_OBS_EXUS stocks and the month had no factors. Breakpoints are
         discrete quantiles (country_breakpoints, QUANTILE_DISC). A value equal to a
         breakpoint goes to the upper group (strict <), as in SY's code, where FF and HXZ
         use the lower. SMB holds the stocks neutral (port_var 2) in both legs with the
@@ -15964,7 +15968,7 @@ def assign_sy_portfolios(scores: pl.DataFrame, monthly_panel: pl.DataFrame) -> p
         scored_stocks,
         [("score", SY_SCORE_LOW_Q, "score_lo"), ("score", SY_SCORE_HIGH_Q, "score_hi")],
         group_keys=group,
-        pool=pl.lit(True),
+        pool=(pl.col("excntry") == US_EXCNTRY) | size_pool,
         min_stocks=1,
     ).join(
         country_breakpoints(
