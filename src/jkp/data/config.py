@@ -253,7 +253,7 @@ ROLLING_DAILY_SPECS: list[tuple[str, int, list[str]]] = [
 # FF factor pipeline (gen_ff_data)
 # ============================================================================
 
-# ISO-3 code for the United States; load_ff_universe uses it to keep the US out of
+# ISO-3 code for the United States; load_factor_universe uses it to keep the US out of
 # the main-sample branch, which covers the other countries.
 US_EXCNTRY = "USA"
 
@@ -280,7 +280,7 @@ FF_UMD_MONTHLY_SKIP = 1
 FF_UMD_MIN_MONTHS = 6
 FF_UMD_MIN_DAYS = 115
 
-# US NYSE breakpoint-pool screens of the FF builder (load_ff_universe), chosen to match
+# US NYSE breakpoint-pool screens of the FF builder (load_factor_universe), chosen to match
 # French's NYSE ME breakpoints (ME_Breakpoints.csv); French documents none of them. A class
 # leaves the pool on a date when its NAICS starts with one of FF_US_BP_EXCLUDE_NAICS (5259
 # pooled funds and trusts; 523910 miscellaneous intermediation, most SPACs) or its SIC is in

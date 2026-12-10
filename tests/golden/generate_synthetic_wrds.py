@@ -732,7 +732,7 @@ def gen_world_msf(
     row_df = row_df.sort(["id", "eom"]).with_columns(me_lag1=pl.col("me").shift(1).over("id"))
     prev_eom = pl.col("eom").shift(1).over("id")
     # ret_lag_dif mirrors the production world_msf column (ex US: calendar months since
-    # the prior observation, null on the first row; US: 1, set below) — add_ff_buy_and_hold_weights nulls
+    # the prior observation, null on the first row; US: 1, set below) — build_ff_return_data nulls
     # gap-spanning returns off it.
     world = (
         pl.concat([us, row_df], how="diagonal_relaxed")

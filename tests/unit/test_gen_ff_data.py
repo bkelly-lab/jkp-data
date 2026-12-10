@@ -5,12 +5,12 @@ Covers:
   - ff_sort_definitions (eligibility of each sort)
   - compute_breakpoints, method "ff" (breakpoint pool, minimum stocks, size median, sort joins)
   - compute_ff_annual_characteristics (accounting records, December ME from the panel)
-  - load_ff_universe (rule columns, US vs elsewhere, monthly and daily)
+  - load_factor_universe (rule columns, US vs elsewhere, monthly and daily)
   - build_ff_firm_panel (class aggregation, ME, null-ME rows kept)
-  - add_ff_buy_and_hold_weights (buy-and-hold weights, gap-spanning returns, null-ME rows kept)
-  - build_ff_daily_holdings (monthly holdings on every trading day, 0 without a return)
+  - build_ff_return_data (buy-and-hold weights, gap-spanning returns, null-ME rows kept)
+  - build_daily_return_data (monthly holdings on every trading day, 0 without a return)
   - assign_ff_portfolios
-  - compute_ff_portfolio_returns
+  - compute_portfolio_returns
   - compute_ff_june_exits (first month without a monthly return, out until June)
   - compute_ff_factor_returns (July-June broadcast, exits, FF3/FF5/UMD spreads)
   - compute_ff_momentum_signal (monthly and daily)
@@ -26,18 +26,18 @@ import pytest
 
 import jkp.data.aux_functions as af
 from jkp.data.aux_functions import (
-    add_ff_buy_and_hold_weights,
     assign_ff_portfolios,
-    build_ff_daily_holdings,
+    build_daily_return_data,
     build_ff_firm_panel,
+    build_ff_return_data,
     compute_breakpoints,
     compute_ff_annual_characteristics,
     compute_ff_factor_returns,
     compute_ff_june_exits,
     compute_ff_momentum_signal,
-    compute_ff_portfolio_returns,
+    compute_portfolio_returns,
     ff_sort_definitions,
-    load_ff_universe,
+    load_factor_universe,
     size_breakpoints,
 )
 from jkp.data.config import (
@@ -661,7 +661,7 @@ def _annual_signals(
         + (december or []),
     )
     monkeypatch.setattr(af, "load_jkp_annual_accounting", lambda paths: None)
-    monkeypatch.setattr(af, "select_ff_fiscal_records", lambda acc: None)
+    monkeypatch.setattr(af, "select_fiscal_records", lambda acc: None)
     monkeypatch.setattr(af, "_report_announcements", lambda paths: None)
     monkeypatch.setattr(af, "drop_late_reports", lambda acc, announced: None)
     monkeypatch.setattr(
@@ -962,7 +962,7 @@ def _write_world_dsf(test_paths, rows: list[dict]) -> None:
 
 
 class TestLoadFFUniverse:
-    """load_ff_universe: the rule columns, where the US and other countries differ."""
+    """load_factor_universe: the rule columns, where the US and other countries differ."""
 
     @staticmethod
     def _monthly(test_paths) -> dict[int, dict]:
@@ -1003,7 +1003,7 @@ class TestLoadFFUniverse:
                 {"id": 104, "eom": jun, "excntry": "DEU", "source_crsp": 0, "size_grp": "mega"},
             ],
         )
-        out = load_ff_universe(test_paths, "monthly").collect()
+        out = load_factor_universe(test_paths, "monthly").collect()
         return {r["id"]: r for r in out.filter(pl.col("date") == jun).iter_rows(named=True)}
 
     def test_us_rule_columns(self, test_paths):
@@ -1024,7 +1024,7 @@ class TestLoadFFUniverse:
             [{"id": 1, "eom": d, "primaryexch": "N", "me": 30.0, "permco": 1} for d in held]
             + [{"id": 2, "eom": d, "primaryexch": "N", "me": 10.0, "permco": 1} for d in months],
         )
-        out = load_ff_universe(test_paths, "monthly").collect()
+        out = load_factor_universe(test_paths, "monthly").collect()
         w_cls = out.filter(pl.col("date") == months[3])["w_cls"]
         assert w_cls.null_count() == 1
         assert w_cls.drop_nulls().to_list() == [10.0]
@@ -1041,7 +1041,7 @@ class TestLoadFFUniverse:
                 for d, x, me in zip(months, "NXXN", (30.0, 31.0, 32.0, 33.0), strict=True)
             ],
         )
-        out = load_ff_universe(test_paths, "monthly").collect().sort("date")
+        out = load_factor_universe(test_paths, "monthly").collect().sort("date")
         assert out["date"].to_list() == [months[0], months[1], months[3]]
         assert out.filter(pl.col("date") == months[1])["bp_pool"].to_list() == [False]
         assert out.filter(pl.col("date") == months[3])["w_cls"].to_list() == [32.0]
@@ -1066,7 +1066,7 @@ class TestLoadFFUniverse:
                 {"id": 15, "eom": jun, "exch_main": 0, **gbr},
             ],
         )
-        out = load_ff_universe(test_paths, "monthly").filter(pl.col("date") == jun).collect()
+        out = load_factor_universe(test_paths, "monthly").filter(pl.col("date") == jun).collect()
         assert out["id"].sort().to_list() == [11, 12]
 
     def test_us_delisting_month_kept_from_previous_month(self, test_paths):
@@ -1094,7 +1094,9 @@ class TestLoadFFUniverse:
                 {"id": 5, "eom": jun, "primaryexch": "X"},
             ],
         )
-        jun_rows = load_ff_universe(test_paths, "monthly").collect().filter(pl.col("date") == jun)
+        jun_rows = (
+            load_factor_universe(test_paths, "monthly").collect().filter(pl.col("date") == jun)
+        )
         assert sorted(jun_rows["sec"].to_list()) == [1, 2, 3]
         r = jun_rows.filter(pl.col("sec") == 1).row(0, named=True)
         assert r["ret"] == -0.4
@@ -1150,7 +1152,7 @@ class TestLoadFFUniverse:
                 {"id": 102, "eom": eom, "excntry": "GBR", "source_crsp": 0, "size_grp": "mega"},
             ],
         )
-        out = load_ff_universe(test_paths, "daily").collect()
+        out = load_factor_universe(test_paths, "daily").collect()
         r = {x["id"]: x for x in out.iter_rows(named=True)}
         assert [r[i]["bp_pool"] for i in (1, 2, 101, 102)] == [True, False, True, False]
         assert [r[i]["ret_lag_dif"] for i in (1, 2, 101)] == [9, 1, 4]
@@ -1163,7 +1165,7 @@ class TestLoadFFUniverse:
 
 
 class TestFFUSBreakpointScreen:
-    """load_ff_universe's US bp_screen (_add_ff_us_bp_screen) and the firm panel's
+    """load_factor_universe's US bp_screen (_add_ff_us_bp_screen) and the firm panel's
     pool: bp_pool is NYSE alone; the FF pool also needs bp_screen."""
 
     JUN = date(2020, 6, 30)
@@ -1194,7 +1196,7 @@ class TestFFUSBreakpointScreen:
         _write_world_msf(
             test_paths, [{"id": i, "eom": jun, "primaryexch": "N"} for i in range(1, 7)]
         )
-        out = load_ff_universe(test_paths, "monthly").collect()
+        out = load_factor_universe(test_paths, "monthly").collect()
         return {r["id"]: r for r in out.iter_rows(named=True)}
 
     def test_bp_pool_is_nyse_without_the_screen(self, test_paths):
@@ -1222,7 +1224,7 @@ class TestFFUSBreakpointScreen:
             test_paths,
             [{"id": 101, "eom": jun, "excntry": "GBR", "source_crsp": 0, "size_grp": "micro"}],
         )
-        r = load_ff_universe(test_paths, "monthly").collect().row(0, named=True)
+        r = load_factor_universe(test_paths, "monthly").collect().row(0, named=True)
         assert (r["bp_pool"], r["bp_screen"]) == (False, True)
 
     def test_panel_pool_needs_a_nyse_class_that_passes(self, test_paths):
@@ -1400,7 +1402,7 @@ class TestBuildFFFirmPanel:
         assert panel["id"].to_list() == [1, 2]
         assert panel["me"].to_list() == [100.0, None]
         assert panel["prc"].to_list() == [8.0, 7.0]
-        held = add_ff_buy_and_hold_weights(load_ff_universe(test_paths, "monthly"))
+        held = build_ff_return_data(test_paths)
         assert held["id"].sort().to_list() == [1, 2]
 
 
@@ -1411,7 +1413,7 @@ class TestBuildFFFirmPanel:
 
 def _factor_panel(rows: list[tuple]) -> pl.DataFrame:
     """Holding rows (excntry, id, date, ret, me), one holding per id, with no gaps, as
-    add_ff_buy_and_hold_weights reads."""
+    build_ff_return_data reads."""
     return pl.DataFrame(
         rows,
         schema={
@@ -1425,14 +1427,21 @@ def _factor_panel(rows: list[tuple]) -> pl.DataFrame:
     ).with_columns(sec=pl.col("id"), ret_lag_dif=pl.lit(0))
 
 
+def _return_data(universe: pl.DataFrame) -> pl.DataFrame:
+    """build_ff_return_data with `universe` as the monthly universe rows."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(af, "load_factor_universe", lambda paths, freq: universe.lazy())
+        return build_ff_return_data(None)
+
+
 def _weights(rows: list[tuple]) -> dict[tuple[int, date], float | None]:
-    """add_ff_buy_and_hold_weights on (excntry, id, date, ret, me) rows -> {(id, date): w}."""
-    out = add_ff_buy_and_hold_weights(_factor_panel(rows))
+    """build_ff_return_data on (excntry, id, date, ret, me) rows -> {(id, date): w}."""
+    out = _return_data(_factor_panel(rows))
     return {(i, d): w for i, d, w in out.select("id", "date", "w").iter_rows()}
 
 
 class TestAddFFBuyAndHoldWeights:
-    """add_ff_buy_and_hold_weights: buy-and-hold from June in every country. The weight is
+    """build_ff_return_data: buy-and-hold from June in every country. The weight is
     the end-of-June ME grown by the total return since then; a null return
     compounds as 0; a listing gap nulls the weight unless the whole market skipped
     those dates."""
@@ -1467,7 +1476,7 @@ class TestAddFFBuyAndHoldWeights:
                 ("USA", 1, date(2020, 8, 31), 0.0, 40.0),
             ]
         ).with_columns(sec=pl.Series([10, 10, 10, 11, 11, 11]))
-        out = add_ff_buy_and_hold_weights(panel).filter(pl.col("date") == date(2020, 8, 31))
+        out = _return_data(panel).filter(pl.col("date") == date(2020, 8, 31))
         assert dict(out.select("sec", "w").iter_rows()) == pytest.approx({10: 110.0, 11: 40.0})
 
     def test_new_year_restarts_from_june(self):
@@ -1540,7 +1549,7 @@ class TestAddFFBuyAndHoldWeights:
                 ("GBR", 1, date(2020, 8, 31), 0.1, 110.0),
             ]
         ).with_columns(ret_lag_dif=pl.Series([0, lag_dif]))
-        out = add_ff_buy_and_hold_weights(panel)
+        out = _return_data(panel)
         assert out["id"].to_list() == [1, 1]
         assert (out["ret"][1] is not None) is kept
 
@@ -1553,18 +1562,18 @@ class TestAddFFBuyAndHoldWeights:
                 ("USA", 3, date(2020, 7, 31), 0.0, None),
             ]
         )
-        assert add_ff_buy_and_hold_weights(panel)["id"].sort().to_list() == [1, 2, 3]
+        assert _return_data(panel)["id"].sort().to_list() == [1, 2, 3]
 
 
 def _write_market_days(test_paths, excntry: str, days: list[date]) -> None:
-    """market_returns_daily rows, the trading days build_ff_daily_holdings reads."""
+    """market_returns_daily rows, the trading days build_daily_return_data reads."""
     pl.DataFrame({"excntry": [excntry] * len(days), "date": days}).write_parquet(
         test_paths.interim_dir / "market_returns_daily.parquet"
     )
 
 
 class TestBuildFFDailyHoldings:
-    """build_ff_daily_holdings: the monthly holdings on every trading day of their
+    """build_daily_return_data: the monthly holdings on every trading day of their
     country, at the monthly weight grown by the daily returns."""
 
     def test_held_every_trading_day_from_monthly_weight(self, test_paths):
@@ -1597,7 +1606,7 @@ class TestBuildFFDailyHoldings:
                 "w": [100.0, 50.0, 10.0, None],
             }
         )
-        out = build_ff_daily_holdings(test_paths, monthly).sort("id", "date")
+        out = build_daily_return_data(test_paths, monthly).sort("id", "date")
         assert out["id"].to_list() == [1, 1, 1, 2, 2, 2]
         assert out["date"].to_list() == jul * 2
         assert out["ret"].to_list() == pytest.approx([0.1, 0.0, 0.2, -0.5, 0.0, 0.0])
@@ -1629,7 +1638,7 @@ class TestBuildFFDailyHoldings:
                 "w": [100.0, 50.0],
             }
         )
-        out = build_ff_daily_holdings(test_paths, monthly).sort("id", "date")
+        out = build_daily_return_data(test_paths, monthly).sort("id", "date")
         assert out["date"].to_list() == [jul[0], jul[2]] * 2
         assert out["ret"].to_list() == pytest.approx([0.1, 1.5 * 1.2 * 1.1 - 1, 0.0, -0.5])
         assert out["w"].to_list() == pytest.approx([100.0, 110.0, 50.0, 50.0])
@@ -1740,7 +1749,7 @@ _BM_BUCKETS = ["bm_SL", "bm_SM", "bm_SH", "bm_BL", "bm_BM", "bm_BH"]
 
 
 def _leg_frame(rows: list[dict]) -> pl.DataFrame:
-    """Frame of (excntry, id, date, ret, w, bm_port) rows for compute_ff_portfolio_returns."""
+    """Frame of (excntry, id, date, ret, w, bm_port) rows for compute_portfolio_returns."""
     schema = {
         "excntry": pl.Utf8,
         "id": pl.Int64,
@@ -1756,26 +1765,24 @@ def _leg_frame(rows: list[dict]) -> pl.DataFrame:
 
 
 class TestComputeFFPortfolioReturns:
-    """Tests for compute_ff_portfolio_returns() on the B/M sort."""
+    """Tests for compute_portfolio_returns() on the B/M sort."""
 
     def test_vw_return_formula(self, tolerance):
         """VW return = sum(ret*w)/sum(w) per bucket: (0.1*1 + 0.2*3) / 4 = 0.175."""
         frame = _leg_frame([{"id": 1, "ret": 0.1, "w": 1.0}, {"id": 2, "ret": 0.2, "w": 3.0}])
-        result = compute_ff_portfolio_returns(frame, "bm", 1)
+        result = compute_portfolio_returns(frame, "bm", 1)
         np.testing.assert_allclose(result["bm_SH"][0], 0.175, **tolerance.TIGHT)
 
     def test_missing_buckets_filled_with_null(self):
         """Buckets absent from data are filled with null (not dropped)."""
-        result = compute_ff_portfolio_returns(
-            _leg_frame([{"id": 1, "ret": 0.1, "w": 1.0}]), "bm", 1
-        )
+        result = compute_portfolio_returns(_leg_frame([{"id": 1, "ret": 0.1, "w": 1.0}]), "bm", 1)
         for col in _BM_BUCKETS:
             assert col in result.columns
         assert result["bm_SL"][0] is None
 
     def test_us_below_min_stocks_gated(self):
         """The US is gated like every country: a 1-stock bucket is null."""
-        result = compute_ff_portfolio_returns(
+        result = compute_portfolio_returns(
             _leg_frame([{"id": 1, "ret": 0.05, "w": 1.0}]), "bm", FACTOR_MIN_STOCKS_PF
         )
         assert result["bm_SH"][0] is None
@@ -1786,7 +1793,7 @@ class TestComputeFFPortfolioReturns:
             {"excntry": "GBR", "id": i, "ret": 0.1, "w": 1.0}
             for i in range(FACTOR_MIN_STOCKS_PF - 1)
         ]
-        result = compute_ff_portfolio_returns(_leg_frame(rows), "bm", FACTOR_MIN_STOCKS_PF)
+        result = compute_portfolio_returns(_leg_frame(rows), "bm", FACTOR_MIN_STOCKS_PF)
         gbr = result.filter(pl.col("excntry") == "GBR")
         assert len(gbr) > 0
         assert gbr["bm_SH"][0] is None
@@ -1794,7 +1801,7 @@ class TestComputeFFPortfolioReturns:
     def test_classes_of_one_firm_count_once(self):
         """Two classes of firm 1 are one unit: below FACTOR_MIN_STOCKS_PF units, null."""
         rows = [{"id": 1, "ret": 0.1, "w": 1.0}] * FACTOR_MIN_STOCKS_PF
-        result = compute_ff_portfolio_returns(_leg_frame(rows), "bm", FACTOR_MIN_STOCKS_PF)
+        result = compute_portfolio_returns(_leg_frame(rows), "bm", FACTOR_MIN_STOCKS_PF)
         assert result["bm_SH"][0] is None
 
     def test_row_at_min_stocks_not_nulled(self):
@@ -1802,7 +1809,7 @@ class TestComputeFFPortfolioReturns:
         rows = [
             {"excntry": "GBR", "id": i, "ret": 0.1, "w": 1.0} for i in range(FACTOR_MIN_STOCKS_PF)
         ]
-        result = compute_ff_portfolio_returns(_leg_frame(rows), "bm", FACTOR_MIN_STOCKS_PF)
+        result = compute_portfolio_returns(_leg_frame(rows), "bm", FACTOR_MIN_STOCKS_PF)
         gbr = result.filter(pl.col("excntry") == "GBR")
         assert len(gbr) == 1
         assert gbr["bm_SH"][0] is not None
@@ -1811,14 +1818,14 @@ class TestComputeFFPortfolioReturns:
         """Rows with null ret are excluded from VW computation."""
         frame = _leg_frame([{"id": 1, "ret": None, "w": 10.0}, {"id": 2, "ret": 0.1, "w": 1.0}])
         np.testing.assert_allclose(
-            compute_ff_portfolio_returns(frame, "bm", 1)["bm_SH"][0], 0.1, rtol=1e-9
+            compute_portfolio_returns(frame, "bm", 1)["bm_SH"][0], 0.1, rtol=1e-9
         )
 
     def test_zero_w_excluded(self):
         """Rows with w == 0 are excluded from VW computation."""
         frame = _leg_frame([{"id": 1, "ret": 999.0, "w": 0.0}, {"id": 2, "ret": 0.05, "w": 1.0}])
         np.testing.assert_allclose(
-            compute_ff_portfolio_returns(frame, "bm", 1)["bm_SH"][0], 0.05, rtol=1e-9
+            compute_portfolio_returns(frame, "bm", 1)["bm_SH"][0], 0.05, rtol=1e-9
         )
 
     def test_null_port_excluded(self):
@@ -1827,14 +1834,12 @@ class TestComputeFFPortfolioReturns:
             [{"id": 1, "ret": 999.0, "w": 1.0, "bm_port": None}, {"id": 2, "ret": 0.05, "w": 1.0}]
         )
         np.testing.assert_allclose(
-            compute_ff_portfolio_returns(frame, "bm", 1)["bm_SH"][0], 0.05, rtol=1e-9
+            compute_portfolio_returns(frame, "bm", 1)["bm_SH"][0], 0.05, rtol=1e-9
         )
 
     def test_output_schema(self):
         """Output has excntry, date, and all 6 prefixed B/M buckets."""
-        result = compute_ff_portfolio_returns(
-            _leg_frame([{"id": 1, "ret": 0.1, "w": 1.0}]), "bm", 1
-        )
+        result = compute_portfolio_returns(_leg_frame([{"id": 1, "ret": 0.1, "w": 1.0}]), "bm", 1)
         assert result.columns == ["excntry", "date", *_BM_BUCKETS]
 
 

@@ -2,12 +2,12 @@
 Unit tests for the FF fiscal records.
 
 A firm that moves its fiscal-year-end reports two `datadate` in one calendar
-year. select_ff_fiscal_records keeps one JKP record per (gvkey, year), the latest
+year. select_fiscal_records keeps one JKP record per (gvkey, year), the latest
 datadate, which removes the downstream `(id, eom)` fan-out. BE, OP and INV are
 JKP's values at the kept record.
 
 Covers:
-  - select_ff_fiscal_records   (one record per year)
+  - select_fiscal_records   (one record per year)
   - link_accounting_to_securities      (every security -> gvkey through world_msf; US CRSP early links)
   - load_jkp_annual_accounting           (FF OP definition, at_gr1 from achars_world)
 """
@@ -24,12 +24,12 @@ from jkp.data.aux_functions import (
     drop_late_reports,
     link_accounting_to_securities,
     load_jkp_annual_accounting,
-    select_ff_fiscal_records,
+    select_fiscal_records,
 )
 from jkp.data.paths import DataPaths
 
 
-def test_select_ff_fiscal_records_latest_record_per_year():
+def test_select_fiscal_records_latest_record_per_year():
     # A fiscal-year-end change gives two 2019 records; the latest (12-31) is kept.
     # A record with no BE, OP or INV drops before the pick, so 002 keeps its March
     # 2020 record. be is JKP's be_x, null when BE <= 0, so 003 (no BE, OP or INV)
@@ -53,7 +53,7 @@ def test_select_ff_fiscal_records_latest_record_per_year():
         },
         schema_overrides=dict.fromkeys(["be_x", "op", "at_gr1"], pl.Float64),
     )
-    out = select_ff_fiscal_records(jkp_acc)
+    out = select_fiscal_records(jkp_acc)
     assert out.select("gvkey", "year", "be").rows() == [
         ("001", 2018, 1.0),
         ("001", 2019, 3.0),
@@ -177,7 +177,7 @@ def test_ff_link_accounting_record_without_jkp_values_dropped(test_paths):
     )
     _write_achars_world(test_paths.interim_dir / "achars_world.parquet", [])
     _write_us_msf(test_paths, [(10001, date(2020, 6, 30), "001")])
-    comp = select_ff_fiscal_records(load_jkp_annual_accounting(test_paths))
+    comp = select_fiscal_records(load_jkp_annual_accounting(test_paths))
     assert link_accounting_to_securities(test_paths, comp).height == 0
 
 
@@ -421,7 +421,7 @@ def _write_achars_world(path, rows):
     ).write_parquet(path)
 
 
-def test_select_ff_fiscal_records_op_definition(test_paths):
+def test_select_fiscal_records_op_definition(test_paths):
     _write_acc_std_ann(
         test_paths.interim_dir / "acc_std_ann.parquet",
         [
@@ -436,7 +436,7 @@ def test_select_ff_fiscal_records_op_definition(test_paths):
     )
     _write_achars_world(test_paths.interim_dir / "achars_world.parquet", [])
     op = dict(
-        select_ff_fiscal_records(load_jkp_annual_accounting(test_paths))
+        select_fiscal_records(load_jkp_annual_accounting(test_paths))
         .select("gvkey", "op")
         .iter_rows()
     )
