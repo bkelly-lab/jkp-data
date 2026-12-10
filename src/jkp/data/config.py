@@ -253,8 +253,9 @@ ROLLING_DAILY_SPECS: list[tuple[str, int, list[str]]] = [
 # FF factor pipeline (gen_ff_data)
 # ============================================================================
 
-# ISO-3 code for the United States; load_ff_universe uses it to keep the US out of
-# the main-sample branch, which covers the other countries.
+# ISO-3 code for the United States. The factor builders keep only the CRSP rows of US
+# securities (load_factor_universe) and give a US security, from CRSP or not, French's
+# fiscal-record timing (link_accounting_to_securities).
 US_EXCNTRY = "USA"
 
 # Minimums of the factor builders: min firms per (excntry, formation date) for
@@ -267,20 +268,19 @@ FACTOR_MIN_STOCKS_PF = 3
 FF_JUNE_SORTS = ["bm", "op", "inv"]
 
 # UMD signal window, in periods before the holding period t: the signal compounds the
-# returns from t-250 to t-21 (daily, trading days) and t-12 to t-2 (monthly). The daily
-# constants are the offsets of the opening price and the last return; the monthly ones
-# are one less (compute_ff_momentum_signal adds 1).
+# returns from t-250 to t-21 (daily, trading days) and t-12 to t-2 (monthly). Each
+# constant is the offset of the opening price (LOOKBACK) or of the last return (SKIP).
 FF_UMD_DAILY_SKIP = 21
 FF_UMD_DAILY_LOOKBACK = 251
-FF_UMD_MONTHLY_LOOKBACK = 12
-FF_UMD_MONTHLY_SKIP = 1
+FF_UMD_MONTHLY_LOOKBACK = 13
+FF_UMD_MONTHLY_SKIP = 2
 
 # UMD minimum rows a stock needs in its momentum window (monthly t-12..t-2, daily
 # t-250..t-21), instead of a row in every period; a trading halt shows up as missing rows.
 FF_UMD_MIN_MONTHS = 6
 FF_UMD_MIN_DAYS = 115
 
-# US NYSE breakpoint-pool screens of the FF builder (load_ff_universe), chosen to match
+# US NYSE breakpoint-pool screens of the FF builder (load_factor_universe), chosen to match
 # French's NYSE ME breakpoints (ME_Breakpoints.csv); French documents none of them. A class
 # leaves the pool on a date when its NAICS starts with one of FF_US_BP_EXCLUDE_NAICS (5259
 # pooled funds and trusts; 523910 miscellaneous intermediation, most SPACs) or its SIC is in
@@ -330,16 +330,17 @@ HXZ_ROW_START = date(1967, 1, 1)
 # so a quarter ending in month m serves holding months up to m + 7.
 HXZ_US_ROE_MAX_LAG_MONTHS = 7
 
-# Ex-US Roe, from annual and quarterly reports (Stambaugh and Yuan's timing, as the
-# SY builder): a report without an announcement date (announcement_dates; one more
-# than ANNOUNCEMENT_MAX_LAG_MONTHS after the period end counts as none) counts as
-# announced at the end of the FALLBACK-th month after its period end, so it is usable
-# from the month after. A month more than the firm's reporting interval (at most 12
-# months) plus STALE_EXTRA months after the period end has no Roe. Quarterly Roe is
-# multiplied by QTR_SCALE, to the annual scale of the annual reports it is sorted with.
-HXZ_ROW_ROE_FALLBACK_LAG_MONTHS = 3
-HXZ_ROW_ROE_STALE_EXTRA_MONTHS = 3
-HXZ_ROW_ROE_QTR_SCALE = 4
+# Announcement timing of reports (report_windows; Stambaugh and Yuan's timing, used
+# by HXZ's ex-US Roe and the SY builder): a report without a valid announcement date
+# counts as announced at the end of this many months after its period end, so it is
+# usable from the month after.
+REPORT_FALLBACK_MONTHS = 3
+# A report is stale this many months after its period end plus the firm's reporting
+# interval (the months since its previous report, at most 12).
+REPORT_STALE_EXTRA_MONTHS = 3
+# A quarterly ratio of a flow (income) times this is on the annual scale of the annual
+# reports it is sorted with.
+QTR_TO_ANNUAL_SCALE = 4
 
 # Earnings announcement return (abr): the stock's return minus its country's market
 # return over the days from ABR_WINDOW[0] to ABR_WINDOW[1] around the announcement on
@@ -369,6 +370,8 @@ ABR_MAX_AGE_MONTHS = {"QTR": 6, "SAN": 9, "ANN": 15}
 # (December 1925), so it keeps JKP's full history; 1966 reproduces the authors' data,
 # whose CRSP download starts then (the first US IR is June 1971).
 DHS_FIRST_YEAR = 1925
+# Their IR window in the US: a return in each of the 60 calendar months up to the June.
+DHS_IR_MONTHS = 60
 # Their NS breakpoints: the negative issuers split at their median (low issuance at
 # or below it), the positive ones at their 70th percentile (high issuance above it).
 DHS_NS_NEG_BREAKPOINT = 0.50
@@ -488,14 +491,6 @@ DISTRESS_MIN_STOCKS = 10
 DISTRESS_MIN_ADJ_BE = 0.001
 # MB, TLMTA and CASHMTA carry the previous month's value unless the gap is this many months or more.
 DISTRESS_LAG_MAX_GAP_MONTHS = 6
-# Announcement timing of reports (_announcement_windows, as Stambaugh and Yuan and HXZ's Roe):
-# a report without a valid announcement date counts as announced at the end of this many
-# months after its period end.
-REPORT_FALLBACK_MONTHS = 3
-# A report is stale this many months after its period end plus the firm's reporting interval
-# (at most 12 months).
-REPORT_STALE_EXTRA_MONTHS = 3
-
 # Stambaugh and Yuan (2017) mispricing factors (gen_sy_data). Each constant says whether
 # SY set it or it is our choice; documentation/sy_factors.md gives the rules.
 # The 11 anomalies, in SY's order.
@@ -531,7 +526,7 @@ SY_START_FACTOR = date(1963, 1, 1)
 SY_US_MIN_PRC = 5.0
 SY_EXUS_EXCLUDED_SIZE_GRP = "nano"
 # Ex US, the size median is taken over these size groups at the end of the previous
-# month, as the Fama-French breakpoint pool outside the US (load_ff_universe bp_pool).
+# month, as the Fama-French breakpoint pool outside the US (load_factor_universe bp_pool).
 SY_EXUS_SIZE_POOL_GRPS = ["small", "large", "mega"]
 # SY: an annual report sorts months SY_LAG_M + 1 to SY_LAG_M + 12 after its period end.
 SY_LAG_M = 4

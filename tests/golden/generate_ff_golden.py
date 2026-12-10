@@ -16,7 +16,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from jkp.data.aux_functions import announcement_dates, gen_ff_data
+from jkp.data.aux_functions import build_announcement_dates, gen_ff_data
 from jkp.data.paths import DataPaths
 from tests.golden._golden_helpers import (
     stage_synthetic_slices,
@@ -39,7 +39,7 @@ def regenerate(out_dir: Path) -> None:
         slices_dir = Path(tmp) / "synthetic_wrds"
         write_synthetic_wrds(slices_dir)
         stage_synthetic_slices(paths, slices_dir)
-        announcement_dates(paths)
+        build_announcement_dates(paths)
         gen_ff_data(
             paths,
             monthly_factors_path=paths.interim_dir / "ff_factors_monthly.parquet",

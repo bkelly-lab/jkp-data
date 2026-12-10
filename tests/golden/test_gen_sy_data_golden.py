@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from jkp.data.aux_functions import announcement_dates, chs_distress, gen_sy_data
+from jkp.data.aux_functions import build_announcement_dates, chs_distress, gen_sy_data
 from jkp.data.paths import DataPaths
 from tests.golden._golden_helpers import (
     regen_or_compare,
@@ -37,7 +37,7 @@ def test_gen_sy_data_golden(
     test_paths: DataPaths, synthetic_wrds_dir: Path, request: pytest.FixtureRequest
 ) -> None:
     stage_synthetic_slices(test_paths, synthetic_wrds_dir)
-    announcement_dates(test_paths)
+    build_announcement_dates(test_paths)
     chs_distress(test_paths)
     gen_sy_data(test_paths, *(test_paths.interim_dir / name for name in OUTPUTS))
 
