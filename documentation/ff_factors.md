@@ -18,9 +18,10 @@ code follows and where they differ from Fama and French.
 ## Structure
 
 One code path serves every country. The functions appear in build order in
-aux_functions.py: the firm panel and its weights, the annual characteristics,
-the breakpoints, the portfolio assignments, the momentum signal and the factor
-returns, then `gen_ff_data`. The universe and weight rules that differ between the US and other
+aux_functions.py, the order `gen_ff_data` runs them: the universe and the firm
+panel, the annual characteristics, the breakpoints and portfolio assignments (the
+June sorts, then the momentum signal and sort), the return data with its weights,
+and the factor returns, then `gen_ff_data`. The universe and weight rules that differ between the US and other
 countries are row columns set in `load_factor_universe`; the CRSP-only rules (the
 early-link rule in `link_accounting_to_securities`, the DFF BE and the permco unit in
 `compute_ff_annual_characteristics`) sit in those functions. Each

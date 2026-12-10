@@ -10267,161 +10267,6 @@ def build_ff_firm_panel(paths: DataPaths, freq: Literal["monthly", "daily"]) -> 
     )
 
 
-def build_ff_return_data(paths: DataPaths) -> pl.DataFrame:
-    """
-    Description:
-        The monthly rows the June portfolios hold, with FF value weights (the daily
-        rows are these holdings, build_daily_return_data); the same rule in
-        every country. The holding is the security: a US firm's classes are held
-        separately, so the firm's weight is the sum of its classes' and a class that
-        leaves takes its value with it (compute_ff_june_exits). A return spanning a gap (ret_lag_dif over one month) is nulled, not row-dropped, so the row's ME still
-        serves formation and the weight lags. Fama and French hold each portfolio from
-        July to June, so a stock's weight is its ME at the end of June grown by its
-        total return since then (buy-and-hold): share issues, buybacks and share-count
-        errors during the year don't move it.
-    Steps:
-        1) Monthly universe rows (load_factor_universe); null the gap-spanning returns.
-           A row without ME stays: weights use ME at t-1 and June, never ME at t.
-        2) Portfolio year: July to June of the row's date. me_base: ME on the holding's
-           row before the year's first row, the end of June when it has a June row.
-        3) w = me_base x the year's cumulative (1 + ret) up to t-1, a null ret
-           compounding as 0; null unless ME at t-1 is positive.
-        4) Listing gap: w is null when the previous row is not the previous period
-           (_add_ff_contiguous).
-    Output:
-        Eager [excntry, id, sec, date, ret, w].
-    """
-    k = ["excntry", "id", "sec"]
-    yp = [*k, "period"]
-    return (
-        load_factor_universe(paths, "monthly")
-        .with_columns(
-            ret=pl.when(pl.col("ret_lag_dif") <= _max_return_gap("monthly")).then(pl.col("ret"))
-        )
-        .sort([*k, "date"])
-        .pipe(_add_ff_contiguous, "monthly", k)
-        .with_columns(
-            period=july_june_year(),
-            lag_me=pl.col("me").shift(1).over(k),
-        )
-        .with_columns(
-            me_base=pl.col("lag_me").first().over(yp),
-            cum=(1.0 + pl.col("ret").fill_null(0.0)).cum_prod().over(yp),
-        )
-        .select(
-            *k,
-            "date",
-            "ret",
-            w=pl.when(pl.col("contiguous") & (pl.col("lag_me") > 0)).then(
-                pl.col("me_base") * pl.col("cum").shift(1).over(yp).fill_null(1.0)
-            ),
-        )
-        .collect()
-    )
-
-
-def build_daily_return_data(
-    paths: DataPaths,
-    monthly_return_data: pl.DataFrame,
-    weight: pl.Expr,
-    label_cols: tuple[str, ...] = (),
-) -> pl.DataFrame:
-    """
-    Description:
-        The daily rows of monthly holdings: a holding with a monthly return and
-        weight is held on every trading day of its country that month, with the
-        caller's labels (label_cols of monthly_return_data, e.g. portfolios) on each
-        day. Its daily weight is `weight`, evaluated per holding and month in date
-        order over w_month (the monthly weight), ret (the day's return, 0 when
-        missing) and me (the security's last world_dsf ME that day, null without
-        one). For example:
-        - grown (Fama-French): pl.col("w_month") * (1.0 + pl.col("ret")).cum_prod()
-          .shift(1).fill_null(1.0), the monthly weight grown by the daily returns
-          since the start of the month, so the daily portfolio returns compound to
-          the monthly ones;
-        - previous day's ME (Hou, Xue and Zhang): pl.when(pl.col("me") > 0)
-          .then(pl.col("me")).forward_fill().shift(1).fill_null(pl.col("w_month"));
-        - the monthly weight on every day (Stambaugh and Yuan): pl.col("w_month").
-        The returns are the security's world_dsf rows, whatever its daily
-        flags: the monthly holdings already decide what is held, and a US class kept
-        on its previous month's flags (in_sample_at_period_start_or_end) earns its
-        returns to month end.
-        The trading days are JKP's daily market-return dates
-        (market_returns, drop_non_trading_days), so the factors share the market
-        factor's calendar. A return on another date compounds into the month's next
-        trading day, or its last when none follows, so no return is lost. A day
-        without a return earns 0: a stock that stops trading mid-month is held at
-        its last price to month end, as its monthly return is, and a return spanning
-        days without a row is kept whole.
-    Steps:
-        1) The monthly rows with a return and a positive weight; world_dsf rows of
-           those securities in those months.
-        2) Map each of their dates to a trading day of its country and month: the
-           date itself or the next one, else the month's last.
-        3) Daily returns compounded per security and trading day.
-        4) The held rows on each trading day of their month, with that return (0
-           when missing) and ME.
-        5) w = weight per holding and month, in date order.
-    Output:
-        Eager [excntry, id, sec, date, ret, w, *label_cols].
-    """
-    k = ["excntry", "id", "sec"]
-    month = pl.col("date").dt.month_end()
-    days = pl.scan_parquet(paths.interim_dir / "market_returns_daily.parquet").select(
-        "excntry", "date", eom=month
-    )
-    held = (
-        monthly_return_data.lazy()
-        .filter(pl.col("ret").is_not_null() & (pl.col("w") > 0))
-        .select(*k, *label_cols, eom="date", w_month="w")
-    )
-    daily = (
-        pl.scan_parquet(paths.interim_dir / "world_dsf.parquet")
-        .select("excntry", "date", "ret", "me", sec=pl.col("id").cast(pl.Int64), eom=month)
-        .join(held.select("excntry", "sec", "eom"), on=["excntry", "sec", "eom"], how="semi")
-        .drop("eom")
-    )
-    trading_day = (
-        daily.select("excntry", "date")
-        .unique()
-        .with_columns(eom=month)
-        .sort("date")
-        .join_asof(
-            days.select("excntry", "eom", trading_date="date").sort("trading_date"),
-            left_on="date",
-            right_on="trading_date",
-            by=["excntry", "eom"],
-            strategy="forward",
-        )
-        .join(
-            days.group_by("excntry", "eom").agg(last=pl.col("date").max()),
-            on=["excntry", "eom"],
-        )
-        .select("excntry", "date", trading_date=pl.coalesce("trading_date", "last"))
-    )
-    rets = (
-        daily.join(trading_day, on=["excntry", "date"])
-        .group_by("excntry", "sec", date="trading_date")
-        .agg(
-            ret=(1.0 + pl.col("ret").fill_null(0.0)).product() - 1.0,
-            me=pl.col("me").sort_by("date").drop_nulls().last(),
-        )
-    )
-    return (
-        held.join(days, on=["excntry", "eom"])
-        .join(rets, on=["excntry", "sec", "date"], how="left")
-        .with_columns(ret=pl.col("ret").fill_null(0.0))
-        .select(
-            *k,
-            "date",
-            "ret",
-            weight.over([*k, "eom"], order_by="date").alias("w"),
-            *label_cols,
-        )
-        .collect()
-    )
-
-
 def load_jkp_annual_accounting(paths: DataPaths) -> pl.DataFrame:
     """
     Description:
@@ -11204,6 +11049,197 @@ def assign_ff_momentum_portfolios(
     return assign_ff_portfolios(momentum_data, momentum_breakpoints, ["mom"])
 
 
+def build_ff_return_data(paths: DataPaths) -> pl.DataFrame:
+    """
+    Description:
+        The monthly rows the June portfolios hold, with FF value weights (the daily
+        rows are these holdings, build_daily_return_data); the same rule in
+        every country. The holding is the security: a US firm's classes are held
+        separately, so the firm's weight is the sum of its classes' and a class that
+        leaves takes its value with it (compute_ff_june_exits). A return spanning a gap (ret_lag_dif over one month) is nulled, not row-dropped, so the row's ME still
+        serves formation and the weight lags. Fama and French hold each portfolio from
+        July to June, so a stock's weight is its ME at the end of June grown by its
+        total return since then (buy-and-hold): share issues, buybacks and share-count
+        errors during the year don't move it.
+    Steps:
+        1) Monthly universe rows (load_factor_universe); null the gap-spanning returns.
+           A row without ME stays: weights use ME at t-1 and June, never ME at t.
+        2) Portfolio year: July to June of the row's date. me_base: ME on the holding's
+           row before the year's first row, the end of June when it has a June row.
+        3) w = me_base x the year's cumulative (1 + ret) up to t-1, a null ret
+           compounding as 0; null unless ME at t-1 is positive.
+        4) Listing gap: w is null when the previous row is not the previous period
+           (_add_ff_contiguous).
+    Output:
+        Eager [excntry, id, sec, date, ret, w].
+    """
+    k = ["excntry", "id", "sec"]
+    yp = [*k, "period"]
+    return (
+        load_factor_universe(paths, "monthly")
+        .with_columns(
+            ret=pl.when(pl.col("ret_lag_dif") <= _max_return_gap("monthly")).then(pl.col("ret"))
+        )
+        .sort([*k, "date"])
+        .pipe(_add_ff_contiguous, "monthly", k)
+        .with_columns(
+            period=july_june_year(),
+            lag_me=pl.col("me").shift(1).over(k),
+        )
+        .with_columns(
+            me_base=pl.col("lag_me").first().over(yp),
+            cum=(1.0 + pl.col("ret").fill_null(0.0)).cum_prod().over(yp),
+        )
+        .select(
+            *k,
+            "date",
+            "ret",
+            w=pl.when(pl.col("contiguous") & (pl.col("lag_me") > 0)).then(
+                pl.col("me_base") * pl.col("cum").shift(1).over(yp).fill_null(1.0)
+            ),
+        )
+        .collect()
+    )
+
+
+def build_daily_return_data(
+    paths: DataPaths,
+    monthly_return_data: pl.DataFrame,
+    weight: pl.Expr,
+    label_cols: tuple[str, ...] = (),
+) -> pl.DataFrame:
+    """
+    Description:
+        The daily rows of monthly holdings: a holding with a monthly return and
+        weight is held on every trading day of its country that month, with the
+        caller's labels (label_cols of monthly_return_data, e.g. portfolios) on each
+        day. Its daily weight is `weight`, evaluated per holding and month in date
+        order over w_month (the monthly weight), ret (the day's return, 0 when
+        missing) and me (the security's last world_dsf ME that day, null without
+        one). For example:
+        - grown (Fama-French): pl.col("w_month") * (1.0 + pl.col("ret")).cum_prod()
+          .shift(1).fill_null(1.0), the monthly weight grown by the daily returns
+          since the start of the month, so the daily portfolio returns compound to
+          the monthly ones;
+        - previous day's ME (Hou, Xue and Zhang): pl.when(pl.col("me") > 0)
+          .then(pl.col("me")).forward_fill().shift(1).fill_null(pl.col("w_month"));
+        - the monthly weight on every day (Stambaugh and Yuan): pl.col("w_month").
+        The returns are the security's world_dsf rows, whatever its daily
+        flags: the monthly holdings already decide what is held, and a US class kept
+        on its previous month's flags (in_sample_at_period_start_or_end) earns its
+        returns to month end.
+        The trading days are JKP's daily market-return dates
+        (market_returns, drop_non_trading_days), so the factors share the market
+        factor's calendar. A return on another date compounds into the month's next
+        trading day, or its last when none follows, so no return is lost. A day
+        without a return earns 0: a stock that stops trading mid-month is held at
+        its last price to month end, as its monthly return is, and a return spanning
+        days without a row is kept whole.
+    Steps:
+        1) The monthly rows with a return and a positive weight; world_dsf rows of
+           those securities in those months.
+        2) Map each of their dates to a trading day of its country and month: the
+           date itself or the next one, else the month's last.
+        3) Daily returns compounded per security and trading day.
+        4) The held rows on each trading day of their month, with that return (0
+           when missing) and ME.
+        5) w = weight per holding and month, in date order.
+    Output:
+        Eager [excntry, id, sec, date, ret, w, *label_cols].
+    """
+    k = ["excntry", "id", "sec"]
+    month = pl.col("date").dt.month_end()
+    days = pl.scan_parquet(paths.interim_dir / "market_returns_daily.parquet").select(
+        "excntry", "date", eom=month
+    )
+    held = (
+        monthly_return_data.lazy()
+        .filter(pl.col("ret").is_not_null() & (pl.col("w") > 0))
+        .select(*k, *label_cols, eom="date", w_month="w")
+    )
+    daily = (
+        pl.scan_parquet(paths.interim_dir / "world_dsf.parquet")
+        .select("excntry", "date", "ret", "me", sec=pl.col("id").cast(pl.Int64), eom=month)
+        .join(held.select("excntry", "sec", "eom"), on=["excntry", "sec", "eom"], how="semi")
+        .drop("eom")
+    )
+    trading_day = (
+        daily.select("excntry", "date")
+        .unique()
+        .with_columns(eom=month)
+        .sort("date")
+        .join_asof(
+            days.select("excntry", "eom", trading_date="date").sort("trading_date"),
+            left_on="date",
+            right_on="trading_date",
+            by=["excntry", "eom"],
+            strategy="forward",
+        )
+        .join(
+            days.group_by("excntry", "eom").agg(last=pl.col("date").max()),
+            on=["excntry", "eom"],
+        )
+        .select("excntry", "date", trading_date=pl.coalesce("trading_date", "last"))
+    )
+    rets = (
+        daily.join(trading_day, on=["excntry", "date"])
+        .group_by("excntry", "sec", date="trading_date")
+        .agg(
+            ret=(1.0 + pl.col("ret").fill_null(0.0)).product() - 1.0,
+            me=pl.col("me").sort_by("date").drop_nulls().last(),
+        )
+    )
+    return (
+        held.join(days, on=["excntry", "eom"])
+        .join(rets, on=["excntry", "sec", "date"], how="left")
+        .with_columns(ret=pl.col("ret").fill_null(0.0))
+        .select(
+            *k,
+            "date",
+            "ret",
+            weight.over([*k, "eom"], order_by="date").alias("w"),
+            *label_cols,
+        )
+        .collect()
+    )
+
+
+def compute_ff_june_exits(monthly_return_data: pl.DataFrame) -> pl.DataFrame:
+    """
+    Description:
+        The month each holding (a US share class, a security elsewhere) leaves its
+        June portfolios: the first month from July in which it earns no monthly
+        return, because it has no row, a null return, or no weight. It stays out
+        until the next June, in the monthly and daily portfolios; a US firm keeps
+        its other classes. A month in which the whole country has no data is not a
+        missing month.
+    Steps:
+        1) Per holding, the first missing month of each flagged row: its own month for a
+           null ret or w, the month after the previous row when the previous row is
+           not the previous month (_add_ff_contiguous).
+        2) exit_eom per holding and July-June year of that month: the earliest. A
+           holding held from June has a June row, so its gaps start in July or later.
+    Output:
+        Eager [excntry, id, sec, port_year, exit_eom].
+    """
+    k = ["excntry", "id", "sec"]
+    missed = ~pl.col("contiguous").fill_null(True)
+    return (
+        monthly_return_data.lazy()
+        .sort([*k, "date"])
+        .pipe(_add_ff_contiguous, "monthly", k)
+        .with_columns(
+            exit_eom=pl.when(missed)
+            .then(pl.col("date").shift(1).over(k).dt.offset_by("1mo").dt.month_end())
+            .otherwise(pl.col("date"))
+        )
+        .filter(missed | pl.col("ret").is_null() | pl.col("w").is_null())
+        .group_by(*k, port_year=july_june_year("exit_eom"))
+        .agg(pl.col("exit_eom").min())
+        .collect()
+    )
+
+
 def compute_portfolio_returns(
     frame: pl.DataFrame, sort: str, buckets: list[str], min_stocks_pf: int
 ) -> pl.DataFrame:
@@ -11253,42 +11289,6 @@ def _long_short_spread(
     long_mean = pl.mean_horizontal(*[f"{sort}_{b}" for b in long], ignore_nulls=ignore_nulls)
     short_mean = pl.mean_horizontal(*[f"{sort}_{b}" for b in short], ignore_nulls=ignore_nulls)
     return long_mean - short_mean
-
-
-def compute_ff_june_exits(monthly_return_data: pl.DataFrame) -> pl.DataFrame:
-    """
-    Description:
-        The month each holding (a US share class, a security elsewhere) leaves its
-        June portfolios: the first month from July in which it earns no monthly
-        return, because it has no row, a null return, or no weight. It stays out
-        until the next June, in the monthly and daily portfolios; a US firm keeps
-        its other classes. A month in which the whole country has no data is not a
-        missing month.
-    Steps:
-        1) Per holding, the first missing month of each flagged row: its own month for a
-           null ret or w, the month after the previous row when the previous row is
-           not the previous month (_add_ff_contiguous).
-        2) exit_eom per holding and July-June year of that month: the earliest. A
-           holding held from June has a June row, so its gaps start in July or later.
-    Output:
-        Eager [excntry, id, sec, port_year, exit_eom].
-    """
-    k = ["excntry", "id", "sec"]
-    missed = ~pl.col("contiguous").fill_null(True)
-    return (
-        monthly_return_data.lazy()
-        .sort([*k, "date"])
-        .pipe(_add_ff_contiguous, "monthly", k)
-        .with_columns(
-            exit_eom=pl.when(missed)
-            .then(pl.col("date").shift(1).over(k).dt.offset_by("1mo").dt.month_end())
-            .otherwise(pl.col("date"))
-        )
-        .filter(missed | pl.col("ret").is_null() | pl.col("w").is_null())
-        .group_by(*k, port_year=july_june_year("exit_eom"))
-        .agg(pl.col("exit_eom").min())
-        .collect()
-    )
 
 
 def compute_ff_factor_returns(
