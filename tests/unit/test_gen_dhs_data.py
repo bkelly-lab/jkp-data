@@ -203,7 +203,8 @@ def _write_issuance_inputs(
     for global_gvkeys, else North America; msf, the (id, gvkey, eom) of US CRSP rows
     that only link a report; world_data_prelim rows giving id, gvkey, eom and what
     differs from a US CRSP row with a return, written over the msf rows of the same
-    (id, eom); announcement_dates (gvkey, datadate, rdq)."""
+    (id, eom), and the same rows as world_msf; announcement_dates (gvkey, datadate,
+    rdq)."""
     pl.DataFrame(
         list(announcements),
         schema={"gvkey": pl.Utf8, "datadate": pl.Date, "rdq": pl.Date},
@@ -223,12 +224,16 @@ def _write_issuance_inputs(
                 "eqnpo_60m": None}  # fmt: skip
     rows = {(i, eom): {"id": i, "gvkey": g, "eom": eom} for i, g, eom in msf}
     rows |= {(r["id"], r["eom"]): r for r in prelim}
-    pl.DataFrame(
+    security_months = pl.DataFrame(
         [defaults | r for r in rows.values()],
         schema={"id": pl.Int64, "gvkey": pl.Utf8, "eom": pl.Date, "excntry": pl.Utf8,
                 "source_crsp": pl.Int64, "ret": pl.Float64, "ret_lag_dif": pl.Int64,
                 "eqnpo_60m": pl.Float64},
-    ).write_parquet(test_paths.interim_dir / "world_data_prelim.parquet")  # fmt: skip
+    )  # fmt: skip
+    # the reports link through world_msf (load_security_gvkeys), the signals read
+    # world_data_prelim; both hold the same security-months
+    security_months.write_parquet(test_paths.interim_dir / "world_data_prelim.parquet")
+    security_months.write_parquet(test_paths.interim_dir / "world_msf.parquet")
 
 
 def _months(first: date, last: date) -> list[date]:
