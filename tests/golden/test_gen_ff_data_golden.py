@@ -19,7 +19,11 @@ from pathlib import Path
 
 import pytest
 
-from jkp.data.aux_functions import build_announcement_dates, gen_ff_data
+from jkp.data.aux_functions import (
+    build_announcement_dates,
+    build_trading_day_returns,
+    gen_ff_data,
+)
 from jkp.data.paths import DataPaths
 from tests.golden._golden_helpers import (
     regen_or_compare,
@@ -40,6 +44,7 @@ def test_gen_ff_data_golden(
 ) -> None:
     stage_synthetic_slices(test_paths, synthetic_wrds_dir)
     build_announcement_dates(test_paths)
+    build_trading_day_returns(test_paths)
     gen_ff_data(
         test_paths,
         monthly_factors_path=test_paths.interim_dir / "ff_factors_monthly.parquet",

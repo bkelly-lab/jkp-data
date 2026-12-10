@@ -113,6 +113,7 @@ from .config import (
     SY_SIZE_Q,
     SY_START_FACTOR,
     SY_US_MIN_PRC,
+    TRADING_DAYS_DUCKDB_MEMORY_LIMIT,
     US_EXCNTRY,
 )
 from .output_writer import write_dataframe
@@ -11609,6 +11610,67 @@ def build_ff_return_data(paths: DataPaths) -> pl.DataFrame:
     )
 
 
+@measure_time
+def build_trading_day_returns(paths: DataPaths) -> None:
+    """
+    Description:
+        Every world_dsf security's returns on its country's trading days, the table
+        the factor builders' daily holdings read (build_daily_return_data). The
+        trading days are JKP's daily market-return dates (market_returns,
+        drop_non_trading_days), so the factors share the market factor's calendar.
+        A return on another date compounds into the month's next trading day, or its
+        last when none follows, so no return is lost and none leaves its month.
+        DuckDB rather than Polars: nearly every (security, trading day) group has one
+        row, and Polars' hash group_by over the ~486M groups needs ~240 GiB, DuckDB's
+        ~70 GiB.
+    Steps:
+        1) Map each world_dsf date to a trading day of its country and month: the
+           date itself or the next one (ASOF join), else the month's last. Dates in a
+           month without trading days are dropped.
+        2) Per security and trading day: the compounded return (a null return as 0)
+           and the ME of the latest date with a non-null ME.
+    Output:
+        interim/world_dsf_trading_days.parquet: [excntry, sec, date, ret, me]; sec is
+        the world_dsf id.
+    """
+    days = (paths.interim_dir / "market_returns_daily.parquet").as_posix()
+    dsf = (paths.interim_dir / "world_dsf.parquet").as_posix()
+    out = (paths.interim_dir / "world_dsf_trading_days.parquet").as_posix()
+    with _duckdb_connect(paths) as con:
+        con.execute(f"SET memory_limit = '{TRADING_DAYS_DUCKDB_MEMORY_LIMIT}'")
+        con.execute(f"""
+        COPY (
+            WITH days AS (
+                SELECT excntry, date, last_day(date) AS eom FROM read_parquet('{days}')
+            ),
+            month_last AS (
+                SELECT excntry, eom, max(date) AS last_date FROM days GROUP BY excntry, eom
+            ),
+            dsf AS (
+                SELECT excntry, CAST(id AS BIGINT) AS sec, date, ret, me
+                FROM read_parquet('{dsf}')
+            ),
+            dates AS (SELECT DISTINCT excntry, date, last_day(date) AS eom FROM dsf),
+            trading_day AS (
+                SELECT d.excntry, d.date, coalesce(n.date, l.last_date) AS trading_date
+                FROM dates AS d
+                ASOF LEFT JOIN days AS n
+                    ON d.excntry = n.excntry AND d.eom = n.eom AND d.date <= n.date
+                JOIN month_last AS l ON d.excntry = l.excntry AND d.eom = l.eom
+            )
+            SELECT
+                s.excntry,
+                s.sec,
+                t.trading_date AS date,
+                product(1 + coalesce(s.ret, 0)) - 1 AS ret,
+                arg_max(s.me, s.date) FILTER (WHERE s.me IS NOT NULL) AS me
+            FROM dsf AS s
+            JOIN trading_day AS t ON s.excntry = t.excntry AND s.date = t.date
+            GROUP BY s.excntry, s.sec, t.trading_date
+        ) TO '{out}' (FORMAT PARQUET)
+        """)
+
+
 def build_daily_return_data(
     paths: DataPaths,
     monthly_return_data: pl.DataFrame,
@@ -11631,26 +11693,18 @@ def build_daily_return_data(
         - previous day's ME (Hou, Xue and Zhang): pl.when(pl.col("me") > 0)
           .then(pl.col("me")).forward_fill().shift(1).fill_null(pl.col("w_month"));
         - the monthly weight on every day (Stambaugh and Yuan): pl.col("w_month").
-        The returns are the security's world_dsf rows, whatever its daily
-        flags: the monthly holdings already decide what is held, and a US class kept
-        on its previous month's flags (in_sample_at_period_start_or_end) earns its
-        returns to month end.
-        The trading days are JKP's daily market-return dates
-        (market_returns, drop_non_trading_days), so the factors share the market
-        factor's calendar. A return on another date compounds into the month's next
-        trading day, or its last when none follows, so no return is lost. A day
-        without a return earns 0: a stock that stops trading mid-month is held at
-        its last price to month end, as its monthly return is, and a return spanning
-        days without a row is kept whole.
+        The returns are the security's world_dsf returns on its country's trading
+        days (build_trading_day_returns), whatever its daily flags: the monthly
+        holdings already decide what is held, and a US class kept on its previous
+        month's flags (in_sample_at_period_start_or_end) earns its returns to month
+        end. A day without a return earns 0: a stock that stops trading mid-month is
+        held at its last price to month end, as its monthly return is, and a return
+        spanning days without a row is kept whole.
     Steps:
-        1) The monthly rows with a return and a positive weight; world_dsf rows of
-           those securities in those months.
-        2) Map each of their dates to a trading day of its country and month: the
-           date itself or the next one, else the month's last.
-        3) Daily returns compounded per security and trading day.
-        4) The held rows on each trading day of their month, with that return (0
-           when missing) and ME.
-        5) w = weight per holding and month, in date order.
+        1) The monthly rows with a return and a positive weight.
+        2) The held rows on each trading day of their month, with the security's
+           return that day (build_trading_day_returns; 0 when missing) and ME.
+        3) w = weight per holding and month, in date order.
     Output:
         Eager [excntry, id, sec, date, ret, w, *label_cols].
     """
@@ -11664,38 +11718,7 @@ def build_daily_return_data(
         .filter(pl.col("ret").is_not_null() & (pl.col("w") > 0))
         .select(*holding, *label_cols, eom="date", w_month="w")
     )
-    daily = (
-        pl.scan_parquet(paths.interim_dir / "world_dsf.parquet")
-        .select("excntry", "date", "ret", "me", sec=pl.col("id").cast(pl.Int64), eom=month)
-        .join(held.select("excntry", "sec", "eom"), on=["excntry", "sec", "eom"], how="semi")
-        .drop("eom")
-    )
-    trading_day = (
-        daily.select("excntry", "date")
-        .unique()
-        .with_columns(eom=month)
-        .sort("date")
-        .join_asof(
-            days.select("excntry", "eom", trading_date="date").sort("trading_date"),
-            left_on="date",
-            right_on="trading_date",
-            by=["excntry", "eom"],
-            strategy="forward",
-        )
-        .join(
-            days.group_by("excntry", "eom").agg(last=pl.col("date").max()),
-            on=["excntry", "eom"],
-        )
-        .select("excntry", "date", trading_date=pl.coalesce("trading_date", "last"))
-    )
-    rets = (
-        daily.join(trading_day, on=["excntry", "date"])
-        .group_by("excntry", "sec", date="trading_date")
-        .agg(
-            ret=(1.0 + pl.col("ret").fill_null(0.0)).product() - 1.0,
-            me=pl.col("me").sort_by("date").drop_nulls().last(),
-        )
-    )
+    rets = pl.scan_parquet(paths.interim_dir / "world_dsf_trading_days.parquet")
     return (
         held.join(days, on=["excntry", "eom"])
         .join(rets, on=["excntry", "sec", "date"], how="left")
