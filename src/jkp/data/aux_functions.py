@@ -12710,18 +12710,19 @@ def build_dhs_panel(paths: DataPaths, first_year: int = DHS_FIRST_YEAR) -> pl.Da
         1) load_factor_universe; id = the security (sec); a return spanning a gap
            (ret_lag_dif over one month) is null.
         2) Keep rows with a return and ME > 0; null ME where last_day_prc is false.
-        3) is_fin from JKP's world_msf (is_financial); is_fin_june, FIN's financial
+        3) is_fin from JKP's world_msf (is_financial); fin_june, FIN's financial
            screen at formation: is_fin of the stock's last world_msf month up to the
            June that starts the July-June year, else the month's.
-        4) me_lag1, the weight, and is_fin_lag1, PEAD's financial screen at
+        4) me_lag1, the weight, and fin_lag1, PEAD's financial screen at
            formation: ME and is_fin of the stock's previous kept row when that row is
            the previous calendar month, else null.
     Output:
-        Eager [excntry, id, date, ret, me, me_lag1, bp_pool, is_fin, is_fin_lag1,
-        is_fin_june].
+        Eager [excntry, id, date, ret, me, me_lag1, bp_pool, is_fin, fin_lag1,
+        fin_june].
     """
     previous_month = pl.col("date").dt.offset_by("-1mo").dt.month_end()
-    industry = pl.scan_parquet(paths.interim_dir / "world_msf.parquet").select(
+    lag_ok = pl.col("date").shift(1).over("id", order_by="date") == previous_month
+    industry_codes = pl.scan_parquet(paths.interim_dir / "world_msf.parquet").select(
         pl.col("id").cast(pl.Int64), "excntry", "sic", "naics", "gics", "eom"
     )
     return (
@@ -12742,27 +12743,25 @@ def build_dhs_panel(paths: DataPaths, first_year: int = DHS_FIRST_YEAR) -> pl.Da
         )
         .with_columns(me=pl.when("last_day_prc").then(pl.col("me")))
         .join(
-            industry.select("id", "sic", "naics", "gics", date="eom"),
+            industry_codes.select("id", "sic", "naics", "gics", date="eom"),
             on=["id", "date"],
             how="left",
         )
-        .with_columns(is_fin=is_financial(), formed=pl.date(july_june_year(), 6, 30))
+        .with_columns(is_fin=is_financial(), june_formation=pl.date(july_june_year(), 6, 30))
         # FIN's screen at formation: the stock's last world_msf month up to the June
-        .sort("formed")
+        .sort("june_formation")
         .join_asof(
-            industry.select("id", formed="eom", is_fin_june=is_financial()).sort("formed"),
-            on="formed",
+            industry_codes.select("id", june_formation="eom", fin_june=is_financial()).sort(
+                "june_formation"
+            ),
+            on="june_formation",
             by="id",
         )
-        .with_columns(is_fin_june=pl.coalesce("is_fin_june", "is_fin"))
+        .with_columns(fin_june=pl.coalesce("fin_june", "is_fin"))
         .sort("id", "date")
         .with_columns(
-            **{
-                f"{c}_lag1": pl.when(
-                    pl.col("date").shift(1).over("id", order_by="date") == previous_month
-                ).then(pl.col(c).shift(1).over("id", order_by="date"))
-                for c in ("me", "is_fin")
-            }
+            me_lag1=pl.when(lag_ok).then(pl.col("me").shift(1).over("id", order_by="date")),
+            fin_lag1=pl.when(lag_ok).then(pl.col("is_fin").shift(1).over("id", order_by="date")),
         )
         .select(
             "excntry",
@@ -12773,8 +12772,8 @@ def build_dhs_panel(paths: DataPaths, first_year: int = DHS_FIRST_YEAR) -> pl.Da
             "me_lag1",
             "bp_pool",
             "is_fin",
-            "is_fin_lag1",
-            "is_fin_june",
+            "fin_lag1",
+            "fin_june",
         )
         .collect()
     )
@@ -13005,96 +13004,63 @@ def compute_dhs_pead_signal(paths: DataPaths) -> pl.DataFrame:
         Eager [id, date, abr], date the holding month.
     """
     return pl.read_parquet(paths.interim_dir / "announcement_return.parquet").select(
-        pl.col("id").cast(pl.Int64),
-        pl.col("eom").dt.offset_by("1mo").dt.month_end().alias("date"),
-        "abr",
-    )
-
-
-def _dhs_size(me: str) -> pl.Expr:
-    """The authors' size split against sizemedn: B above it, S at or below it,
-    null (not sorted) without ME or without a median."""
-    return (
-        pl.when(pl.col("sizemedn").is_null() | pl.col(me).is_null())
-        .then(None)
-        .when(pl.col(me) > pl.col("sizemedn"))
-        .then(pl.lit("B"))
-        .otherwise(pl.lit("S"))
+        id=pl.col("id").cast(pl.Int64),
+        date=pl.col("eom").dt.offset_by("1mo").dt.month_end(),
+        abr="abr",
     )
 
 
 def assign_dhs_fin_portfolios(
-    panel: pl.DataFrame,
-    issuance: pl.DataFrame,
+    monthly_panel: pl.DataFrame,
+    issuance_characteristics: pl.DataFrame,
     size_medians: pl.DataFrame,
     min_stocks_bp: int = FACTOR_MIN_STOCKS_BP,
 ) -> pl.DataFrame:
     """
     Description:
         The FIN portfolios of Daniel, Hirshleifer and Sun (2020): size (S, B) x
-        issuance (L, M, H), formed each June and held from July to June (port_year).
-        A stock-month is sorted when the stock has NS or IR
-        (compute_dhs_issuance_characteristics) for the year and was not financial
-        in the June of formation (is_fin_june; the authors screen each holding
-        month). Breakpoints are per country and year over the June rows with ME of
-        the stocks in the breakpoint pool and not financial in June, when the sort is
-        formed (the authors take the stocks of the pool in the first holding month,
-        so a stock without a July return does not count), with min_stocks_bp
-        stocks: NS L at or below
-        the median of the negative NS, H above the 70th percentile of the positive
-        NS (DHS_NS_*_BREAKPOINT); IR L at or below its 20th and H above its 80th
-        percentile (DHS_QUINTILE_BREAKPOINTS); otherwise M, and no class without
-        breakpoints. Issuance: H when one class is H and the other H or missing, L
-        likewise, else M; not sorted with neither class. Size by the stock's ME in
-        the June of port_year against that June's size median (_dhs_size); a stock
-        without a June ME (no June row, or a stale price) is not sorted that year.
+        issuance (L, M, H), formed each June and held from July to June. NS is L at
+        or below the median of the negative NS and H above the 70th percentile of
+        the positive NS; IR is L at or below its 20th and H above its 80th
+        percentile. Issuance is H when one class is H and the other H or missing, L
+        likewise, else M. Size is the June ME against the June size median.
     Steps:
-        1) Sorted stock-months; one row per stock and year, its first.
-        2) NS and IR breakpoints per (excntry, port_year) from the June pool rows
-           (country_breakpoints); the issuance class.
+        1) Sorted stock-months: not financial in June (fin_june), with NS or IR for
+           the year; one row per stock and year, its first.
+        2) NS and IR breakpoints per (excntry, port_year) from the June rows of the
+           non-financial pool stocks with ME (country_breakpoints); the issuance
+           class, none without breakpoints.
         3) June size; fin_port on every sorted month.
     Output:
         Eager [id, date, fin_port], e.g. "SL".
     """
     year_keys = ["excntry", "port_year"]
-    lo, hi = DHS_QUINTILE_BREAKPOINTS
+    ir_lo_q, ir_hi_q = DHS_QUINTILE_BREAKPOINTS
     sorted_months = (
-        panel.filter(~pl.col("is_fin_june"))
+        monthly_panel.filter(~pl.col("fin_june"))
         .with_columns(port_year=july_june_year())
-        .join(issuance, on=["id", "port_year"])
+        .join(issuance_characteristics, on=["id", "port_year"])
     )
-    # the breakpoint stocks at formation: June rows of non-financial pool stocks
-    formation = (
-        panel.filter(
+    june_pool = (
+        monthly_panel.filter(
             (pl.col("date").dt.month() == 6)
             & ~pl.col("is_fin")
             & pl.col("bp_pool").fill_null(False)
             & pl.col("me").is_not_null()
         )
-        .select("excntry", "id", port_year=july_june_year() + 1)
-        .join(issuance, on=["id", "port_year"])
+        .select("excntry", "id", port_year=pl.col("date").dt.year())
+        .join(issuance_characteristics, on=["id", "port_year"])
     )
-    stocks = sorted_months.sort("id", "date").unique(
-        ["id", "port_year"], keep="first", maintain_order=True
-    )
-    breaks = [
+    ns_lo, ns_hi, ir_breakpoints = (
         country_breakpoints(
-            formation,
-            spec,
-            group_keys=year_keys,
-            pool=signal,
-            min_stocks=min_stocks_bp,
+            june_pool, spec, group_keys=year_keys, pool=signal, min_stocks=min_stocks_bp
         )
         for spec, signal in [
             ([("ns", DHS_NS_NEG_BREAKPOINT, "ns_lo")], pl.col("ns") < 0),
             ([("ns", DHS_NS_POS_BREAKPOINT, "ns_hi")], pl.col("ns") > 0),
-            ([("ir", lo, "ir_lo"), ("ir", hi, "ir_hi")], pl.col("ir").is_not_null()),
+            ([("ir", ir_lo_q, "ir_lo"), ("ir", ir_hi_q, "ir_hi")], pl.col("ir").is_not_null()),
         ]
-    ]
-    for b in breaks:
-        stocks = stocks.join(b, on=year_keys, how="left")
-
-    # no class without breakpoints
+    )
     ns_class = (
         pl.when((pl.col("ns") < 0) & pl.col("ns_lo").is_not_null())
         .then(_assign_bucket("ns", ["ns_lo"], ["L", "M"]))
@@ -13104,37 +13070,45 @@ def assign_dhs_fin_portfolios(
     ir_class = pl.when(pl.col("ir").is_not_null() & pl.col("ir_lo").is_not_null()).then(
         _assign_bucket("ir", ["ir_lo", "ir_hi"], ["L", "M", "H"])
     )
-    classes = pl.col("ns_class", "ir_class")
+    class_cols = pl.col("ns_class", "ir_class")
     issuance_class = (
-        stocks.with_columns(ns_class=ns_class, ir_class=ir_class)
-        .filter(pl.any_horizontal(classes.is_not_null()))
+        sorted_months.sort("id", "date")
+        .unique(["id", "port_year"], keep="first", maintain_order=True)
+        .join(ns_lo, on=year_keys, how="left")
+        .join(ns_hi, on=year_keys, how="left")
+        .join(ir_breakpoints, on=year_keys, how="left")
+        .with_columns(ns_class=ns_class, ir_class=ir_class)
+        .filter(pl.any_horizontal(class_cols.is_not_null()))
         .select(
             "id",
             "port_year",
-            issuance=pl.when(pl.all_horizontal(classes.fill_null("H") == "H"))
+            issuance=pl.when(pl.all_horizontal(class_cols.fill_null("H") == "H"))
             .then(pl.lit("H"))
-            .when(pl.all_horizontal(classes.fill_null("L") == "L"))
+            .when(pl.all_horizontal(class_cols.fill_null("L") == "L"))
             .then(pl.lit("L"))
             .otherwise(pl.lit("M")),
         )
     )
-    june_me = panel.filter(pl.col("date").dt.month() == 6).select(
-        "id", me_june="me", port_year=july_june_year() + 1
+    june_me = monthly_panel.filter(pl.col("date").dt.month() == 6).select(
+        "id", me_june="me", port_year=pl.col("date").dt.year()
     )
     june_median = size_medians.filter(pl.col("date").dt.month() == 6).select(
         "excntry", "sizemedn", port_year=pl.col("date").dt.year().cast(pl.Int32)
+    )
+    size = pl.when(pl.col("sizemedn").is_not_null()).then(
+        _assign_bucket("me_june", ["sizemedn"], ["S", "B"])
     )
     return (
         sorted_months.join(issuance_class, on=["id", "port_year"])
         .join(june_me, on=["id", "port_year"], how="left")
         .join(june_median, on=["excntry", "port_year"], how="left")
-        .select("id", "date", fin_port=_dhs_size("me_june") + pl.col("issuance"))
+        .select("id", "date", fin_port=size + pl.col("issuance"))
         .filter(pl.col("fin_port").is_not_null())
     )
 
 
 def assign_dhs_pead_portfolios(
-    panel: pl.DataFrame,
+    monthly_panel: pl.DataFrame,
     pead_signal: pl.DataFrame,
     size_medians: pl.DataFrame,
     min_stocks_bp: int = FACTOR_MIN_STOCKS_BP,
@@ -13142,59 +13116,55 @@ def assign_dhs_pead_portfolios(
     """
     Description:
         The PEAD portfolios of Daniel, Hirshleifer and Sun (2020): size (S, B) x
-        announcement return (L, M, H), formed each month. A stock-month is sorted
-        when the stock was not financial at the end of the previous month
-        (is_fin_lag1; the authors screen the holding month), has an abr at the end
-        of the previous month (compute_dhs_pead_signal) and ME then (me_lag1).
-        Breakpoints per (excntry, date) over the previous month's rows of the
-        stocks in the breakpoint pool, not financial and with ME and an abr then,
-        when the sort is formed (the authors take the stocks of the pool in the holding
-        month, so a stock without a return in it does not count), with
-        min_stocks_bp stocks: L at or below the 20th and H above the 80th
-        percentile (DHS_QUINTILE_BREAKPOINTS), else M. Size by me_lag1 against the
-        previous month's size median (_dhs_size).
+        announcement return (L, M, H), formed each month. abr is L at or below its
+        20th and H above its 80th percentile, else M. Size is the previous month's
+        ME against the previous month's size median.
     Steps:
-        1) Sorted stock-months; abr breakpoints from the previous month's pool rows
-           (country_breakpoints).
-        2) The previous month's size median; pead_port.
+        1) Sorted stock-months: not financial at the end of the previous month
+           (fin_lag1), with an abr then (compute_dhs_pead_signal) and ME then
+           (me_lag1).
+        2) abr breakpoints per (excntry, date) from the previous month's rows of the
+           non-financial pool stocks with ME (country_breakpoints).
+        3) The previous month's size median; pead_port.
     Output:
         Eager [id, date, pead_port], e.g. "BH".
     """
-    keys = ["excntry", "date"]
-    lo, hi = DHS_QUINTILE_BREAKPOINTS
-    sorted_months = panel.join(pead_signal, on=["id", "date"]).filter(
-        ~pl.col("is_fin_lag1").fill_null(True) & pl.col("me_lag1").is_not_null()
+    month_keys = ["excntry", "date"]
+    abr_lo_q, abr_hi_q = DHS_QUINTILE_BREAKPOINTS
+    in_pool = ~pl.col("is_fin") & pl.col("bp_pool").fill_null(False) & pl.col("me").is_not_null()
+    sorted_months = monthly_panel.join(pead_signal, on=["id", "date"]).filter(
+        ~pl.col("fin_lag1").fill_null(True) & pl.col("me_lag1").is_not_null()
     )
-    # the breakpoint stocks at formation: the previous month's rows of the stocks
-    # in the pool, not financial, with an abr
-    formation = panel.with_columns(date=pl.col("date").dt.offset_by("1mo").dt.month_end()).join(
-        pead_signal, on=["id", "date"]
-    )
-    breaks = country_breakpoints(
-        formation,
-        [("abr", lo, "abr_lo"), ("abr", hi, "abr_hi")],
-        group_keys=keys,
-        pool=~pl.col("is_fin") & pl.col("bp_pool").fill_null(False) & pl.col("me").is_not_null(),
+    previous_month_rows = monthly_panel.with_columns(
+        date=pl.col("date").dt.offset_by("1mo").dt.month_end()
+    ).join(pead_signal, on=["id", "date"])
+    breakpoints = country_breakpoints(
+        previous_month_rows,
+        [("abr", abr_lo_q, "abr_lo"), ("abr", abr_hi_q, "abr_hi")],
+        group_keys=month_keys,
+        pool=in_pool,
         min_stocks=min_stocks_bp,
     )
     previous_median = size_medians.select(
         "excntry", "sizemedn", date=pl.col("date").dt.offset_by("1mo").dt.month_end()
     )
+    size = pl.when(pl.col("sizemedn").is_not_null()).then(
+        _assign_bucket("me_lag1", ["sizemedn"], ["S", "B"])
+    )
     return (
-        sorted_months.join(breaks, on=keys)
-        .join(previous_median, on=keys, how="left")
+        sorted_months.join(breakpoints, on=month_keys)
+        .join(previous_median, on=month_keys, how="left")
         .select(
             "id",
             "date",
-            pead_port=_dhs_size("me_lag1")
-            + _assign_bucket("abr", ["abr_lo", "abr_hi"], ["L", "M", "H"]),
+            pead_port=size + _assign_bucket("abr", ["abr_lo", "abr_hi"], ["L", "M", "H"]),
         )
         .filter(pl.col("pead_port").is_not_null())
     )
 
 
 def build_dhs_return_data(
-    panel: pl.DataFrame, fin: pl.DataFrame, pead: pl.DataFrame
+    monthly_panel: pl.DataFrame, fin_assignments: pl.DataFrame, pead_assignments: pl.DataFrame
 ) -> pl.DataFrame:
     """
     Description:
@@ -13207,15 +13177,15 @@ def build_dhs_return_data(
         Eager [excntry, id, date, ret, fin_port, pead_port, w].
     """
     return (
-        panel.join(fin, on=["id", "date"], how="left")
-        .join(pead, on=["id", "date"], how="left")
+        monthly_panel.join(fin_assignments, on=["id", "date"], how="left")
+        .join(pead_assignments, on=["id", "date"], how="left")
         .filter(pl.col("fin_port").is_not_null() | pl.col("pead_port").is_not_null())
         .select("excntry", "id", "date", "ret", "fin_port", "pead_port", w="me_lag1")
     )
 
 
 def compute_dhs_factor_returns(
-    panel: pl.DataFrame, min_stocks_pf: int = FACTOR_MIN_STOCKS_PF
+    return_data: pl.DataFrame, min_stocks_pf: int = FACTOR_MIN_STOCKS_PF
 ) -> pl.DataFrame:
     """
     Description:
@@ -13232,11 +13202,10 @@ def compute_dhs_factor_returns(
     Output:
         [excntry, date, fin_dhs, pead_dhs], sorted by (excntry, date).
     """
-    cells = [f"{size}{signal}" for size in "SB" for signal in "LMH"]
-    held = panel.filter(pl.col("w").is_finite() & pl.col("ret").is_finite())
-    fin, pead = (
-        compute_portfolio_returns(held, name, cells, min_stocks_pf) for name in ("fin", "pead")
-    )
+    labels = [f"{size}{signal}" for size in "SB" for signal in "LMH"]
+    held = return_data.filter(pl.col("w").is_finite() & pl.col("ret").is_finite())
+    fin = compute_portfolio_returns(held, "fin", labels, min_stocks_pf)
+    pead = compute_portfolio_returns(held, "pead", labels, min_stocks_pf)
     return (
         fin.select("excntry", "date", fin_dhs=_long_short_spread("fin", ["SL", "BL"], ["SH", "BH"]))
         .join(
@@ -13282,25 +13251,26 @@ def gen_dhs_data(
         - <monthly_factors_path> [excntry, eom, fin_dhs, pead_dhs]
         - <daily_factors_path> [excntry, date, fin_dhs, pead_dhs]
     """
-    panel = build_dhs_panel(paths, first_year)
-    issuance = compute_dhs_issuance_characteristics(paths, first_year)
+    monthly_panel = build_dhs_panel(paths, first_year)
+    issuance_characteristics = compute_dhs_issuance_characteristics(paths, first_year)
     pead_signal = compute_dhs_pead_signal(paths)
     size_medians = size_breakpoints(
         build_ff_firm_panel(paths, "monthly").with_columns(size_pool=pl.col("bp_pool")),
         FACTOR_MIN_STOCKS_BP,
     )
-    return_data = build_dhs_return_data(
-        panel,
-        assign_dhs_fin_portfolios(panel, issuance, size_medians),
-        assign_dhs_pead_portfolios(panel, pead_signal, size_medians),
+    fin_assignments = assign_dhs_fin_portfolios(
+        monthly_panel, issuance_characteristics, size_medians
     )
-    del panel, issuance, pead_signal, size_medians
-    compute_dhs_factor_returns(return_data).rename({"date": "eom"}).write_parquet(
+    pead_assignments = assign_dhs_pead_portfolios(monthly_panel, pead_signal, size_medians)
+    del issuance_characteristics, pead_signal, size_medians
+    monthly_return_data = build_dhs_return_data(monthly_panel, fin_assignments, pead_assignments)
+    del monthly_panel, fin_assignments, pead_assignments
+    compute_dhs_factor_returns(monthly_return_data).rename({"date": "eom"}).write_parquet(
         monthly_factors_path
     )
     daily_return_data = build_daily_return_data(
         paths,
-        return_data.with_columns(sec=pl.col("id")),
+        monthly_return_data.with_columns(sec=pl.col("id")),
         pl.col("w_month") * (1.0 + pl.col("ret")).cum_prod().shift(1).fill_null(1.0),
         label_cols=("fin_port", "pead_port"),
     )
