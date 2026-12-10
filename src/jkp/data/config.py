@@ -264,6 +264,11 @@ US_EXCNTRY = "USA"
 FACTOR_MIN_STOCKS_BP = 10
 FACTOR_MIN_STOCKS_PF = 3
 
+# Breakpoint quantiles of the factor builders' 2x3 sorts on a signal: the 30th and
+# 70th percentiles split low, middle and high.
+FACTOR_BP_LO_Q = 0.30
+FACTOR_BP_HI_Q = 0.70
+
 # The June sorts of the FF builder (ff_sort_definitions keys): B/M, OP, INV.
 FF_JUNE_SORTS = ["bm", "op", "inv"]
 
