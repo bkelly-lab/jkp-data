@@ -10582,7 +10582,7 @@ def load_factor_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) ->
           breakpoint pool needs both (build_ff_firm_panel), HXZ's only bp_pool.
           last_day_prc, false on a monthly row priced before the month's last
           trading day, keeps the row out of portfolio formation
-          (build_ff_firm_panel). active_rw, size_pool_any_be and hxz_start are
+          (build_ff_firm_panel). active_rw and hxz_start are
           HXZ's rule columns, which FF doesn't use (build_hxz_panel). ret_lag_dif is the world file's, as in every country: JKP sets it to 1 on
           every CRSP row, so the gap rule never nulls a US return.
         - Elsewhere: JKP's main sample (common stock, main observation, primary
@@ -10594,7 +10594,7 @@ def load_factor_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) ->
           security; last_day_prc and bp_screen are true. size_grp small, large or
           mega forms the breakpoint pool (daily rows take it from the previous
           month's world_msf row, the latest known on every day of the month).
-          active_rw is true, size_pool_any_be false and hxz_start HXZ_ROW_START.
+          active_rw is true and hxz_start HXZ_ROW_START.
         Returns are JKP's: in the US, CIZ's return plus CRSP's delisting return, and
         -30% where a bad delisting has none (prepare_crsp_sf).
     Steps:
@@ -10608,7 +10608,7 @@ def load_factor_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) ->
         3) Each rule column set per row by whether it is a CRSP row; id = permco in the US.
     Output:
         Lazy [excntry, id, sec, date, ret, me, me_company, prc, ret_lag_dif, w_cls,
-        bp_pool, bp_screen, last_day_prc, active_rw, size_pool_any_be, hxz_start],
+        bp_pool, bp_screen, last_day_prc, active_rw, hxz_start],
         one row per US class or other security.
     """
     monthly = freq == "monthly"
@@ -10697,7 +10697,6 @@ def load_factor_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) ->
             pl.when(crsp).then(pl.col("bp_screen")).otherwise(True).alias("bp_screen"),
             pl.when(crsp).then(pl.col("last_day_prc")).otherwise(True).alias("last_day_prc"),
             pl.when(crsp).then(pl.col("active_rw")).otherwise(True).alias("active_rw"),
-            crsp.alias("size_pool_any_be"),
             pl.when(crsp)
             .then(pl.lit(HXZ_US_START))
             .otherwise(pl.lit(HXZ_ROW_START))
@@ -12596,9 +12595,7 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
         small, large or mega elsewhere. The universe carries HXZ's rule columns:
         active_rw, CIZ's trading status active (A) and regular-way trading (RW) at
         the row's own month end (monthly; true outside the US), HXZ's listing
-        condition at formation; size_pool_any_be, true in the US, where the size
-        median counts stocks with any book equity (assign_hxz_june_portfolios
-        otherwise needs BE > 0); and hxz_start, the first month: HXZ_US_START in
+        condition at formation; and hxz_start, the first month: HXZ_US_START in
         the US, HXZ_ROW_START elsewhere.
     Steps:
         1) load_factor_universe; id = the security (sec).
@@ -12620,7 +12617,7 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
            there.
     Output:
         Eager [excntry, id, date, ret, me, me_lag1, bp_pool, pool_lag1, is_fin,
-        fin_lag1, size_pool_any_be, hxz_start].
+        fin_lag1, hxz_start].
     """
     panel = (
         load_factor_universe(paths, "monthly")
@@ -12634,7 +12631,6 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
             "date",
             "me",
             "bp_pool",
-            "size_pool_any_be",
             "hxz_start",
             id="sec",
             ret=pl.when(pl.col("ret_lag_dif") <= _max_return_gap("monthly")).then(pl.col("ret")),
@@ -12659,7 +12655,6 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
         "me_lag1",
         "bp_pool",
         "pool_lag1",
-        "size_pool_any_be",
         "hxz_start",
         is_fin=is_fin,
         fin_lag1=pl.coalesce(previous_month_value(is_fin, "id"), is_fin),
@@ -13008,8 +13003,8 @@ def assign_hxz_june_portfolios(
            not financial with BE > 0 and ME > 0.
         2) The size median and the I/A 30th and 70th percentiles over the eligible
            pool stocks with an I/A (compute_breakpoints). The size pool is the
-           breakpoint pool without financials, with any BE where size_pool_any_be
-           (the US), else BE > 0.
+           breakpoint pool without financials, whatever their book equity, in
+           every country.
         3) Size 1 at or below the median, else 2; I/A 1, 2 or 3.
     Output:
         Eager [excntry, id, formation_eom, size_port, inv_port].
@@ -13020,9 +13015,7 @@ def assign_hxz_june_portfolios(
         .join(annual, on=["id", "formation_eom"], how="left")
         .with_columns(sort_elig=~pl.col("is_fin") & (pl.col("be_a") > 0) & (pl.col("me") > 0))
     )
-    size_pool = (
-        pl.col("bp_pool") & ~pl.col("is_fin") & (pl.col("size_pool_any_be") | (pl.col("be_a") > 0))
-    )
+    size_pool = pl.col("bp_pool") & ~pl.col("is_fin")
     june_breaks = compute_breakpoints(
         june,
         size_pool,

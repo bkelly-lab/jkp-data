@@ -980,7 +980,6 @@ class TestBuildHxzPanel:
         out = build_hxz_panel(test_paths).sort("id")
 
         assert out["is_fin"].to_list() == [True, False, False, False]
-        assert out["size_pool_any_be"].all()
 
     def test_ex_us_is_fin_naics_then_sic_then_gics(self, test_paths):
         gbr = {"excntry": "GBR", "source_crsp": 0, "eom": _JAN, "size_grp": "small"}
@@ -1002,7 +1001,6 @@ class TestBuildHxzPanel:
         out = build_hxz_panel(test_paths).sort("id")
 
         assert out["is_fin"].to_list() == [True, True, True, False, False, True, True, False, False]
-        assert not out["size_pool_any_be"].any()
 
 
 def _assign_hxz(
@@ -1043,7 +1041,6 @@ class TestAssignHxzPortfolios:
                 "fin_lag1": [is_fin] * n,
                 "bp_pool": [True] * n,
                 "pool_lag1": [True] * n,
-                "size_pool_any_be": [True] * n,
             }
         )
 
@@ -1095,7 +1092,6 @@ class TestAssignHxzPortfolios:
             pl.col("me", "be_a", "inv", "roe").cast(pl.Float64),
             pool_lag1=pl.coalesce(pl.col("pool_lag1").cast(pl.Boolean), "bp_pool"),
             fin_lag1=pl.coalesce(pl.col("fin_lag1").cast(pl.Boolean), "is_fin"),
-            size_pool_any_be=pl.col("excntry") == US_EXCNTRY,
         )
         cols = [
             "excntry",
@@ -1106,7 +1102,6 @@ class TestAssignHxzPortfolios:
             "fin_lag1",
             "bp_pool",
             "pool_lag1",
-            "size_pool_any_be",
         ]
         panel = pl.concat(
             df.with_columns(date=pl.lit(d)).select(cols)
@@ -1137,14 +1132,15 @@ class TestAssignHxzPortfolios:
         # pool me = 10, 20, 30: median 20; without id 3 it would be 10
         assert self._sort_july(rows)["size_port"].to_list() == [1, 1, None, None]
 
-    def test_ex_us_size_median_needs_positive_be(self):
+    def test_ex_us_size_median_counts_missing_be(self):
+        """As in the US, the median pools the stock without BE (id 3)."""
         rows = [
             {"id": 1, "excntry": "GBR", "me": 10.0},
             {"id": 2, "excntry": "GBR", "me": 20.0},
             {"id": 3, "excntry": "GBR", "me": 30.0, "be_a": None},
         ]
-        # pool me = 10, 20: median 10
-        assert self._sort_july(rows)["size_port"].to_list() == [1, 2, None]
+        # pool me = 10, 20, 30: median 20
+        assert self._sort_july(rows)["size_port"].to_list() == [1, 1, None]
 
     def test_ia_and_roe_terciles(self):
         """0.1..1.0: 30th percentile 0.3, 70th 0.7 (QUANTILE_DISC)."""

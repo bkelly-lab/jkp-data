@@ -63,9 +63,9 @@ aux_functions.py:
    factors, monthly and daily.
 
 Rules that differ between the US and other countries are not separate code
-paths: `load_factor_universe` sets them as row columns (`size_pool_any_be`,
-`hxz_start`, alongside FF's `bp_pool` and the others), and the later steps read
-the columns or the row's country (`is_financial`, `global_filer_fallback`).
+paths: `load_factor_universe` sets them as row columns (`hxz_start`, alongside
+FF's `bp_pool` and the others), and the later steps read the columns or the
+row's country (`is_financial`, `global_filer_fallback`).
 
 The stock universe, the breakpoint and portfolio-assignment helpers, the
 value-weighted portfolio returns, the daily return data and the
@@ -136,9 +136,9 @@ Fama-French builder (documentation/ff_factors.md).
 - **Roe breakpoints, every country:** set each month by the stocks that were in
   the breakpoint pool (NYSE, or small, large and mega) at the end of the
   previous month, when the sort is formed.
-- **Size median:** over the stocks that set the breakpoints with ME > 0. In the
-  US it counts every such stock, whatever its book equity; elsewhere it counts
-  those with book equity > 0.
+- **Size median:** over the non-financial stocks that set the breakpoints (NYSE
+  in the US, size_grp small, large or mega elsewhere) with ME > 0, whatever
+  their book equity, in every country.
 - **I/A:** JKP's `at_gr1` (total assets over total assets 12 months earlier,
   minus 1, in USD). A stock needs book equity > 0 and ME > 0. The I/A
   breakpoints count only stocks with an I/A toward the minimum below.
