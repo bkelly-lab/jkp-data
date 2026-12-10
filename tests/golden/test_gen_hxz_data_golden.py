@@ -16,7 +16,11 @@ from pathlib import Path
 
 import pytest
 
-from jkp.data.aux_functions import build_announcement_dates, gen_hxz_data
+from jkp.data.aux_functions import (
+    build_announcement_dates,
+    build_trading_day_returns,
+    gen_hxz_data,
+)
 from jkp.data.paths import DataPaths
 from tests.golden._golden_helpers import (
     cwd,
@@ -38,6 +42,7 @@ def test_gen_hxz_data_golden(
 ) -> None:
     stage_synthetic_slices(test_paths, synthetic_wrds_dir)
     build_announcement_dates(test_paths)
+    build_trading_day_returns(test_paths)
     with cwd(test_paths.interim_dir):
         gen_hxz_data(
             test_paths,

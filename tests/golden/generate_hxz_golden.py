@@ -16,7 +16,11 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from jkp.data.aux_functions import build_announcement_dates, gen_hxz_data
+from jkp.data.aux_functions import (
+    build_announcement_dates,
+    build_trading_day_returns,
+    gen_hxz_data,
+)
 from jkp.data.paths import DataPaths
 from tests.golden._golden_helpers import cwd, stage_synthetic_slices
 from tests.golden.generate_synthetic_wrds import write_synthetic_wrds
@@ -38,6 +42,7 @@ def regenerate(out_dir: Path) -> None:
         write_synthetic_wrds(slices_dir)
         stage_synthetic_slices(paths, slices_dir)
         build_announcement_dates(paths)
+        build_trading_day_returns(paths)
         with cwd(paths.interim_dir):
             gen_hxz_data(
                 paths,
