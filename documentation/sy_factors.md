@@ -57,14 +57,18 @@ aux_functions.py:
    market equity and price the factors use, and `build_sy_panel` marks the
    ranking sample.
 2. `compute_sy_anomalies` builds the 11 anomalies: `compute_sy_annual_anomalies`
-   for the seven that come from annual reports plus momentum and composite
-   issuance, and `compute_sy_announced_anomalies` (with `compute_distress`
-   and `compute_sy_roa`) for distress and ROA.
-3. `compute_sy_percentiles` ranks each anomaly within its country and month, and
-   `compute_sy_scores` averages the percentiles of each leg.
-4. `assign_sy_portfolios` forms the 2x3 portfolios, `build_sy_daily_holdings`
-   holds them on each trading day of the month, and `compute_sy_factor_returns`
-   turns them into the three factors, monthly and daily.
+   for the seven that come from annual reports, `compute_sy_market_anomalies`
+   for momentum and composite issuance, and `compute_sy_announced_anomalies`
+   (with JKP's `distress` characteristic from `compute_distress`, and
+   `compute_sy_roa`) for distress and ROA. `compute_sy_percentiles` ranks each
+   anomaly within its country and month, and `compute_sy_scores` averages the
+   percentiles of each leg.
+3. `assign_sy_portfolios` forms the 2x3 portfolios.
+4. `build_sy_return_data` gives the monthly holdings with their weights, and
+   `build_daily_return_data` (shared with the other factor builders) holds them
+   on each trading day of the month.
+5. `compute_sy_factor_returns` turns the holdings into the three factors,
+   monthly and daily.
 
 ## Rules from Stambaugh and Yuan
 

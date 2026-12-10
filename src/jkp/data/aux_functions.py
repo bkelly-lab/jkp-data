@@ -15813,64 +15813,63 @@ def assign_sy_portfolios(scores: pl.DataFrame, panel: pl.DataFrame) -> pl.DataFr
     return pl.concat([legs, smb]).sort("leg", "excntry", "eom", "id").collect()
 
 
-def build_sy_daily_holdings(
-    paths: DataPaths, assignments: pl.DataFrame, panel: pl.DataFrame
-) -> pl.LazyFrame:
+def build_sy_return_data(assignments: pl.DataFrame, panel: pl.DataFrame) -> pl.DataFrame:
     """
     Description:
-        The daily rows of the SY portfolios: each stock a month's sort holds is held on
-        every trading day of its country that month (build_daily_return_data), weighted by
-        its mktcap (ME at the end of the previous month) on every day, as Stambaugh and
-        Yuan's daily factors. A day without a return earns 0.
+        The monthly holdings of the SY factors: each stock-month of the panel's sample
+        held in a portfolio of some leg, with its return, its weight (mktcap, the ME at
+        the end of the previous month) and its portfolio in each leg (<port_size><port_var>,
+        e.g. "13"; null where the leg does not hold it). The daily holdings are these
+        (build_daily_return_data with the monthly weight on every day, as Stambaugh and
+        Yuan's daily factors).
     Steps:
-        1) Monthly holdings: the stocks with a portfolio in some leg, with the panel's
-           sample return and mktcap.
-        2) build_daily_return_data with the monthly weight on every day.
+        1) Per security-month, the portfolio of each leg with port_size and port_var.
+        2) Join the panel's sample rows.
     Output:
-        Lazy [id, eom, date, ret, w]. Inputs: assignments from assign_sy_portfolios; panel
-        from build_sy_panel.
+        Eager [excntry, id, date, ret, w, mgmt_port, perf_port, smb_port]. Inputs:
+        assignments from assign_sy_portfolios; panel from build_sy_panel.
     """
-    holdings = (
-        assignments.filter(pl.col("port_size").is_not_null() & pl.col("port_var").is_not_null())
-        .select("excntry", "id", "eom")
-        .unique()
-        .join(panel.filter("sample").select("id", "eom", "ret", "mktcap"), on=["id", "eom"])
-        .select("excntry", "id", "ret", sec="id", date="eom", w="mktcap")
-    )
     return (
-        build_daily_return_data(paths, holdings, pl.col("w_month"))
-        .lazy()
-        .select("id", "date", "ret", "w", eom=pl.col("date").dt.month_end())
+        assignments.lazy()
+        .filter(pl.col("port_size").is_not_null() & pl.col("port_var").is_not_null())
+        .group_by("excntry", "id", "eom")
+        .agg(
+            pl.format("{}{}", "port_size", "port_var")
+            .filter(pl.col("leg") == leg)
+            .first()
+            .alias(f"{leg}_port")
+            for leg in ("mgmt", "perf", "smb")
+        )
+        .join(
+            panel.lazy().filter("sample").select("id", "eom", "ret", "mktcap"),
+            on=["id", "eom"],
+        )
+        .select(
+            "excntry", "id", "ret", "mgmt_port", "perf_port", "smb_port", date="eom", w="mktcap"
+        )
+        .collect()
     )
 
 
-def compute_sy_factor_returns(
-    assignments: pl.DataFrame, returns: pl.LazyFrame, freq: Literal["monthly", "daily"]
-) -> pl.DataFrame:
+def compute_sy_factor_returns(return_data: pl.DataFrame) -> pl.DataFrame:
     """
     Description:
         SY factor returns per country and month (or day): value-weighted portfolio returns
-        (compute_portfolio_returns, weighted by the returns frame's w),
-        mgmt_sy and perf_sy = mean of the two low-score portfolios minus mean of the two
-        high-score portfolios, smb_sy = small minus big of the SMB stocks. A portfolio
-        needs SY_MIN_OBS_US (US) or SY_MIN_OBS_EXUS (ex US) stocks with a return in the
-        period; a leg needs all its portfolios (6, or 2 for SMB) and a period all three
-        factors. Dropping a thin portfolio and then requiring every portfolio equals the
-        reference's US rule (drop the month when any portfolio is thin), so one rule serves
-        all countries.
+        (compute_portfolio_returns, weighted by w), mgmt_sy and perf_sy = mean of the two
+        low-score portfolios minus mean of the two high-score portfolios, smb_sy = small
+        minus big of the SMB stocks. A portfolio needs SY_MIN_OBS_US (US) or
+        SY_MIN_OBS_EXUS (ex US) stocks with a return in the period; a leg needs all its
+        portfolios (6, or 2 for SMB) and a period all three factors. Dropping a thin
+        portfolio and then requiring every portfolio equals the reference's US rule (drop
+        the month when any portfolio is thin), so one rule serves all countries.
     Steps:
-        1) Join the assignments (port_size and port_var non-null) to returns on (id, eom);
-           sy_port = <leg>_<port_size><port_var>.
-        2) VW return per (excntry, period, port), null below the minimum.
-        3) Long-minus-short per leg where all its portfolios have a return; keep periods
+        1) VW return per (excntry, date) and portfolio of each leg, null below the minimum.
+        2) Long-minus-short per leg where all its portfolios have a return; keep periods
            with all three factors from SY_START_FACTOR.
     Output:
-        [excntry, eom | date, smb_sy, mgmt_sy, perf_sy], sorted by excntry and period.
-        Inputs: assignments from assign_sy_portfolios; returns [id, eom, ret, w] (monthly,
-        the panel's sample returns weighted by mktcap) or [id, eom, date, ret, w] (daily,
-        build_sy_daily_holdings).
+        [excntry, date, smb_sy, mgmt_sy, perf_sy], sorted by excntry and date. Input:
+        build_sy_return_data's monthly rows, or their daily rows (build_daily_return_data).
     """
-    period = "eom" if freq == "monthly" else "date"
     ports = {
         "mgmt": [f"{s}{v}" for s in (1, 2) for v in (1, 2, 3)],
         "perf": [f"{s}{v}" for s in (1, 2) for v in (1, 2, 3)],
@@ -15881,43 +15880,26 @@ def compute_sy_factor_returns(
         "perf": (["11", "21"], ["13", "23"]),
         "smb": (["12"], ["22"]),
     }
-    frame = (
-        assignments.lazy()
-        .filter(pl.col("port_size").is_not_null() & pl.col("port_var").is_not_null())
-        .join(
-            returns.select(list(dict.fromkeys(["id", "eom", period, "ret", "w"]))),
-            on=["id", "eom"],
-            how="inner",
-        )
-        .select(
-            "id",
-            "excntry",
-            "ret",
-            "w",
-            date=period,
-            sy_port=pl.format("{}_{}{}", "leg", "port_size", "port_var"),
-        )
-        .collect()
-    )
     min_obs = (
         pl.when(pl.col("excntry") == US_EXCNTRY).then(SY_MIN_OBS_US).otherwise(SY_MIN_OBS_EXUS)
     )
     factors = {
         f"{leg}_sy": pl.when(
-            pl.all_horizontal(pl.col(f"sy_{leg}_{p}").is_not_null() for p in ports[leg])
-        ).then(_long_short_spread(f"sy_{leg}", *long_short[leg]))
+            pl.all_horizontal(pl.col(f"{leg}_{p}").is_not_null() for p in ports[leg])
+        ).then(_long_short_spread(leg, *long_short[leg]))
         for leg in ("smb", "mgmt", "perf")
     }
     return (
-        compute_portfolio_returns(
-            frame, "sy", [f"{leg}_{p}" for leg in ports for p in ports[leg]], min_obs
+        functools.reduce(
+            lambda a, b: a.join(b, on=["excntry", "date"], how="full", coalesce=True),
+            [compute_portfolio_returns(return_data, leg, ports[leg], min_obs) for leg in ports],
         )
-        .select("excntry", pl.col("date").alias(period), **factors)
+        .select("excntry", "date", **factors)
         .filter(
             pl.all_horizontal(pl.col(f).is_not_null() for f in factors)
-            & (pl.col(period) >= SY_START_FACTOR)
+            & (pl.col("date") >= SY_START_FACTOR)
         )
-        .sort("excntry", period)
+        .sort("excntry", "date")
     )
 
 
@@ -15931,14 +15913,15 @@ def gen_sy_data(
         country, monthly and daily, and the stocks' MGMT and PERF scores. The rules, which
         follow the authors and which are our choices, are in documentation/sy_factors.md.
     Steps:
-        1) Universe and ranking panel (load_sy_universe, build_sy_panel).
-        2) Anomalies (compute_sy_anomalies) and scores (compute_sy_scores), dated by the
-           month at whose end they are known.
-        3) 2x3 portfolios of each month on the scores of the month before
+        1) Panel: universe and ranking panel (load_sy_universe, build_sy_panel).
+        2) Signals: anomalies (compute_sy_anomalies) and scores (compute_sy_scores), dated
+           by the month at whose end they are known.
+        3) Portfolios: 2x3 sorts of each month on the scores of the month before
            (assign_sy_portfolios).
-        4) Factor returns (compute_sy_factor_returns), monthly on the panel's sample
-           returns weighted by mktcap, and daily on the daily holdings of each month's
-           sort (build_sy_daily_holdings), weighted by mktcap on every day of the month.
+        4) Return data: the monthly holdings with their mktcap weights
+           (build_sy_return_data), and their daily rows with the monthly weight on every
+           day of the month (build_daily_return_data).
+        5) Factor returns (compute_sy_factor_returns), monthly and daily.
     Output:
         scores_path [id, eom, mispricing_mgmt, mispricing_perf]; monthly_factors_path
         [excntry, eom, smb_sy, mgmt_sy, perf_sy]; daily_factors_path the same by date.
@@ -15947,12 +15930,15 @@ def gen_sy_data(
     panel = build_sy_panel(universe)
     scores = compute_sy_scores(panel, compute_sy_anomalies(paths, universe))
     scores.select("id", "eom", "mispricing_mgmt", "mispricing_perf").write_parquet(scores_path)
-    assignments = assign_sy_portfolios(scores, panel)
-    compute_sy_factor_returns(
-        assignments,
-        panel.lazy().filter("sample").select("id", "eom", "ret", w="mktcap"),
-        "monthly",
-    ).write_parquet(monthly_factors_path)
-    compute_sy_factor_returns(
-        assignments, build_sy_daily_holdings(paths, assignments, panel), "daily"
-    ).write_parquet(daily_factors_path)
+    return_data = build_sy_return_data(assign_sy_portfolios(scores, panel), panel)
+    del universe, panel, scores
+    compute_sy_factor_returns(return_data).rename({"date": "eom"}).write_parquet(
+        monthly_factors_path
+    )
+    daily_return_data = build_daily_return_data(
+        paths,
+        return_data.with_columns(sec=pl.col("id")),
+        pl.col("w_month"),
+        label_cols=("mgmt_port", "perf_port", "smb_port"),
+    )
+    compute_sy_factor_returns(daily_return_data).write_parquet(daily_factors_path)

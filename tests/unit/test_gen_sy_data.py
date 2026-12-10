@@ -1,9 +1,10 @@
 """Unit tests for the Stambaugh-Yuan (SY) mispricing builder in ``aux_functions``.
 
 Covers the frame-in/frame-out stages: ``build_sy_panel``, ``compute_sy_percentiles``,
-``compute_sy_scores``, ``assign_sy_portfolios``, ``compute_sy_factor_returns`` and
+``compute_sy_scores``, ``assign_sy_portfolios``, ``build_sy_return_data``,
+``compute_sy_factor_returns`` and
 ``compute_sy_market_anomalies``. Inputs are small hand-built frames with hand-checked expected values.
-``load_sy_universe`` and ``build_sy_daily_holdings`` are not covered. The announcement-window, ROA and annual/market/announced
+``load_sy_universe`` is not covered. The announcement-window, ROA and annual/market/announced
 anomaly stages are tested on small parquet inputs written to the ``test_paths`` directories.
 """
 
@@ -20,6 +21,7 @@ from jkp.data.aux_functions import (
     _announcement_windows,
     assign_sy_portfolios,
     build_sy_panel,
+    build_sy_return_data,
     compute_sy_announced_anomalies,
     compute_sy_annual_anomalies,
     compute_sy_factor_returns,
@@ -327,9 +329,18 @@ def _legs(
     return df.drop("ret", "mktcap"), df.select("id", "eom", "ret", w="mktcap")
 
 
+def _return_data(assignments: pl.DataFrame, returns: pl.DataFrame) -> pl.DataFrame:
+    """build_sy_return_data on a panel whose sample rows are the returns rows."""
+    panel = returns.select("id", "eom", "ret", mktcap="w", sample=pl.lit(True))
+    return build_sy_return_data(assignments, panel)
+
+
+def _monthly(assignments: pl.DataFrame, returns: pl.DataFrame) -> pl.DataFrame:
+    return compute_sy_factor_returns(_return_data(assignments, returns)).rename({"date": "eom"})
+
+
 def _full(n: int | dict, excntry: str = XX, eom: date = date(2000, 1, 31)) -> pl.DataFrame:
-    assignments, returns = _legs(excntry, eom, n)
-    return compute_sy_factor_returns(assignments, returns.lazy(), "monthly")
+    return _monthly(*_legs(excntry, eom, n))
 
 
 class TestFactorReturns:
@@ -356,7 +367,7 @@ class TestFactorReturns:
             .with_columns(ret=pl.coalesce("r", "ret"), w=pl.coalesce("cap", "w"))
             .drop("r", "cap")
         )
-        out = compute_sy_factor_returns(assignments, returns.lazy(), "monthly")
+        out = _monthly(assignments, returns)
         vw = (0.0 * 1 + 0.1 * 1 + 0.2 * 2) / 4  # 0.125
         long_mean = (vw + 0.012) / 2
         assert out["mgmt_sy"][0] == pytest.approx(long_mean - 0.0315)
@@ -392,7 +403,7 @@ class TestFactorReturns:
     def test_countries_are_independent(self) -> None:
         a, ra = _legs("AAA", EOM, 3)
         b, rb = _legs("BBB", EOM, 2, first_id=1000)  # thin everywhere
-        out = compute_sy_factor_returns(pl.concat([a, b]), pl.concat([ra, rb]).lazy(), "monthly")
+        out = _monthly(pl.concat([a, b]), pl.concat([ra, rb]))
         assert out["excntry"].to_list() == ["AAA"]
 
     def test_null_returns_do_not_count_toward_the_minimum(self) -> None:
@@ -401,19 +412,19 @@ class TestFactorReturns:
         returns = returns.with_columns(
             ret=pl.when(pl.col("id") == first).then(None).otherwise(pl.col("ret"))
         )
-        out = compute_sy_factor_returns(assignments, returns.lazy(), "monthly")
+        out = _monthly(assignments, returns)
         assert out.height == 0
 
     def test_daily_uses_the_days_of_each_month(self) -> None:
-        assignments, returns = _legs(XX, EOM, SY_MIN_OBS_EXUS)
+        monthly = _return_data(*_legs(XX, EOM, SY_MIN_OBS_EXUS))
         days = [date(2000, 1, 3), date(2000, 1, 4)]
         daily = pl.concat(
             [
-                returns.with_columns(date=d, ret=pl.col("ret") * k)
+                monthly.with_columns(date=d, ret=pl.col("ret") * k)
                 for d, k in zip(days, (1, 2), strict=True)
             ]
         )
-        out = compute_sy_factor_returns(assignments, daily.lazy(), "daily")
+        out = compute_sy_factor_returns(daily)
         assert out.columns == ["excntry", "date", "smb_sy", "mgmt_sy", "perf_sy"]
         assert out["date"].to_list() == days
         assert out["mgmt_sy"].to_list() == pytest.approx([-0.02, -0.04])
