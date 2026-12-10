@@ -2,7 +2,7 @@
 Unit tests for the FF fiscal records.
 
 A firm that moves its fiscal-year-end reports two `datadate` in one calendar
-year. select_fiscal_records keeps one JKP record per (gvkey, year), the latest
+year. select_fiscal_records keeps one JKP record per (gvkey, formation_eom), the latest
 datadate, which removes the downstream `(id, eom)` fan-out. BE, OP and INV are
 JKP's values at the kept record.
 
@@ -55,12 +55,12 @@ def test_select_fiscal_records_latest_record_per_year():
         schema_overrides=dict.fromkeys(["be_x", "op", "at_gr1"], pl.Float64),
     )
     out = select_fiscal_records(jkp_acc)
-    assert out.select("gvkey", "year", "be").rows() == [
-        ("001", 2018, 1.0),
-        ("001", 2019, 3.0),
-        ("001", 2020, 4.0),
-        ("002", 2020, 5.0),
-        ("004", 2020, None),
+    assert out.select("gvkey", "formation_eom", "be").rows() == [
+        ("001", date(2019, 6, 30), 1.0),
+        ("001", date(2020, 6, 30), 3.0),
+        ("001", date(2021, 6, 30), 4.0),
+        ("002", date(2021, 6, 30), 5.0),
+        ("004", date(2021, 6, 30), None),
     ]
 
 
@@ -99,14 +99,15 @@ def test_select_fiscal_records_latest_known():
 
 
 def _comp(rows, latest: bool = True, latest_known: bool = True):
-    """rows: (gvkey, fiscal year, be, op, inv) with a December 31 fiscal year-end; by
-    default each the year's latest record and the latest known at June."""
+    """rows: (gvkey, fiscal year, be, op, inv) with a December 31 fiscal year-end,
+    entering the next June's sort; by default each the latest record and the latest
+    known at June."""
     return pl.DataFrame(
-        [(g, date(y, 12, 31), y, be, op, inv) for g, y, be, op, inv in rows],
+        [(g, date(y, 12, 31), date(y + 1, 6, 30), be, op, inv) for g, y, be, op, inv in rows],
         schema={
             "gvkey": pl.String,
             "datadate": pl.Date,
-            "year": pl.Int32,
+            "formation_eom": pl.Date,
             "be": pl.Float64,
             "op": pl.Float64,
             "inv": pl.Float64,
@@ -133,7 +134,10 @@ def test_ff_link_accounting_through_june_gvkey(test_paths):
     )
     comp = _comp([("001", y, 50.0 + y - 2018, 0.1, 0.2) for y in (2018, 2019, 2020)])
     out = link_accounting_to_securities(test_paths, comp)
-    assert out.select("id", "year", "be").rows() == [(10001, 2019, 51.0), (10001, 2020, 52.0)]
+    assert out.select("id", "formation_eom", "be").rows() == [
+        (10001, date(2020, 6, 30), 51.0),
+        (10001, date(2021, 6, 30), 52.0),
+    ]
 
 
 def test_ff_link_accounting_ex_us_security_links_through_june_gvkey(test_paths):
@@ -152,7 +156,9 @@ def test_ff_link_accounting_ex_us_security_links_through_june_gvkey(test_paths):
     )
     comp = _comp([("001", 2019, 50.0, 0.1, 0.2), ("002", 1962, 70.0, None, None)])
     out = link_accounting_to_securities(test_paths, comp)
-    assert out.select("id", "year", "gvkey", "be").rows() == [(20001, 2019, "001", 50.0)]
+    assert out.select("id", "formation_eom", "gvkey", "be").rows() == [
+        (20001, date(2020, 6, 30), "001", 50.0)
+    ]
 
 
 def test_ff_link_accounting_june_row_without_gvkey(test_paths):
@@ -340,9 +346,9 @@ def test_compute_ff_annual_characteristics_late_report_gives_way(test_paths: Dat
         schema_overrides={"id": pl.Int64},
     )
     out = compute_ff_annual_characteristics(test_paths, panel)
-    assert sorted(out.select("id", "port_year", "be").rows()) == [
-        (200100101, 2020, 40.0),
-        (200200101, 2020, 60.0),
+    assert sorted(out.select("id", "formation_eom", "be").rows()) == [
+        (200100101, date(2020, 6, 30), 40.0),
+        (200200101, date(2020, 6, 30), 60.0),
     ]
 
 
@@ -365,7 +371,9 @@ class TestEarlyLinks:
             "001",
             [(10001, date(1963, 6, 30), None), (10001, date(1965, 1, 31), "001")],
         )
-        assert out.select("id", "year", "gvkey").rows() == [(10001, 1962, "001")]
+        assert out.select("id", "formation_eom", "gvkey").rows() == [
+            (10001, date(1963, 6, 30), "001")
+        ]
 
     def test_no_early_link_after_gate(self, test_paths):
         # fy1970 feeds June 1971, after FF_CCM_BACKDATE_THROUGH.
@@ -420,7 +428,9 @@ class TestEarlyLinks:
         )
         comp = _comp([("001", 1962, 50.0, None, None), ("002", 1962, 70.0, None, None)])
         out = link_accounting_to_securities(test_paths, comp)
-        assert out.select("id", "year", "gvkey").rows() == [(10001, 1962, "001")]
+        assert out.select("id", "formation_eom", "gvkey").rows() == [
+            (10001, date(1963, 6, 30), "001")
+        ]
 
 
 # =============================================================================
