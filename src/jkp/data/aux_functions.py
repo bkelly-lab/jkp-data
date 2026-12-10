@@ -11475,21 +11475,33 @@ def _compustat_na_filter() -> pl.Expr:
     )
 
 
-def _ibes_gvkey_link(
-    ibes: pl.LazyFrame, sec: pl.LazyFrame, ibes_key: pl.Expr, comp_key: pl.Expr
+def _ibes_tickers_to_gvkeys(
+    ibes: pl.LazyFrame, security_master: pl.LazyFrame, ibes_key: pl.Expr, comp_key: pl.Expr
 ) -> pl.LazyFrame:
-    """IBES ticker -> gvkey through one identifier: IBES rows keyed by `ibes_key`
-    joined to security-master rows keyed by `comp_key`; per ticker the gvkeys with
-    the most matching IBES rows (several on a tie, which build_announcement_dates resolves
-    per announcement). Returns [ticker, gvkey]."""
-    keys = sec.filter(comp_key.is_not_null()).select(comp_key.alias("k"), "gvkey").unique()
+    """
+    Description:
+        IBES ticker -> gvkey through one identifier: the gvkeys whose securities
+        match the most IBES rows of the ticker (several on a tie, which
+        build_announcement_dates resolves per announcement).
+    Steps:
+        1) IBES rows keyed by ibes_key joined to security-master rows keyed by
+           comp_key.
+        2) Per ticker, the gvkeys with the most matching rows.
+    Output:
+        Lazy [ticker, gvkey].
+    """
+    identifiers = (
+        security_master.filter(comp_key.is_not_null())
+        .select(comp_key.alias("identifier"), "gvkey")
+        .unique()
+    )
     return (
         ibes.filter(pl.col("cusip").is_not_null())
-        .select("ticker", ibes_key.alias("k"))
-        .join(keys, on="k", how="inner")
+        .select("ticker", ibes_key.alias("identifier"))
+        .join(identifiers, on="identifier", how="inner")
         .group_by("ticker", "gvkey")
-        .agg(n=pl.len())
-        .filter(pl.col("n") == pl.col("n").max().over("ticker"))
+        .agg(n_rows=pl.len())
+        .filter(pl.col("n_rows") == pl.col("n_rows").max().over("ticker"))
         .select("ticker", "gvkey")
     )
 
@@ -11510,7 +11522,7 @@ def build_announcement_dates(paths: DataPaths) -> None:
            rows with QTR, SAN or ANN periodicity. Rows repeated across measures (EPS,
            FFO, ...) collapse to one.
         3) IBES ticker -> gvkey, searching both Compustat security masters (global
-           and North America): SEDOL, then CUSIP (_ibes_gvkey_link), then Compustat's
+           and North America): SEDOL, then CUSIP (_ibes_tickers_to_gvkeys), then Compustat's
            ibtic for tickers neither identifier links. The IBES cusip field holds
            either a 2-letter country code plus the first 6 SEDOL characters (matched
            to sedol[:6]) or an 8-character CUSIP (matched to cusip[:8]).
@@ -11523,7 +11535,7 @@ def build_announcement_dates(paths: DataPaths) -> None:
         datadate (Compustat datadate | IBES pends), fyearq, fqtr, fyr (Compustat only),
         rdq (Compustat rdq | IBES anndats), periodicity (Compustat rp | IBES pdicity)].
     """
-    parts = [
+    compustat_dates = (
         pl.scan_parquet(paths.raw_tables_dir / "comp_fundq.parquet")
         .filter(_compustat_na_filter())
         .select(
@@ -11536,7 +11548,7 @@ def build_announcement_dates(paths: DataPaths) -> None:
             rdq=pl.col("rdq").cast(pl.Date),
             periodicity=pl.col("rp").cast(pl.Utf8),
         )
-    ]
+    )
     # the link votes over these rows, so it sees the same rows the table keeps
     ibes = pl.scan_parquet(paths.raw_tables_dir / "ibes_actu_epsint.parquet").filter(
         (pl.col("usfirm") == 0)
@@ -11545,42 +11557,47 @@ def build_announcement_dates(paths: DataPaths) -> None:
         & pl.col("anndats").is_not_null()
         & pl.col("pends").is_not_null()
     )
-    sec = pl.concat(
+    security_master = pl.concat(
         [
             pl.scan_parquet(paths.raw_tables_dir / f).select("gvkey", "ibtic", "sedol", "cusip")
             for f in ("comp_g_security.parquet", "comp_security.parquet")
         ]
     ).with_columns(pl.col("gvkey").cast(pl.Utf8))
-    sedol_form = pl.col("cusip").str.contains(r"^[A-Z]{2}[0-9A-Z]{6}$")
-    by_sedol = _ibes_gvkey_link(
-        ibes.filter(sedol_form),
-        sec,
+    sedol_coded = pl.col("cusip").str.contains(r"^[A-Z]{2}[0-9A-Z]{6}$")
+    by_sedol = _ibes_tickers_to_gvkeys(
+        ibes.filter(sedol_coded),
+        security_master,
         pl.col("cusip").str.slice(2, 6),
         pl.col("sedol").str.slice(0, 6),
     )
-    by_cusip = _ibes_gvkey_link(
-        ibes.filter(~sedol_form), sec, pl.col("cusip"), pl.col("cusip").str.slice(0, 8)
+    by_cusip = _ibes_tickers_to_gvkeys(
+        ibes.filter(~sedol_coded),
+        security_master,
+        pl.col("cusip"),
+        pl.col("cusip").str.slice(0, 8),
     )
     by_ibtic = (
-        sec.filter(pl.col("ibtic").is_not_null() & pl.col("gvkey").is_not_null())
+        security_master.filter(pl.col("ibtic").is_not_null() & pl.col("gvkey").is_not_null())
         .select(pl.col("ibtic").alias("ticker"), "gvkey")
         .unique()
     )
-    link = by_sedol
-    for nxt in (by_cusip, by_ibtic):
-        link = pl.concat([link, nxt.join(link, on="ticker", how="anti")])
-    trading = (
+    ticker_gvkey = by_sedol
+    for fallback_link in (by_cusip, by_ibtic):
+        ticker_gvkey = pl.concat(
+            [ticker_gvkey, fallback_link.join(ticker_gvkey, on="ticker", how="anti")]
+        )
+    listed_months = (
         pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
-        .select(pl.col("gvkey").cast(pl.Utf8), "eom", trading=pl.lit(True))
+        .select(pl.col("gvkey").cast(pl.Utf8), "eom", listed=pl.lit(True))
         .unique()
     )
-    announcement = ["ticker", "pends", "anndats", "pdicity"]
-    parts.append(
-        ibes.join(link, on="ticker", how="inner")
+    announcement_key = ["ticker", "pends", "anndats", "pdicity"]
+    ibes_dates = (
+        ibes.join(ticker_gvkey, on="ticker", how="inner")
         .with_columns(eom=pl.col("anndats").cast(pl.Date).dt.month_end())
-        .join(trading, on=["gvkey", "eom"], how="left")
-        .sort([*announcement, pl.col("trading").is_null(), "gvkey"])
-        .unique(announcement, keep="first", maintain_order=True)
+        .join(listed_months, on=["gvkey", "eom"], how="left")
+        .sort([*announcement_key, pl.col("listed").is_null(), "gvkey"])
+        .unique(announcement_key, keep="first", maintain_order=True)
         .select(
             source=pl.lit("ibes"),
             gvkey="gvkey",
@@ -11594,7 +11611,9 @@ def build_announcement_dates(paths: DataPaths) -> None:
         .unique()
         .sort(["gvkey", "datadate", "rdq", "periodicity"])
     )
-    pl.concat(parts).sink_parquet(paths.interim_dir / "announcement_dates.parquet")
+    pl.concat([compustat_dates, ibes_dates]).sink_parquet(
+        paths.interim_dir / "announcement_dates.parquet"
+    )
 
 
 def _abr_calendar(paths: DataPaths) -> pl.LazyFrame:
