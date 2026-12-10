@@ -261,60 +261,19 @@ class TestFFInvEligible:
 
 
 class TestFFMomEligible:
-    """Tests for the mom eligibility in ff_sort_definitions()."""
+    """Tests for the mom eligibility in ff_sort_definitions(): the signal exists.
+    Positive ME at t-1 is required where the signal is built
+    (TestComputeFFMomentumSignalMonthly.test_nonpositive_lagged_me_nulls_mom)."""
 
-    def test_passes_with_valid_inputs(self):
-        """Returns True when mom_2_12 not null and me > 0."""
-        df = pl.DataFrame({"mom_2_12": [0.1], "me": [1.0]})
+    def test_passes_with_signal(self):
+        """True when mom_2_12 is not null."""
+        df = pl.DataFrame({"mom_2_12": [0.1]})
         assert _apply_eligible(df, "mom")[0] is True
 
     def test_mom_null_fails(self):
-        """Returns False when mom_2_12 is null."""
-        df = pl.DataFrame(
-            {"mom_2_12": [None], "me": [1.0]},
-            schema={"mom_2_12": pl.Float64, "me": pl.Float64},
-        )
+        """False when mom_2_12 is null."""
+        df = pl.DataFrame({"mom_2_12": [None]}, schema={"mom_2_12": pl.Float64})
         assert _apply_eligible(df, "mom")[0] is False
-
-    def test_me_zero_fails(self):
-        """Returns False when me == 0."""
-        df = pl.DataFrame({"mom_2_12": [0.1], "me": [0.0]})
-        assert _apply_eligible(df, "mom")[0] is False
-
-    def test_me_negative_fails(self):
-        """Returns False when me < 0."""
-        df = pl.DataFrame({"mom_2_12": [0.1], "me": [-1.0]})
-        assert _apply_eligible(df, "mom")[0] is False
-
-    def test_me_null_fails(self):
-        """Returns null (not True) when me is null — Polars null propagation."""
-        df = pl.DataFrame(
-            {"mom_2_12": [0.1], "me": [None]},
-            schema={"mom_2_12": pl.Float64, "me": pl.Float64},
-        )
-        assert _apply_eligible(df, "mom")[0] is not True
-
-    def test_both_null_fails(self):
-        """Returns null (not True) when both are null."""
-        df = pl.DataFrame(
-            {"mom_2_12": [None], "me": [None]},
-            schema={"mom_2_12": pl.Float64, "me": pl.Float64},
-        )
-        assert _apply_eligible(df, "mom")[0] is not True
-
-    def test_vectorised(self):
-        """Batch: True for valid row, False/null for invalid rows."""
-        df = pl.DataFrame(
-            {
-                "mom_2_12": [0.1, None, 0.1, 0.1],
-                "me": [1.0, 1.0, 0.0, None],
-            }
-        )
-        result = _apply_eligible(df, "mom")
-        assert result[0] is True
-        assert result[1] is not True  # mom_2_12 null
-        assert result[2] is False  # me == 0
-        assert result[3] is not True  # me null
 
 
 # =============================================================================
@@ -558,6 +517,22 @@ def test_assign_bucket_null_value_gets_no_label():
     df = pl.DataFrame({"v": [None, 9.0], "b30": [3.0] * 2, "b70": [7.0] * 2})
     out = df.select(af._assign_bucket("v", ["b30", "b70"], ["L", "M", "H"])).to_series()
     assert out.to_list() == [None, "H"]
+
+
+def test_assign_bucket_no_breakpoints_gets_no_label():
+    """A group without breakpoints (null first break) gets no label."""
+    df = pl.DataFrame({"v": [1.0, 9.0], "b30": [None, 3.0], "b70": [None, 7.0]})
+    out = df.select(af._assign_bucket("v", ["b30", "b70"], ["L", "M", "H"])).to_series()
+    assert out.to_list() == [None, "H"]
+
+
+def test_assign_bucket_ties_upper():
+    """ties="upper": a value on a breakpoint goes to the bucket above."""
+    df = pl.DataFrame({"v": [3.0, 7.0, 2.0], "b30": [3.0] * 3, "b70": [7.0] * 3})
+    lower = df.select(af._assign_bucket("v", ["b30", "b70"], [1, 2, 3])).to_series()
+    upper = df.select(af._assign_bucket("v", ["b30", "b70"], [1, 2, 3], ties="upper")).to_series()
+    assert lower.to_list() == [1, 2, 1]
+    assert upper.to_list() == [2, 3, 1]
 
 
 def test_long_short_spread_null_portfolio():
@@ -2330,6 +2305,14 @@ class TestComputeFFMomentumSignalMonthly:
         result = _run_monthly(panel).sort("date")
         assert result["me"].to_list() == [None, 1.0, 2.0]
         assert result["w"].to_list() == result["me"].to_list()
+
+    def test_nonpositive_lagged_me_nulls_mom(self):
+        """No signal when ME at t-1 is zero, negative or missing."""
+        me = [1.0] * 17 + [0.0, -1.0, None, 1.0]
+        panel = _make_monthly_panel(months=21).with_columns(me=pl.Series(me))
+        mom = _run_monthly(panel).sort("date")["mom_2_12"].to_list()
+        assert mom[17] is not None
+        assert mom[18:] == [None, None, None]
 
     def test_insufficient_history_yields_null_mom(self):
         """Less than 13 months of data -> mom_2_12 is null (not enough lags)."""

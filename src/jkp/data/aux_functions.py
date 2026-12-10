@@ -10739,8 +10739,8 @@ def ff_sort_definitions() -> dict[str, tuple[str, list[str], pl.Expr]]:
         - OP and INV: positive June ME and dec_universe (French requires June and
           December t-1 ME for all four FF5 sorts); OP also needs positive BE and
           positive BE plus minority interest.
-        - Momentum: the 2-12 signal and positive ME (ME at t-1 in the momentum frame,
-          compute_ff_momentum_signal).
+        - Momentum: the 2-12 signal, which compute_ff_momentum_signal gives only
+          with positive ME at t-1.
     Steps:
         1) One entry per sort.
     Output:
@@ -10756,7 +10756,7 @@ def ff_sort_definitions() -> dict[str, tuple[str, list[str], pl.Expr]]:
             me_ok & dec_ok & (pl.col("be") > 0) & pl.col("op").is_not_null(),
         ),
         "inv": ("inv", ["C", "N", "A"], me_ok & dec_ok & pl.col("inv").is_not_null()),
-        "mom": ("mom_2_12", ["L", "N", "H"], pl.col("mom_2_12").is_not_null() & me_ok),
+        "mom": ("mom_2_12", ["L", "N", "H"], pl.col("mom_2_12").is_not_null()),
     }
 
 
@@ -10811,28 +10811,37 @@ def compute_breakpoints(
     return out
 
 
-def _assign_bucket(val: str, breaks: list[str], labels: list[str] | list[int]) -> pl.Expr:
+def _assign_bucket(
+    val: str,
+    breaks: list[str],
+    labels: list[str] | list[int],
+    *,
+    ties: Literal["lower", "upper"] = "lower",
+) -> pl.Expr:
     """
     Description:
-        Ladder label of `val`: labels[i] for the first breaks[i] with val <= breaks[i],
-        else labels[-1]; null when val is null. Labels are strings (FF: "S", "L") or
-        integers (HXZ: 1, 2, 3).
+        Ladder label of `val`: labels[i] for the first breaks[i] with val <= breaks[i]
+        (ties="lower"; val < breaks[i] with ties="upper", so a value on a breakpoint
+        goes to the bucket above), else labels[-1]. Null when val is null or the
+        first breakpoint is, i.e. the group has no breakpoints. Labels are strings
+        (FF: "S", "L") or integers (HXZ: 1, 2, 3).
     Steps:
         1) Check len(labels) == len(breaks) + 1.
-        2) One when-branch per breakpoint.
+        2) Null without a value or breakpoints; then one when-branch per breakpoint.
     Output:
         A label expression.
     """
     if len(labels) != len(breaks) + 1:
         raise ValueError("labels must have exactly one more entry than breaks")
+    below = operator.le if ties == "lower" else operator.lt
     out = (
-        pl.when(pl.col(val).is_null())
+        pl.when(pl.col(val).is_null() | pl.col(breaks[0]).is_null())
         .then(pl.lit(None))
-        .when(pl.col(val) <= pl.col(breaks[0]))
+        .when(below(pl.col(val), pl.col(breaks[0])))
         .then(pl.lit(labels[0]))
     )
     for br, lab in zip(breaks[1:], labels[1:-1], strict=True):
-        out = out.when(pl.col(val) <= pl.col(br)).then(pl.lit(lab))
+        out = out.when(below(pl.col(val), pl.col(br))).then(pl.lit(lab))
     return out.otherwise(pl.lit(labels[-1]))
 
 
@@ -10855,7 +10864,7 @@ def assign_ff_portfolios(
     ports = {}
     for sort in sorts:
         signal, labels, eligible = ff_sort_definitions()[sort]
-        ports[f"{sort}_port"] = pl.when(eligible & pl.col(f"{sort}_lo").is_not_null()).then(
+        ports[f"{sort}_port"] = pl.when(eligible).then(
             size + _assign_bucket(signal, [f"{sort}_lo", f"{sort}_hi"], labels)
         )
     return (
