@@ -15019,12 +15019,13 @@ def load_sy_universe(paths: DataPaths) -> pl.LazyFrame:
         from SY_EXUS_START.
     Steps:
         1) World rows, the load_factor_universe rows of the month joined on (sec, eom).
-        2) sy_univ per row from is_us; nyse is a US NYSE listing; in_main, JKP's main
-           sample; scored, a row that can carry anomaly values and scores (US: price,
-           return and positive ME; elsewhere from SY_EXUS_START, with a country).
+        2) sy_univ per row from is_us; nyse is a US NYSE listing; sy_crsp, a US
+           security with CRSP data, the securities SY's US screens apply to; in_main,
+           JKP's main sample; scored, a row that can carry anomaly values and scores (US:
+           price, return and positive ME; elsewhere from SY_EXUS_START, with a country).
     Output:
-        Lazy [id, gvkey, excntry, eom, ret, me, prc, size_grp, source_crsp, sy_univ,
-        in_main, scored, nyse].
+        Lazy [id, gvkey, excntry, eom, ret, me, prc, size_grp, source_crsp, sy_crsp,
+        sy_univ, in_main, scored, nyse].
     """
     is_us = pl.col("excntry") == US_EXCNTRY
     ff = load_factor_universe(paths, "monthly").select(
@@ -15054,6 +15055,7 @@ def load_sy_universe(paths: DataPaths) -> pl.LazyFrame:
         prc=pl.col("prc").cast(pl.Float64).abs(),
         size_grp="size_grp",
         source_crsp="source_crsp",
+        sy_crsp=(is_us & (pl.col("source_crsp") == 1)).fill_null(False),
         sy_univ=(
             in_ff
             & pl.when(is_us)
@@ -15148,7 +15150,7 @@ def compute_sy_annual_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
            both years; act_lct_ok, act and lct reported; linked_ok, a CRSP security linked
            to the gvkey in the fiscal year-end month also has a linked acc_std_ann report 12
            months earlier.
-        2) Link each report to the securities that carry its gvkey on their world_msf row of
+        2) Link each report to the securities that carry its gvkey on their universe row of
            the fiscal year-end month (SY's link at the report date), in every country.
         3) US CRSP values are kept only where SY's screens hold: ACCRUAL_ADJ items_ok;
            ASSET_GROWTH, INVASSET, NOA, STOCK_ISSUE linked_ok; OSCORE act_lct_ok and
@@ -15160,17 +15162,8 @@ def compute_sy_annual_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
         universe) with at least one value.
     """
     annual = list(SY_ANNUAL_JKP_CHAR)
-    link = (
-        pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
-        .filter(pl.col("gvkey").is_not_null())
-        .select(
-            pl.col("gvkey").cast(pl.Utf8),
-            "id",
-            link_eom="eom",
-            sy_crsp=((pl.col("excntry") == US_EXCNTRY) & (pl.col("source_crsp") == 1)).fill_null(
-                False
-            ),
-        )
+    link = universe.filter(pl.col("gvkey").is_not_null()).select(
+        "gvkey", "id", "sy_crsp", link_eom="eom"
     )
     crsp_link = link.filter("sy_crsp").select("gvkey", "link_eom", "id")
     items = ["act", "che", "lct", "dlc", "txp"]
@@ -15273,8 +15266,8 @@ def compute_sy_market_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
         security-month, read from the security's own row of the source month, in or out
         of SY's universe.
     Steps:
-        1) Source rows: universe rows with market_chars_m; full_window: world_msf has a
-           return (ret_lag_dif == 1) in each of the SY_MOM_RETURNS months before the
+        1) Source rows: universe rows with market_chars_m; full_window: the universe has a
+           return (not spanning a gap) in each of the SY_MOM_RETURNS months before the
            source month.
         2) Join the source month eom - 1 (MOMENTUM) and eom - 5 (COMPOSITE_ISSUE); US CRSP
            MOMENTUM needs full_window (SY).
@@ -15282,16 +15275,9 @@ def compute_sy_market_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
         DataFrame [id, eom, MOMENTUM, COMPOSITE_ISSUE] on the universe rows.
     """
     month = pl.col("eom").dt.year() * 12 + pl.col("eom").dt.month()
-    ret_ok = pl.when(pl.col("ret_lag_dif") == 1).then(pl.col("ret")).is_not_null().cast(pl.Int32)
+    ret_ok = pl.col("ret").is_not_null().cast(pl.Int32)
     source = (
-        universe.select("id", "eom")
-        .join(
-            pl.scan_parquet(paths.interim_dir / "world_msf.parquet").select(
-                "id", "eom", "ret", "ret_lag_dif"
-            ),
-            on=["id", "eom"],
-            how="left",
-        )
+        universe.select("id", "eom", "ret")
         .join(
             pl.scan_parquet(paths.interim_dir / "market_chars_m.parquet").select(
                 "id", "eom", "ret_12_1", "eqnpo_12m"
@@ -15311,13 +15297,11 @@ def compute_sy_market_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
             composite_issue=-pl.col("eqnpo_12m"),
         )
     )
-    sy_crsp = ((pl.col("excntry") == US_EXCNTRY) & (pl.col("source_crsp") == 1)).fill_null(False)
     return (
         universe.select(
             "id",
             "eom",
-            "excntry",
-            "source_crsp",
+            "sy_crsp",
             mom_eom=pl.col("eom").dt.offset_by("-1mo").dt.month_end(),
             ci_eom=pl.col("eom").dt.offset_by("-5mo").dt.month_end(),
         )
@@ -15336,7 +15320,7 @@ def compute_sy_market_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
         .select(
             "id",
             "eom",
-            MOMENTUM=pl.when(~sy_crsp | pl.col("full_window")).then("momentum"),
+            MOMENTUM=pl.when(~pl.col("sy_crsp") | pl.col("full_window")).then("momentum"),
             COMPOSITE_ISSUE="composite_issue",
         )
         .collect()

@@ -891,19 +891,23 @@ def _annual_inputs(paths: DataPaths) -> None:
     )
 
 
+def _msf_universe(paths: DataPaths) -> pl.LazyFrame:
+    """The universe columns the anomaly stages read, from the staged world_msf rows."""
+    return pl.scan_parquet(paths.interim_dir / "world_msf.parquet").select(
+        "id",
+        "gvkey",
+        "eom",
+        ret=pl.when(pl.col("ret_lag_dif") == 1).then("ret"),
+        sy_crsp=(pl.col("excntry") == USA) & (pl.col("source_crsp") == 1),
+    )
+
+
 class TestComputeSyAnnualAnomalies:
     def test_report_screens_null_values_only_for_us_crsp_securities(
         self, test_paths: DataPaths
     ) -> None:
         _annual_inputs(test_paths)
-        universe = pl.DataFrame(
-            {
-                "id": [1, 2, 3, 4],
-                "eom": [D(2000, 6, 30)] * 4,
-                "excntry": [USA, USA, XX, USA],
-                "source_crsp": [1, 0, 0, 1],
-            }
-        ).lazy()
+        universe = _msf_universe(test_paths)
         out = compute_sy_annual_anomalies(test_paths, universe).sort("id")
         # id 1 (US CRSP, linked screen fails): NOA nulled, GP_ADJ (no screen) kept.
         # id 2 (US Compustat), id 3 (ex US): JKP's NOA kept. id 4 (US CRSP, screen met): kept.
@@ -921,9 +925,7 @@ class TestComputeSyAnnualAnomalies:
             id=pl.lit(5, pl.Int64)
         )
         _write(test_paths, "world_msf.parquet", pl.concat([msf, late]))
-        universe = pl.DataFrame(
-            {"id": [3, 5], "eom": [D(2000, 6, 30)] * 2, "excntry": [XX] * 2, "source_crsp": [0] * 2}
-        ).lazy()
+        universe = _msf_universe(test_paths).filter(pl.col("id").is_in([3, 5]))
         out = compute_sy_annual_anomalies(test_paths, universe)
         assert out["id"].to_list() == [3]
 
@@ -935,8 +937,8 @@ class TestSyMarketAnomalies:
         months = _month_ends(D(1999, 12, 31), D(2000, 12, 31))
         spec = [(1, USA, 1), (2, USA, 1), (3, XX, 0), (4, USA, 0)]
         msf = [
-            (i, e, 0.01, 2 if (e == D(2000, 2, 29) and i != 2) else 1)
-            for i, _, _ in spec
+            (i, f"G{i}", e, c, s, 0.01, 2 if (e == D(2000, 2, 29) and i != 2) else 1)
+            for i, c, s in spec
             for e in months
         ]
         _write(
@@ -944,7 +946,15 @@ class TestSyMarketAnomalies:
             "world_msf.parquet",
             pl.DataFrame(
                 msf,
-                schema={"id": pl.Int64, "eom": T, "ret": pl.Float64, "ret_lag_dif": pl.Int64},
+                schema={
+                    "id": pl.Int64,
+                    "gvkey": pl.Utf8,
+                    "eom": T,
+                    "excntry": pl.Utf8,
+                    "source_crsp": pl.Int64,
+                    "ret": pl.Float64,
+                    "ret_lag_dif": pl.Int64,
+                },
                 orient="row",
             ),
         )
@@ -962,11 +972,7 @@ class TestSyMarketAnomalies:
                 orient="row",
             ),
         )
-        universe = pl.DataFrame(
-            [(i, e, c, s) for i, c, s in spec for e in months],
-            schema={"id": pl.Int64, "eom": T, "excntry": pl.Utf8, "source_crsp": pl.Int64},
-            orient="row",
-        ).lazy()
+        universe = _msf_universe(test_paths)
         out = (
             compute_sy_market_anomalies(test_paths, universe)
             .filter(pl.col("eom") == D(2000, 12, 31))
