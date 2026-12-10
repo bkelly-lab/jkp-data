@@ -12706,7 +12706,7 @@ def compute_dhs_issuance_characteristics(
     )
 
     def latest_per_year(records: pl.LazyFrame) -> pl.LazyFrame:
-        return records.sort("gvkey", "fy", "datadate", "be_x").unique(
+        return records.sort("gvkey", "fy", "datadate").unique(
             ["gvkey", "fy"], keep="last", maintain_order=True
         )
 
