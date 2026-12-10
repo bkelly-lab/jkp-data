@@ -1534,9 +1534,55 @@ def _write_market_days(test_paths, excntry: str, days: list[date]) -> None:
     )
 
 
+def _grown_weight() -> pl.Expr:
+    """FF's daily weight: the monthly weight grown by the month's daily returns."""
+    return pl.col("w_month") * (1.0 + pl.col("ret")).cum_prod().shift(1).fill_null(1.0)
+
+
 class TestBuildFFDailyHoldings:
     """build_daily_return_data: the monthly holdings on every trading day of their
-    country, at the monthly weight grown by the daily returns."""
+    country, at the caller's daily weight (FF: the monthly weight grown by the daily
+    returns)."""
+
+    def test_other_weights_and_labels(self, test_paths):
+        """The previous trading day's ME (HXZ) and the monthly weight on every day (SY)
+        written as weight expressions; the label column repeats on every day. GBR
+        trades on July 1, 2 and 3; the stock has no ME on July 2."""
+        jul = [date(2020, 7, d) for d in (1, 2, 3)]
+        eom = date(2020, 7, 31)
+        gbr = {"excntry": "GBR", "source_crsp": 0, "eom": eom}
+        _write_market_days(test_paths, "GBR", jul)
+        _write_world_dsf(
+            test_paths,
+            [
+                {"id": 1, "date": jul[0], "ret": 0.1, "me": 110.0, **gbr},
+                {"id": 1, "date": jul[1], "ret": 0.0, "me": None, **gbr},
+                {"id": 1, "date": jul[2], "ret": 0.1, "me": 121.0, **gbr},
+            ],
+        )
+        monthly = pl.DataFrame(
+            {
+                "excntry": ["GBR"],
+                "id": [1],
+                "sec": [1],
+                "date": [eom],
+                "ret": [0.21],
+                "w": [100.0],
+                "port": ["SH"],
+            }
+        )
+        prior_day_me = (
+            pl.when(pl.col("me") > 0)
+            .then(pl.col("me"))
+            .forward_fill()
+            .shift(1)
+            .fill_null(pl.col("w_month"))
+        )
+        out = build_daily_return_data(test_paths, monthly, prior_day_me, ("port",)).sort("date")
+        assert out["w"].to_list() == [100.0, 110.0, 110.0]
+        assert out["port"].to_list() == ["SH"] * 3
+        out = build_daily_return_data(test_paths, monthly, pl.col("w_month"))
+        assert out["w"].to_list() == [100.0] * 3
 
     def test_held_every_trading_day_from_monthly_weight(self, test_paths):
         """GBR trades on July 1, 2 and 3. Stock 1 has no July 2 row and a July 3 return
@@ -1568,7 +1614,7 @@ class TestBuildFFDailyHoldings:
                 "w": [100.0, 50.0, 10.0, None],
             }
         )
-        out = build_daily_return_data(test_paths, monthly).sort("id", "date")
+        out = build_daily_return_data(test_paths, monthly, _grown_weight()).sort("id", "date")
         assert out["id"].to_list() == [1, 1, 1, 2, 2, 2]
         assert out["date"].to_list() == jul * 2
         assert out["ret"].to_list() == pytest.approx([0.1, 0.0, 0.2, -0.5, 0.0, 0.0])
@@ -1600,7 +1646,7 @@ class TestBuildFFDailyHoldings:
                 "w": [100.0, 50.0],
             }
         )
-        out = build_daily_return_data(test_paths, monthly).sort("id", "date")
+        out = build_daily_return_data(test_paths, monthly, _grown_weight()).sort("id", "date")
         assert out["date"].to_list() == [jul[0], jul[2]] * 2
         assert out["ret"].to_list() == pytest.approx([0.1, 1.5 * 1.2 * 1.1 - 1, 0.0, -0.5])
         assert out["w"].to_list() == pytest.approx([100.0, 110.0, 50.0, 50.0])

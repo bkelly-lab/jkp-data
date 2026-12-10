@@ -10299,14 +10299,29 @@ def build_ff_return_data(paths: DataPaths) -> pl.DataFrame:
     )
 
 
-def build_daily_return_data(paths: DataPaths, monthly_return_data: pl.DataFrame) -> pl.DataFrame:
+def build_daily_return_data(
+    paths: DataPaths,
+    monthly_return_data: pl.DataFrame,
+    weight: pl.Expr,
+    label_cols: tuple[str, ...] = (),
+) -> pl.DataFrame:
     """
     Description:
-        The daily rows of the June portfolios: the monthly holdings, so the daily
-        portfolio returns compound to the monthly ones. A holding with a monthly
-        return and weight is held on every trading day of its country that month,
-        at its monthly weight grown by its daily returns since the start of the
-        month. The returns are the security's world_dsf rows, whatever its daily
+        The daily rows of monthly holdings: a holding with a monthly return and
+        weight is held on every trading day of its country that month, with the
+        caller's labels (label_cols of monthly_return_data, e.g. portfolios) on each
+        day. Its daily weight is `weight`, evaluated per holding and month in date
+        order over w_month (the monthly weight), ret (the day's return, 0 when
+        missing) and me (the security's last world_dsf ME that day, null without
+        one). For example:
+        - grown (Fama-French): pl.col("w_month") * (1.0 + pl.col("ret")).cum_prod()
+          .shift(1).fill_null(1.0), the monthly weight grown by the daily returns
+          since the start of the month, so the daily portfolio returns compound to
+          the monthly ones;
+        - previous day's ME (Hou, Xue and Zhang): pl.when(pl.col("me") > 0)
+          .then(pl.col("me")).forward_fill().shift(1).fill_null(pl.col("w_month"));
+        - the monthly weight on every day (Stambaugh and Yuan): pl.col("w_month").
+        The returns are the security's world_dsf rows, whatever its daily
         flags: the monthly holdings already decide what is held, and a US class kept
         on its previous month's flags (in_sample_at_period_start_or_end) earns its
         returns to month end.
@@ -10324,11 +10339,10 @@ def build_daily_return_data(paths: DataPaths, monthly_return_data: pl.DataFrame)
            date itself or the next one, else the month's last.
         3) Daily returns compounded per security and trading day.
         4) The held rows on each trading day of their month, with that return (0
-           when missing).
-        5) w = the monthly weight x the month's cumulative (1 + ret) up to the
-           previous trading day.
+           when missing) and ME.
+        5) w = weight per holding and month, in date order.
     Output:
-        Eager [excntry, id, sec, date, ret, w].
+        Eager [excntry, id, sec, date, ret, w, *label_cols].
     """
     k = ["excntry", "id", "sec"]
     month = pl.col("date").dt.month_end()
@@ -10338,11 +10352,11 @@ def build_daily_return_data(paths: DataPaths, monthly_return_data: pl.DataFrame)
     held = (
         monthly_return_data.lazy()
         .filter(pl.col("ret").is_not_null() & (pl.col("w") > 0))
-        .select(*k, eom="date", w_month="w")
+        .select(*k, *label_cols, eom="date", w_month="w")
     )
     daily = (
         pl.scan_parquet(paths.interim_dir / "world_dsf.parquet")
-        .select("excntry", "date", "ret", sec=pl.col("id").cast(pl.Int64), eom=month)
+        .select("excntry", "date", "ret", "me", sec=pl.col("id").cast(pl.Int64), eom=month)
         .join(held.select("excntry", "sec", "eom"), on=["excntry", "sec", "eom"], how="semi")
         .drop("eom")
     )
@@ -10367,7 +10381,10 @@ def build_daily_return_data(paths: DataPaths, monthly_return_data: pl.DataFrame)
     rets = (
         daily.join(trading_day, on=["excntry", "date"])
         .group_by("excntry", "sec", date="trading_date")
-        .agg(ret=(1.0 + pl.col("ret").fill_null(0.0)).product() - 1.0)
+        .agg(
+            ret=(1.0 + pl.col("ret").fill_null(0.0)).product() - 1.0,
+            me=pl.col("me").sort_by("date").drop_nulls().last(),
+        )
     )
     return (
         held.join(days, on=["excntry", "eom"])
@@ -10377,12 +10394,8 @@ def build_daily_return_data(paths: DataPaths, monthly_return_data: pl.DataFrame)
             *k,
             "date",
             "ret",
-            w=pl.col("w_month")
-            * (1.0 + pl.col("ret"))
-            .cum_prod()
-            .shift(1)
-            .over([*k, "eom"], order_by="date")
-            .fill_null(1.0),
+            weight.over([*k, "eom"], order_by="date").alias("w"),
+            *label_cols,
         )
         .collect()
     )
@@ -11363,7 +11376,11 @@ def gen_ff_data(
         FACTOR_MIN_STOCKS_PF,
     ).rename({"date": "eom"}).write_parquet(monthly_factors_path)
     del monthly_momentum_assignments
-    daily_return_data = build_daily_return_data(paths, monthly_return_data)
+    daily_return_data = build_daily_return_data(
+        paths,
+        monthly_return_data,
+        pl.col("w_month") * (1.0 + pl.col("ret")).cum_prod().shift(1).fill_null(1.0),
+    )
     del monthly_return_data
 
     # 2) Daily: momentum and factor returns, with the June sorts, exits and holdings.
