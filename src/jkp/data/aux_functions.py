@@ -11705,6 +11705,53 @@ def load_announcement_dates(paths: DataPaths) -> pl.LazyFrame:
     )
 
 
+def _expand_to_rules(frame: pl.LazyFrame) -> pl.LazyFrame:
+    """
+    Description:
+        Which rule each security takes: a US security the US rule, a security
+        without CRSP data the ex-US rule, so a US security without CRSP data takes
+        both and _combine_rules chooses between them.
+    Steps:
+        1) One copy of each row per rule (us_rule).
+        2) The US-rule copy of US rows, the ex-US-rule copy of rows without CRSP
+           data.
+    Output:
+        Lazy frame with us_rule; needs us and crsp.
+    """
+    return frame.join(pl.LazyFrame({"us_rule": [True, False]}), how="cross").filter(
+        pl.when(pl.col("us_rule")).then("us").otherwise(~pl.col("crsp"))
+    )
+
+
+def _combine_rules(frame: pl.LazyFrame, keys: list[str], values: list[str]) -> pl.LazyFrame:
+    """
+    Description:
+        One row per keys from the per-rule rows of _expand_to_rules: each value
+        under the security's rule, and for a US security without CRSP data the
+        ex-US-rule value where the US rule gives none and its firm files with
+        Compustat Global (global_filer_fallback).
+    Steps:
+        1) Per keys: us, crsp, each value under each rule, and the ex-US rule's
+           global_filer.
+        2) global_filer_fallback per value.
+    Output:
+        Lazy [*keys, *values].
+    """
+    us_rule = pl.col("us_rule")
+    return (
+        frame.group_by(keys)
+        .agg(
+            pl.col("us", "crsp").first(),
+            *[pl.col(v).filter(us_rule).first().alias(f"{v}_us") for v in values],
+            *[pl.col(v).filter(~us_rule).first().alias(f"{v}_ex_us") for v in values],
+            global_filer=pl.col("global_filer").filter(~us_rule).first(),
+        )
+        .select(
+            *keys, *[global_filer_fallback(f"{v}_us", f"{v}_ex_us", 1).alias(v) for v in values]
+        )
+    )
+
+
 def link_announcements_to_securities(paths: DataPaths) -> pl.LazyFrame:
     """
     Description:
@@ -11718,7 +11765,8 @@ def link_announcements_to_securities(paths: DataPaths) -> pl.LazyFrame:
     Steps:
         1) Announcements with their age limit (ABR_MAX_AGE_MONTHS by periodicity)
            and link month.
-        2) Joined to world_msf at the link month; each rule on its securities.
+        2) Joined to the securities that carried the gvkey in the link month
+           (load_security_gvkeys), each rule on its securities (_expand_to_rules).
         3) global_filer: the fiscal period has a Compustat Global report
            (acc_std_ann or acc_std_qtr).
         4) The earliest announcement per (id, us_rule, datadate).
@@ -11754,24 +11802,17 @@ def link_announcements_to_securities(paths: DataPaths) -> pl.LazyFrame:
             "rdq",
             eom=pl.col("rdq").dt.month_end(),
             max_age=report_periodicity.replace_strict(ABR_MAX_AGE_MONTHS, return_dtype=pl.Int64),
+            us_rule=pl.col("source") == "comp_na",
             link_eom=pl.when(pl.col("source") == "comp_na")
             .then(pl.col("datadate"))
             .otherwise(pl.col("rdq"))
             .dt.month_end(),
         )
         .join(
-            pl.scan_parquet(interim / "world_msf.parquet").select(
-                "id",
-                "excntry",
-                link_eom="eom",
-                gvkey=pl.col("gvkey").cast(pl.Utf8),
-                crsp=pl.col("source_crsp") == 1,
+            _expand_to_rules(load_security_gvkeys(paths)).select(
+                "id", "excntry", "gvkey", "us", "us_rule", link_eom="eom"
             ),
-            on=["gvkey", "link_eom"],
-        )
-        .with_columns(us_rule=pl.col("source") == "comp_na", us=pl.col("excntry") == US_EXCNTRY)
-        .filter(
-            pl.when("us").then(pl.col("us_rule") | ~pl.col("crsp")).otherwise(~pl.col("us_rule"))
+            on=["gvkey", "link_eom", "us_rule"],
         )
         .join(
             global_periods,
@@ -11882,15 +11923,11 @@ def compute_announcement_returns(paths: DataPaths) -> None:
         interim/announcement_return.parquet: [id, eom, abr], one row per world_msf
         security-month with an abr.
     """
-    us_rule = pl.col("us_rule")
     by_rule = ["id", "us_rule"]
     carried_cols = ["datadate", "max_age", "abr", "global_filer"]
     announcements = link_announcements_to_securities(paths)
     in_force = (
-        load_security_gvkeys(paths)
-        .select("id", "eom", "us", "crsp")
-        .join(pl.LazyFrame({"us_rule": [True, False]}), how="cross")
-        .filter(pl.when(us_rule).then("us").otherwise(~pl.col("crsp")))
+        _expand_to_rules(load_security_gvkeys(paths).select("id", "eom", "us", "crsp"))
         .join(
             announcements.join(compute_abr_by_announcement(paths, announcements), on=["id", "rdq"])
             .sort(*by_rule, "eom", "datadate", "rdq")
@@ -11912,14 +11949,7 @@ def compute_announcement_returns(paths: DataPaths) -> None:
         .filter(year_month("eom") + 1 - year_month("datadate") <= pl.col("max_age"))
     )
     (
-        in_force.group_by("id", "eom")
-        .agg(
-            pl.col("us", "crsp").first(),
-            abr_us=pl.col("abr").filter(us_rule).first(),
-            abr_ex_us=pl.col("abr").filter(~us_rule).first(),
-            global_filer=pl.col("global_filer").filter(~us_rule).first(),
-        )
-        .select("id", "eom", abr=global_filer_fallback("abr_us", "abr_ex_us", 1))
+        _combine_rules(in_force, ["id", "eom"], ["abr"])
         .filter(pl.col("abr").is_not_null())
         .sort("id", "eom")
         .sink_parquet(paths.interim_dir / "announcement_return.parquet")
@@ -12740,8 +12770,6 @@ def build_dhs_panel(paths: DataPaths, first_year: int = DHS_FIRST_YEAR) -> pl.Da
         Eager [excntry, id, date, ret, me, me_lag1, bp_pool, is_fin, fin_lag1,
         fin_june].
     """
-    previous_month = pl.col("date").dt.offset_by("-1mo").dt.month_end()
-    lag_ok = pl.col("date").shift(1).over("id", order_by="date") == previous_month
     industry_codes = pl.scan_parquet(paths.interim_dir / "world_msf.parquet").select(
         pl.col("id").cast(pl.Int64), "excntry", "sic", "naics", "gics", "eom"
     )
@@ -12780,8 +12808,8 @@ def build_dhs_panel(paths: DataPaths, first_year: int = DHS_FIRST_YEAR) -> pl.Da
         .with_columns(fin_june=pl.coalesce("fin_june", "is_fin"))
         .sort("id", "date")
         .with_columns(
-            me_lag1=pl.when(lag_ok).then(pl.col("me").shift(1).over("id", order_by="date")),
-            fin_lag1=pl.when(lag_ok).then(pl.col("is_fin").shift(1).over("id", order_by="date")),
+            me_lag1=previous_month_value("me", "id"),
+            fin_lag1=previous_month_value("is_fin", "id"),
         )
         .select(
             "excntry",
@@ -12863,8 +12891,8 @@ def link_dhs_reports_to_securities(
         3) The latest report per (id, us_rule, year); be_prev, the previous fiscal
            year's be_x of the security (US rule) or of the gvkey (ex-US rule).
     Output:
-        Lazy [id, us_rule, us, crsp, gvkey, datadate, source, be_x, csho_gr1, year,
-        be_prev].
+        Lazy [gvkey, datadate, source, be_x, csho_gr1, year, compustat_fyear,
+        us_rule, id, us, crsp, be_prev]; compustat_fyear is Compustat's fiscal year.
     """
     us_rule = pl.col("us_rule")
     by_rule = ["id", "us_rule"]
@@ -12872,43 +12900,48 @@ def link_dhs_reports_to_securities(
     compustat_fyear = pl.col("datadate").dt.year() - (pl.col("datadate").dt.month() <= 5).cast(
         pl.Int32
     )
+    # US rule: the fiscal period end; ex-US rule: the June after the fiscal year
     link_month = (
         pl.when(us_rule)
         .then(pl.col("datadate").dt.month_end())
-        .otherwise(pl.date(pl.col("year") + 1, 6, 30))
+        .otherwise(pl.col("datadate").dt.offset_by("1y").dt.replace(month=6, day=30))
     )
-    security_gvkeys = (
-        load_security_gvkeys(paths)
-        .join(pl.LazyFrame({"us_rule": [True, False]}), how="cross")
-        .filter(pl.when(us_rule).then("us").otherwise(~pl.col("crsp")))
-    )
-    reports_in_sample = reports.filter(
+    linked_cols = [
+        "gvkey",
+        "datadate",
+        "source",
+        "be_x",
+        "csho_gr1",
+        "year",
+        "compustat_fyear",
+        "us_rule",
+        "id",
+        "us",
+        "crsp",
+    ]
+    security_gvkeys = _expand_to_rules(load_security_gvkeys(paths))
+    reports_in_sample = reports.with_columns(compustat_fyear=compustat_fyear).filter(
         pl.when(us_rule)
-        .then(compustat_fyear >= first_year)
+        .then(pl.col("compustat_fyear") >= first_year)
         .otherwise(pl.col("year") + 1 >= first_year)
     )
-    at_link_month = (
-        reports_in_sample.with_columns(link_month=link_month)
-        .join(
-            security_gvkeys.filter(pl.col("gvkey").is_not_null()),
-            left_on=["us_rule", "gvkey", "link_month"],
-            right_on=["us_rule", "gvkey", "eom"],
-        )
-        .drop("link_month")
-    )
+    at_link_month = reports_in_sample.join(
+        security_gvkeys.filter(pl.col("gvkey").is_not_null()),
+        left_on=["us_rule", "gvkey", link_month],
+        right_on=["us_rule", "gvkey", "eom"],
+    ).select(linked_cols)
     june_securities = security_gvkeys.filter(~us_rule & (pl.col("eom").dt.month() == 6)).select(
         "id", year=pl.col("eom").dt.year().cast(pl.Int32) - 1
     )
     # a report goes to the securities that carried its gvkey at the end of its fiscal period
     at_fiscal_end = (
         reports_in_sample.filter(~us_rule)
-        .with_columns(period_end=pl.col("datadate").dt.month_end())
         .join(
             security_gvkeys.filter(pl.col("gvkey").is_not_null()),
-            left_on=["us_rule", "gvkey", "period_end"],
+            left_on=["us_rule", "gvkey", pl.col("datadate").dt.month_end()],
             right_on=["us_rule", "gvkey", "eom"],
         )
-        .drop("period_end")
+        .select(linked_cols)
         .join(june_securities, on=["id", "year"], how="semi")
         .join(at_link_month.filter(~us_rule), on=["id", "year"], how="anti")
     )
@@ -13010,9 +13043,8 @@ def compute_dhs_issuance_characteristics(
     """
     us_rule = pl.col("us_rule")
     by_rule = ["id", "us_rule"]
-    security_months = (
-        pl.scan_parquet(paths.interim_dir / "world_data_prelim.parquet")
-        .select(
+    security_months = _expand_to_rules(
+        pl.scan_parquet(paths.interim_dir / "world_data_prelim.parquet").select(
             "eom",
             "ret",
             "ret_lag_dif",
@@ -13022,13 +13054,8 @@ def compute_dhs_issuance_characteristics(
             us=pl.col("excntry") == US_EXCNTRY,
             crsp=pl.col("source_crsp") == 1,
         )
-        .join(pl.LazyFrame({"us_rule": [True, False]}), how="cross")
-        .filter(pl.when(us_rule).then("us").otherwise(~pl.col("crsp")))
     )
     linked_reports = link_dhs_reports_to_securities(paths, select_dhs_reports(paths), first_year)
-    compustat_fyear = pl.col("datadate").dt.year() - (pl.col("datadate").dt.month() <= 5).cast(
-        pl.Int32
-    )
     valid_ns = (pl.col("be_prev") >= 0) & (pl.col("csho_gr1").log1p() != 0)
     return (
         linked_reports.select(
@@ -13036,7 +13063,7 @@ def compute_dhs_issuance_characteristics(
             "us",
             "crsp",
             port_year=pl.col("year") + 1,
-            ns=pl.when(valid_ns & (~us_rule | (compustat_fyear > first_year))).then(
+            ns=pl.when(valid_ns & (~us_rule | (pl.col("compustat_fyear") > first_year))).then(
                 pl.col("csho_gr1").log1p()
             ),
             global_filer=pl.col("source") == "GLOBAL",
@@ -13046,19 +13073,7 @@ def compute_dhs_issuance_characteristics(
             on=[*by_rule, "port_year"],
             how="left",
         )
-        .group_by("id", "port_year")
-        .agg(
-            pl.col("us", "crsp").first(),
-            *[pl.col(s).filter(us_rule).first().alias(f"{s}_us") for s in ("ns", "ir")],
-            *[pl.col(s).filter(~us_rule).first().alias(f"{s}_ex_us") for s in ("ns", "ir")],
-            global_filer=pl.col("global_filer").filter(~us_rule).first(),
-        )
-        .select(
-            "id",
-            "port_year",
-            ns=global_filer_fallback("ns_us", "ns_ex_us", 1),
-            ir=global_filer_fallback("ir_us", "ir_ex_us", 1),
-        )
+        .pipe(_combine_rules, ["id", "port_year"], ["ns", "ir"])
         .filter(pl.col("ns").is_not_null() | pl.col("ir").is_not_null())
         .collect()
     )
@@ -13086,7 +13101,7 @@ def assign_dhs_fin_portfolios(
     monthly_panel: pl.DataFrame,
     issuance_characteristics: pl.DataFrame,
     size_medians: pl.DataFrame,
-    min_stocks_bp: int = FACTOR_MIN_STOCKS_BP,
+    min_stocks_bp: int,
 ) -> pl.DataFrame:
     """
     Description:
@@ -13183,7 +13198,7 @@ def assign_dhs_pead_portfolios(
     monthly_panel: pl.DataFrame,
     pead_signal: pl.DataFrame,
     size_medians: pl.DataFrame,
-    min_stocks_bp: int = FACTOR_MIN_STOCKS_BP,
+    min_stocks_bp: int,
 ) -> pl.DataFrame:
     """
     Description:
@@ -13246,19 +13261,27 @@ def build_dhs_return_data(
     Steps:
         1) The FIN and PEAD portfolios on the panel rows; keep rows in either.
     Output:
-        Eager [excntry, id, date, ret, fin_port, pead_port, w].
+        Eager [excntry, id, date, ret, w, fin_port, pead_port, sec]; sec = id, each
+        security its own stock (build_daily_return_data reads it).
     """
     return (
         monthly_panel.join(fin_assignments, on=["id", "date"], how="left")
         .join(pead_assignments, on=["id", "date"], how="left")
         .filter(pl.col("fin_port").is_not_null() | pl.col("pead_port").is_not_null())
-        .select("excntry", "id", "date", "ret", "fin_port", "pead_port", w="me_lag1")
+        .select(
+            "excntry",
+            "id",
+            "date",
+            "ret",
+            w="me_lag1",
+            fin_port="fin_port",
+            pead_port="pead_port",
+            sec="id",
+        )
     )
 
 
-def compute_dhs_factor_returns(
-    return_data: pl.DataFrame, min_stocks_pf: int = FACTOR_MIN_STOCKS_PF
-) -> pl.DataFrame:
+def compute_dhs_factor_returns(return_data: pl.DataFrame, min_stocks_pf: int) -> pl.DataFrame:
     """
     Description:
         FIN and PEAD returns per (excntry, date) from their six size x signal
@@ -13276,17 +13299,16 @@ def compute_dhs_factor_returns(
     """
     labels = [f"{size}{signal}" for size in "SB" for signal in "LMH"]
     held = return_data.filter(pl.col("w").is_finite() & pl.col("ret").is_finite())
-    fin = compute_portfolio_returns(held, "fin", labels, min_stocks_pf)
-    pead = compute_portfolio_returns(held, "pead", labels, min_stocks_pf)
+    legs = [compute_portfolio_returns(held, s, labels, min_stocks_pf) for s in ("fin", "pead")]
     return (
-        fin.select("excntry", "date", fin_dhs=_long_short_spread("fin", ["SL", "BL"], ["SH", "BH"]))
-        .join(
-            pead.select(
-                "excntry", "date", pead_dhs=_long_short_spread("pead", ["SH", "BH"], ["SL", "BL"])
-            ),
-            on=["excntry", "date"],
-            how="full",
-            coalesce=True,
+        functools.reduce(
+            lambda a, b: a.join(b, on=["excntry", "date"], how="full", coalesce=True), legs
+        )
+        .select(
+            "excntry",
+            "date",
+            fin_dhs=_long_short_spread("fin", ["SL", "BL"], ["SH", "BH"]),
+            pead_dhs=_long_short_spread("pead", ["SH", "BH"], ["SL", "BL"]),
         )
         .sort("excntry", "date")
     )
@@ -13331,22 +13353,26 @@ def gen_dhs_data(
         FACTOR_MIN_STOCKS_BP,
     )
     fin_assignments = assign_dhs_fin_portfolios(
-        monthly_panel, issuance_characteristics, size_medians
+        monthly_panel, issuance_characteristics, size_medians, FACTOR_MIN_STOCKS_BP
     )
-    pead_assignments = assign_dhs_pead_portfolios(monthly_panel, pead_signal, size_medians)
+    pead_assignments = assign_dhs_pead_portfolios(
+        monthly_panel, pead_signal, size_medians, FACTOR_MIN_STOCKS_BP
+    )
     del issuance_characteristics, pead_signal, size_medians
     monthly_return_data = build_dhs_return_data(monthly_panel, fin_assignments, pead_assignments)
     del monthly_panel, fin_assignments, pead_assignments
-    compute_dhs_factor_returns(monthly_return_data).rename({"date": "eom"}).write_parquet(
-        monthly_factors_path
-    )
+    compute_dhs_factor_returns(monthly_return_data, FACTOR_MIN_STOCKS_PF).rename(
+        {"date": "eom"}
+    ).write_parquet(monthly_factors_path)
     daily_return_data = build_daily_return_data(
         paths,
-        monthly_return_data.with_columns(sec=pl.col("id")),
+        monthly_return_data,
         pl.col("w_month") * (1.0 + pl.col("ret")).cum_prod().shift(1).fill_null(1.0),
         label_cols=("fin_port", "pead_port"),
     )
-    compute_dhs_factor_returns(daily_return_data).write_parquet(daily_factors_path)
+    compute_dhs_factor_returns(daily_return_data, FACTOR_MIN_STOCKS_PF).write_parquet(
+        daily_factors_path
+    )
 
 
 def _build_industry_daily_returns(
