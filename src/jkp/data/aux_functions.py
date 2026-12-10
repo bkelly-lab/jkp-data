@@ -10132,9 +10132,10 @@ def load_factor_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) ->
           breakpoint pool needs both (build_ff_firm_panel), HXZ's only bp_pool.
           last_day_prc, false on a monthly row priced before the month's last
           trading day, keeps the row out of portfolio formation
-          (build_ff_firm_panel). active_rw and hxz_start are
-          HXZ's rule columns, which FF doesn't use (build_hxz_panel). ret_lag_dif is the world file's, as in every country: JKP sets it to 1 on
-          every CRSP row, so the gap rule never nulls a US return.
+          (build_ff_firm_panel). active_rw (monthly only) and hxz_start are
+          HXZ's rule columns, which FF doesn't use (build_hxz_panel). ret_lag_dif
+          is the world file's, as in every country: JKP sets it to 1 on every CRSP
+          row, so the gap rule never nulls a US return.
         - Elsewhere: JKP's main sample (common stock, main observation, primary
           security, main exchange). Monthly, as in the US, a security keeps a month
           in which it was common, main observation and on the main exchange at the
@@ -10144,7 +10145,7 @@ def load_factor_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) ->
           security; last_day_prc and bp_screen are true. size_grp small, large or
           mega forms the breakpoint pool (daily rows take it from the previous
           month's world_msf row, the latest known on every day of the month).
-          active_rw is true and hxz_start HXZ_ROW_START.
+          active_rw (monthly) is true and hxz_start HXZ_ROW_START.
         Returns are JKP's: in the US, CIZ's return plus CRSP's delisting return, and
         -30% where a bad delisting has none (prepare_crsp_sf).
     Steps:
@@ -10158,7 +10159,7 @@ def load_factor_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) ->
         3) Each rule column set per row by whether it is a CRSP row; id = permco in the US.
     Output:
         Lazy [excntry, id, sec, date, ret, me, me_company, prc, ret_lag_dif, w_cls,
-        bp_pool, bp_screen, last_day_prc, active_rw, hxz_start],
+        bp_pool, bp_screen, last_day_prc, active_rw (monthly only), hxz_start],
         one row per US class or other security.
     """
     monthly = freq == "monthly"
@@ -10203,7 +10204,6 @@ def load_factor_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) ->
             caldt=pl.col("dlycaldt").cast(pl.Date),
             date=pl.col("dlycaldt").cast(pl.Date),
             last_day_prc=pl.lit(True),
-            active_rw=pl.lit(True),
         )
     main_sample = (pl.col("common") == 1) & (pl.col("obs_main") == 1) & (pl.col("exch_main") == 1)
     listed = pl.when(crsp).then(pl.col("common") == 1).otherwise(main_sample)
@@ -10246,7 +10246,11 @@ def load_factor_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) ->
             .alias("bp_pool"),
             pl.when(crsp).then(pl.col("bp_screen")).otherwise(True).alias("bp_screen"),
             pl.when(crsp).then(pl.col("last_day_prc")).otherwise(True).alias("last_day_prc"),
-            pl.when(crsp).then(pl.col("active_rw")).otherwise(True).alias("active_rw"),
+            *(
+                [pl.when(crsp).then(pl.col("active_rw")).otherwise(True).alias("active_rw")]
+                if monthly
+                else []
+            ),
             pl.when(crsp)
             .then(pl.lit(HXZ_US_START))
             .otherwise(pl.lit(HXZ_ROW_START))
@@ -12251,12 +12255,10 @@ def assign_hxz_june_portfolios(
         "excntry",
         "id",
         "formation_eom",
-        size_port=pl.when(pl.col("sort_elig") & pl.col("sizemedn").is_not_null())
+        size_port=pl.when(pl.col("sort_elig"))
         .then(_assign_bucket("me", ["sizemedn"], [1, 2]))
         .cast(pl.Int64),
-        inv_port=pl.when(
-            pl.col("sort_elig") & pl.col("inv").is_not_null() & pl.col("inv_lo").is_not_null()
-        )
+        inv_port=pl.when(pl.col("sort_elig"))
         .then(_assign_bucket("inv", ["inv_lo", "inv_hi"], [1, 2, 3]))
         .cast(pl.Int64),
     )
@@ -12290,17 +12292,16 @@ def assign_hxz_roe_portfolios(
         .with_columns(roe_elig=~pl.col("fin_lag1") & pl.col("roe").is_not_null())
     )
     roe_breaks = country_breakpoints(
-        roe_months,
+        roe_months.filter(pl.col("pool_lag1").fill_null(False) & pl.col("roe_elig")),
         [("roe", FACTOR_BP_LO_Q, "roe_lo"), ("roe", FACTOR_BP_HI_Q, "roe_hi")],
         group_keys=keys,
-        pool=pl.col("pool_lag1").fill_null(False) & pl.col("roe_elig"),
         min_stocks=min_stocks_bp,
     )
     return roe_months.join(roe_breaks, on=keys, how="left").select(
         "excntry",
         "id",
         "date",
-        roe_port=pl.when(pl.col("roe_elig") & pl.col("roe_lo").is_not_null())
+        roe_port=pl.when(pl.col("roe_elig"))
         .then(_assign_bucket("roe", ["roe_lo", "roe_hi"], [1, 2, 3]))
         .cast(pl.Int64),
     )

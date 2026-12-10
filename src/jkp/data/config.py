@@ -259,8 +259,8 @@ ROLLING_DAILY_SPECS: list[tuple[str, int, list[str]]] = [
 US_EXCNTRY = "USA"
 
 # Minimums of the factor builders: min firms per (excntry, formation date) for
-# breakpoints, and per (excntry, date, bucket) for the VW legs. Both builders apply
-# them in every country.
+# breakpoints, and per (excntry, date, bucket) for the VW legs. The FF, HXZ and DHS
+# builders apply them in every country; SY has its own SY_MIN_* rules.
 FACTOR_MIN_STOCKS_BP = 10
 FACTOR_MIN_STOCKS_PF = 3
 
