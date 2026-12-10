@@ -11823,28 +11823,27 @@ def load_hxz_security_months(paths: DataPaths) -> pl.DataFrame:
         security's gvkey, its company (firm: the CRSP permco, as in the FF builder;
         null outside CRSP) and its ME, read once for the I/A and Roe stages.
     Steps:
-        1) world_msf [id, eom, gvkey, me]; firm = permco on CRSP rows; us = excntry
-           USA; crsp = a CRSP row.
+        1) The shared security-gvkey table (load_security_gvkeys: id, eom, gvkey,
+           us, crsp) with world_msf's me and, on CRSP rows, firm = permco.
         2) me_prev: the ME at the end of the previous calendar month, null when the
            security has no row there.
     Output:
-        Eager [id, eom, gvkey, firm, us, crsp, me, me_prev].
+        Eager [id, eom, gvkey, us, crsp, me, firm, me_prev].
     """
-    crsp = pl.col("source_crsp") == 1
+    firm_me = pl.scan_parquet(paths.interim_dir / "world_msf.parquet").select(
+        pl.col("id").cast(pl.Int64),
+        "eom",
+        "me",
+        firm=pl.when(pl.col("source_crsp") == 1).then(pl.col("permco")).cast(pl.Int64),
+    )
     return (
-        pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
-        .select(
-            pl.col("id").cast(pl.Int64),
-            "eom",
-            "me",
-            gvkey=pl.col("gvkey").cast(pl.Utf8),
-            firm=pl.when(crsp).then(pl.col("permco")).cast(pl.Int64),
-            us=pl.col("excntry") == US_EXCNTRY,
-            crsp=crsp,
+        load_security_gvkeys(paths)
+        .join(firm_me, on=["id", "eom"], how="left")
+        .with_columns(
             me_prev=pl.when(
                 pl.col("eom").shift(1).over("id", order_by="eom")
                 == pl.col("eom").dt.offset_by("-1mo").dt.month_end()
-            ).then(pl.col("me").shift(1).over("id", order_by="eom")),
+            ).then(pl.col("me").shift(1).over("id", order_by="eom"))
         )
         .collect()
     )
