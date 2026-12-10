@@ -13191,7 +13191,7 @@ def assign_dhs_fin_portfolios(
     )
     ns_lo, ns_hi, ir_breakpoints = (
         country_breakpoints(
-            june_pool, spec, group_keys=formation_keys, pool=signal, min_stocks=min_stocks_bp
+            june_pool.filter(signal), spec, group_keys=formation_keys, min_stocks=min_stocks_bp
         )
         for spec, signal in [
             ([("ns", DHS_NS_NEG_BREAKPOINT, "ns_lo")], pl.col("ns") < 0),
@@ -13200,14 +13200,12 @@ def assign_dhs_fin_portfolios(
         ]
     )
     ns_class = (
-        pl.when((pl.col("ns") < 0) & pl.col("ns_lo").is_not_null())
+        pl.when(pl.col("ns") < 0)
         .then(_assign_bucket("ns", ["ns_lo"], ["L", "M"]))
-        .when((pl.col("ns") > 0) & pl.col("ns_hi").is_not_null())
+        .when(pl.col("ns") > 0)
         .then(_assign_bucket("ns", ["ns_hi"], ["M", "H"]))
     )
-    ir_class = pl.when(pl.col("ir").is_not_null() & pl.col("ir_lo").is_not_null()).then(
-        _assign_bucket("ir", ["ir_lo", "ir_hi"], ["L", "M", "H"])
-    )
+    ir_class = _assign_bucket("ir", ["ir_lo", "ir_hi"], ["L", "M", "H"])
     class_cols = pl.col("ns_class", "ir_class")
     issuance_class = (
         sorted_months.sort("id", "date")
@@ -13233,9 +13231,7 @@ def assign_dhs_fin_portfolios(
     june_median = size_medians.filter(pl.col("date").dt.month() == 6).select(
         "excntry", "sizemedn", formation_eom="date"
     )
-    size = pl.when(pl.col("sizemedn").is_not_null()).then(
-        _assign_bucket("me_june", ["sizemedn"], ["S", "B"])
-    )
+    size = _assign_bucket("me_june", ["sizemedn"], ["S", "B"])
     return (
         sorted_months.join(issuance_class, on=["id", "formation_eom"])
         .join(june_me, on=["id", "formation_eom"], how="left")
@@ -13277,18 +13273,15 @@ def assign_dhs_pead_portfolios(
         date=pl.col("date").dt.offset_by("1mo").dt.month_end()
     ).join(pead_signal, on=["id", "date"])
     breakpoints = country_breakpoints(
-        previous_month_rows,
+        previous_month_rows.filter(in_pool),
         [("abr", abr_lo_q, "abr_lo"), ("abr", abr_hi_q, "abr_hi")],
         group_keys=month_keys,
-        pool=in_pool,
         min_stocks=min_stocks_bp,
     )
     previous_median = size_medians.select(
         "excntry", "sizemedn", date=pl.col("date").dt.offset_by("1mo").dt.month_end()
     )
-    size = pl.when(pl.col("sizemedn").is_not_null()).then(
-        _assign_bucket("me_lag1", ["sizemedn"], ["S", "B"])
-    )
+    size = _assign_bucket("me_lag1", ["sizemedn"], ["S", "B"])
     return (
         sorted_months.join(breakpoints, on=month_keys)
         .join(previous_median, on=month_keys, how="left")
