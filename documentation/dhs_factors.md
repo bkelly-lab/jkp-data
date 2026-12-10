@@ -48,10 +48,15 @@ aux_functions.py:
 1. `build_announcement_dates` and `compute_announcement_returns`, pipeline steps
    run from main.py before `gen_dhs_data`, write
    `interim/announcement_return.parquet`, which holds JKP's `abr`
-   characteristic. The HXZ q-factors (documentation/hxz_factors.md) use the same
-   announcement dates.
+   characteristic. `compute_announcement_returns` links the announcements to
+   securities (`link_announcements_to_securities`), computes `abr` per
+   announcement (`compute_abr_by_announcement`) and carries it forward by month.
+   The HXZ q-factors (documentation/hxz_factors.md) use the same announcement
+   dates.
 2. `build_dhs_panel` builds the monthly stock panel.
-3. `compute_dhs_issuance_characteristics` builds the two FIN signals and
+3. `compute_dhs_issuance_characteristics` builds the two FIN signals from the
+   reports (`select_dhs_reports`), their link to securities
+   (`link_dhs_reports_to_securities`) and IR (`compute_dhs_ir`), and
    `compute_dhs_pead_signal` the PEAD signal, the `abr` of the month before the
    holding month.
 4. `assign_dhs_fin_portfolios` and `assign_dhs_pead_portfolios` form the FIN and
