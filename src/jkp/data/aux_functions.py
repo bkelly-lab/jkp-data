@@ -12802,8 +12802,8 @@ def build_dhs_panel(paths: DataPaths, first_year: int = DHS_FIRST_YEAR) -> pl.Da
         Eager [excntry, id, date, ret, me, me_lag1, bp_pool, is_fin, fin_lag1,
         fin_june].
     """
-    industry_codes = pl.scan_parquet(paths.interim_dir / "world_msf.parquet").select(
-        pl.col("id").cast(pl.Int64), "excntry", "sic", "naics", "gics", "eom"
+    financial = pl.scan_parquet(paths.interim_dir / "world_msf.parquet").select(
+        pl.col("id").cast(pl.Int64), "eom", is_fin=is_financial()
     )
     return (
         load_factor_universe(paths, "monthly")
@@ -12822,18 +12822,12 @@ def build_dhs_panel(paths: DataPaths, first_year: int = DHS_FIRST_YEAR) -> pl.Da
             & (pl.col("date").dt.year() >= first_year)
         )
         .with_columns(me=pl.when("last_day_prc").then(pl.col("me")))
-        .join(
-            industry_codes.select("id", "sic", "naics", "gics", date="eom"),
-            on=["id", "date"],
-            how="left",
-        )
-        .with_columns(is_fin=is_financial(), formation_eom=formation_eom())
+        .join(financial.rename({"eom": "date"}), on=["id", "date"], how="left")
+        .with_columns(formation_eom=formation_eom())
         # FIN's screen at formation: the stock's last world_msf month up to the June
         .sort("formation_eom")
         .join_asof(
-            industry_codes.select("id", formation_eom="eom", fin_june=is_financial()).sort(
-                "formation_eom"
-            ),
+            financial.select("id", formation_eom="eom", fin_june="is_fin").sort("formation_eom"),
             on="formation_eom",
             by="id",
         )
@@ -12994,8 +12988,10 @@ def link_dhs_reports_to_securities(
             on=["gvkey", "formation_eom"],
             how="left",
         )
-        .with_columns(be_prev=pl.when(us_rule).then("be_prev_security").otherwise("be_prev_gvkey"))
-        .drop("be_prev_security", "be_prev_gvkey")
+        .select(
+            *linked_cols,
+            be_prev=pl.when(us_rule).then("be_prev_security").otherwise("be_prev_gvkey"),
+        )
     )
 
 
@@ -13011,7 +13007,7 @@ def compute_dhs_ir(
         counting from first_year.
     Steps:
         1) Per security and rule, the months with a return over the DHS_IR_MONTHS
-           months to each month, and the first month of that window.
+           calendar months to each month.
         2) June rows from first_year; IR, null under the US rule without every
            return.
         3) The be_x of the security's report of the year before the June.
@@ -13025,17 +13021,12 @@ def compute_dhs_ir(
         & (pl.col("ret_lag_dif") == 1)
         & (pl.col("eom").dt.year() >= first_year)
     )
-    has_all_returns = (pl.col("months_with_return") == DHS_IR_MONTHS) & (
-        pl.col("window_start")
-        == pl.col("eom").dt.offset_by(f"-{DHS_IR_MONTHS - 1}mo").dt.month_end()
-    )
-    ir_window = {"partition_by": by_rule, "order_by": "eom"}
+    has_all_returns = pl.col("months_with_return") == DHS_IR_MONTHS
     return (
         security_months.with_columns(
             months_with_return=counts_for_ir.cast(pl.Int32)
-            .rolling_sum(DHS_IR_MONTHS, min_samples=DHS_IR_MONTHS)
-            .over(**ir_window),
-            window_start=pl.col("eom").shift(DHS_IR_MONTHS - 1).over(**ir_window),
+            .rolling_sum_by("eom", f"{DHS_IR_MONTHS}mo")
+            .over(by_rule)
         )
         .filter((pl.col("eom").dt.month() == 6) & (pl.col("eom").dt.year() >= first_year))
         .select(*by_rule, formation_eom="eom", ir=pl.when(~us_rule | has_all_returns).then("ir"))
