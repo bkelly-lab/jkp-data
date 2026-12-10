@@ -12731,8 +12731,8 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
            every country.
         4) is_fin, which decides sort eligibility, from JKP's world_msf industry
            codes (is_financial). fin_lag1 is is_fin in the previous calendar month,
-           when the Roe sort is formed; the security's own month when it has no row
-           there.
+           when the Roe sort is formed, so only known information decides it, as
+           in the DHS builder; null when the security has no row there.
     Output:
         Eager [excntry, id, date, ret, me, me_lag1, bp_pool, pool_lag1, is_fin,
         fin_lag1, hxz_start].
@@ -12775,7 +12775,7 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
         "pool_lag1",
         "hxz_start",
         is_fin=is_fin,
-        fin_lag1=pl.coalesce(previous_month_value(is_fin, "id"), is_fin),
+        fin_lag1=previous_month_value(is_fin, "id"),
     ).collect()
 
 
@@ -13167,7 +13167,8 @@ def assign_hxz_roe_portfolios(
         1) Every month of the monthly panel joined to the Roe table
            (compute_hxz_roe_by_month) on (id, month end); eligible when not
            financial at the end of the previous month, when the sort is formed
-           (fin_lag1), with a Roe.
+           (fin_lag1), with a Roe. A stock without a row in the previous month
+           (fin_lag1 null) is not sorted.
         2) Roe 30th and 70th percentiles over the eligible stocks that were in the
            breakpoint pool at the end of the previous month, when the sort is formed
            (pool_lag1; country_breakpoints), each with min_stocks_bp stocks.
