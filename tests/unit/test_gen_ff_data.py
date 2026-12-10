@@ -1753,6 +1753,7 @@ class TestAssignFFPortfolios:
 # =============================================================================
 
 
+_BM_LABELS = ["SL", "SM", "SH", "BL", "BM", "BH"]
 _BM_BUCKETS = ["bm_SL", "bm_SM", "bm_SH", "bm_BL", "bm_BM", "bm_BH"]
 
 
@@ -1778,12 +1779,14 @@ class TestComputeFFPortfolioReturns:
     def test_vw_return_formula(self, tolerance):
         """VW return = sum(ret*w)/sum(w) per bucket: (0.1*1 + 0.2*3) / 4 = 0.175."""
         frame = _leg_frame([{"id": 1, "ret": 0.1, "w": 1.0}, {"id": 2, "ret": 0.2, "w": 3.0}])
-        result = compute_portfolio_returns(frame, "bm", 1)
+        result = compute_portfolio_returns(frame, "bm", _BM_LABELS, 1)
         np.testing.assert_allclose(result["bm_SH"][0], 0.175, **tolerance.TIGHT)
 
     def test_missing_buckets_filled_with_null(self):
         """Buckets absent from data are filled with null (not dropped)."""
-        result = compute_portfolio_returns(_leg_frame([{"id": 1, "ret": 0.1, "w": 1.0}]), "bm", 1)
+        result = compute_portfolio_returns(
+            _leg_frame([{"id": 1, "ret": 0.1, "w": 1.0}]), "bm", _BM_LABELS, 1
+        )
         for col in _BM_BUCKETS:
             assert col in result.columns
         assert result["bm_SL"][0] is None
@@ -1791,7 +1794,7 @@ class TestComputeFFPortfolioReturns:
     def test_us_below_min_stocks_gated(self):
         """The US is gated like every country: a 1-stock bucket is null."""
         result = compute_portfolio_returns(
-            _leg_frame([{"id": 1, "ret": 0.05, "w": 1.0}]), "bm", FACTOR_MIN_STOCKS_PF
+            _leg_frame([{"id": 1, "ret": 0.05, "w": 1.0}]), "bm", _BM_LABELS, FACTOR_MIN_STOCKS_PF
         )
         assert result["bm_SH"][0] is None
 
@@ -1801,7 +1804,7 @@ class TestComputeFFPortfolioReturns:
             {"excntry": "GBR", "id": i, "ret": 0.1, "w": 1.0}
             for i in range(FACTOR_MIN_STOCKS_PF - 1)
         ]
-        result = compute_portfolio_returns(_leg_frame(rows), "bm", FACTOR_MIN_STOCKS_PF)
+        result = compute_portfolio_returns(_leg_frame(rows), "bm", _BM_LABELS, FACTOR_MIN_STOCKS_PF)
         gbr = result.filter(pl.col("excntry") == "GBR")
         assert len(gbr) > 0
         assert gbr["bm_SH"][0] is None
@@ -1809,7 +1812,7 @@ class TestComputeFFPortfolioReturns:
     def test_classes_of_one_firm_count_once(self):
         """Two classes of firm 1 are one unit: below FACTOR_MIN_STOCKS_PF units, null."""
         rows = [{"id": 1, "ret": 0.1, "w": 1.0}] * FACTOR_MIN_STOCKS_PF
-        result = compute_portfolio_returns(_leg_frame(rows), "bm", FACTOR_MIN_STOCKS_PF)
+        result = compute_portfolio_returns(_leg_frame(rows), "bm", _BM_LABELS, FACTOR_MIN_STOCKS_PF)
         assert result["bm_SH"][0] is None
 
     def test_row_at_min_stocks_not_nulled(self):
@@ -1817,7 +1820,7 @@ class TestComputeFFPortfolioReturns:
         rows = [
             {"excntry": "GBR", "id": i, "ret": 0.1, "w": 1.0} for i in range(FACTOR_MIN_STOCKS_PF)
         ]
-        result = compute_portfolio_returns(_leg_frame(rows), "bm", FACTOR_MIN_STOCKS_PF)
+        result = compute_portfolio_returns(_leg_frame(rows), "bm", _BM_LABELS, FACTOR_MIN_STOCKS_PF)
         gbr = result.filter(pl.col("excntry") == "GBR")
         assert len(gbr) == 1
         assert gbr["bm_SH"][0] is not None
@@ -1826,14 +1829,14 @@ class TestComputeFFPortfolioReturns:
         """Rows with null ret are excluded from VW computation."""
         frame = _leg_frame([{"id": 1, "ret": None, "w": 10.0}, {"id": 2, "ret": 0.1, "w": 1.0}])
         np.testing.assert_allclose(
-            compute_portfolio_returns(frame, "bm", 1)["bm_SH"][0], 0.1, rtol=1e-9
+            compute_portfolio_returns(frame, "bm", _BM_LABELS, 1)["bm_SH"][0], 0.1, rtol=1e-9
         )
 
     def test_zero_w_excluded(self):
         """Rows with w == 0 are excluded from VW computation."""
         frame = _leg_frame([{"id": 1, "ret": 999.0, "w": 0.0}, {"id": 2, "ret": 0.05, "w": 1.0}])
         np.testing.assert_allclose(
-            compute_portfolio_returns(frame, "bm", 1)["bm_SH"][0], 0.05, rtol=1e-9
+            compute_portfolio_returns(frame, "bm", _BM_LABELS, 1)["bm_SH"][0], 0.05, rtol=1e-9
         )
 
     def test_null_port_excluded(self):
@@ -1842,12 +1845,14 @@ class TestComputeFFPortfolioReturns:
             [{"id": 1, "ret": 999.0, "w": 1.0, "bm_port": None}, {"id": 2, "ret": 0.05, "w": 1.0}]
         )
         np.testing.assert_allclose(
-            compute_portfolio_returns(frame, "bm", 1)["bm_SH"][0], 0.05, rtol=1e-9
+            compute_portfolio_returns(frame, "bm", _BM_LABELS, 1)["bm_SH"][0], 0.05, rtol=1e-9
         )
 
     def test_output_schema(self):
         """Output has excntry, date, and all 6 prefixed B/M buckets."""
-        result = compute_portfolio_returns(_leg_frame([{"id": 1, "ret": 0.1, "w": 1.0}]), "bm", 1)
+        result = compute_portfolio_returns(
+            _leg_frame([{"id": 1, "ret": 0.1, "w": 1.0}]), "bm", _BM_LABELS, 1
+        )
         assert result.columns == ["excntry", "date", *_BM_BUCKETS]
 
 

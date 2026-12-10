@@ -11187,21 +11187,22 @@ def assign_ff_momentum_portfolios(
     return assign_ff_portfolios(momentum_data, momentum_breakpoints, ["mom"])
 
 
-def compute_portfolio_returns(frame: pl.DataFrame, sort: str, min_stocks_pf: int) -> pl.DataFrame:
+def compute_portfolio_returns(
+    frame: pl.DataFrame, sort: str, buckets: list[str], min_stocks_pf: int
+) -> pl.DataFrame:
     """
     Description:
-        One sort's six value-weighted portfolio returns per (excntry, date), over
-        rows with a return and a positive weight. A portfolio with fewer than
-        min_stocks_pf units (firms in the US) is null, in every country; a portfolio nobody holds
-        that date is a null column.
+        One sort's value-weighted portfolio returns per (excntry, date), one per
+        label in buckets (the values of <sort>_port), over rows with a return and a
+        positive weight. A portfolio with fewer than min_stocks_pf units (firms in
+        the US) is null, in every country; a portfolio nobody holds that date is a
+        null column.
     Steps:
         1) Value-weighted return per (excntry, date, bucket), null below min_stocks_pf.
         2) Pivot to one column per bucket, adding null columns for missing ones.
     Output:
-        [excntry, date, <sort>_SL, ...] in the order S then B, low to high.
+        [excntry, date, <sort>_<bucket> for each bucket], in the order of buckets.
     """
-    labels = ff_sort_definitions()[sort][1]
-    buckets = [f"{size}{label}" for size in "SB" for label in labels]
     port = pl.col(f"{sort}_port")
     wide = (
         frame.filter((pl.col("w") > 0) & pl.col("ret").is_not_null() & port.is_not_null())
@@ -11303,10 +11304,11 @@ def compute_ff_factor_returns(
         .join(june_exits, on=["excntry", "id", "sec", "port_year"], how="left")
         .filter(pl.col("exit_eom").is_null() | (pl.col("date").dt.month_end() < pl.col("exit_eom")))
     )
-    legs = [compute_portfolio_returns(held, s, min_stocks_pf) for s in FF_JUNE_SORTS] + [
-        compute_portfolio_returns(momentum_assignments, "mom", min_stocks_pf)
-    ]
-    labels = {s: ff_sort_definitions()[s][1] for s in FF_JUNE_SORTS}
+    labels = {s: ff_sort_definitions()[s][1] for s in [*FF_JUNE_SORTS, "mom"]}
+    buckets = {s: [f"{size}{lab}" for size in "SB" for lab in labels[s]] for s in labels}
+    legs = [
+        compute_portfolio_returns(held, s, buckets[s], min_stocks_pf) for s in FF_JUNE_SORTS
+    ] + [compute_portfolio_returns(momentum_assignments, "mom", buckets["mom"], min_stocks_pf)]
     smb = {
         s: _long_short_spread(s, [f"S{lab}" for lab in labels[s]], [f"B{lab}" for lab in labels[s]])
         for s in FF_JUNE_SORTS
