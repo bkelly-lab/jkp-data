@@ -7316,27 +7316,26 @@ def country_breakpoints(
     specs: list[tuple[str, float, str]],
     *,
     group_keys: list[str],
-    pool: pl.Expr,
-    min_stocks: int,
+    min_stocks: int | None = None,
 ) -> pl.DataFrame | pl.LazyFrame:
     """
     Description:
-        Per-`group_keys` QUANTILE_DISC breakpoints over the rows selected by `pool`;
-        specs = [(col, quantile, alias)]. Groups with fewer than `min_stocks` pool
-        stocks are dropped.
+        Per-`group_keys` QUANTILE_DISC breakpoints over every row of df: the caller
+        keeps only its breakpoint pool. specs = [(col, quantile, alias)]. When
+        min_stocks is given, groups with fewer rows are dropped.
     Steps:
-        1) Keep the pool rows and the columns the specs read.
-        2) One Polars SQL aggregation per group, with HAVING COUNT(*) >= min_stocks.
+        1) Keep the group keys and the columns the specs read.
+        2) One Polars SQL aggregation per group, with HAVING COUNT(*) >= min_stocks
+           when min_stocks is given.
     Output:
         [*group_keys, <alias> ...], one row per group, eager or lazy as df.
     """
     breaks_sql = ", ".join(f"QUANTILE_DISC({c}, {q}) AS {a}" for c, q, a in specs)
     cols = list(dict.fromkeys(c for c, _, _ in specs))
     gk = ", ".join(group_keys)
-    return (
-        df.filter(pool)
-        .select(*group_keys, *cols)
-        .sql(f"SELECT {gk}, {breaks_sql} FROM self GROUP BY {gk} HAVING COUNT(*) >= {min_stocks}")
+    having = "" if min_stocks is None else f" HAVING COUNT(*) >= {min_stocks}"
+    return df.select(*group_keys, *cols).sql(
+        f"SELECT {gk}, {breaks_sql} FROM self GROUP BY {gk}{having}"
     )
 
 
@@ -7368,10 +7367,9 @@ def sort_ff_style(char, min_stocks_bp, min_stocks_pf, date_col, data, sf):
         .otherwise(pl.lit("low"))
     ).alias("char_pf")
     bp_stocks = country_breakpoints(
-        data,
+        data.filter(c1),
         [(f"{char}_l", 0.3, "bp_p30"), (f"{char}_l", 0.7, "bp_p70")],
         group_keys=["excntry_l", "eom"],
-        pool=c1,
         min_stocks=min_stocks_bp,
     )
     data = (
@@ -10762,8 +10760,8 @@ def ff_sort_definitions() -> dict[str, tuple[str, list[str], pl.Expr]]:
         - OP and INV: positive June ME and dec_universe (French requires June and
           December t-1 ME for all four FF5 sorts); OP also needs positive BE and
           positive BE plus minority interest.
-        - Momentum: the 2-12 signal and positive ME (ME at t-1 in the momentum frame,
-          compute_ff_momentum_signal).
+        - Momentum: the 2-12 signal, which compute_ff_momentum_signal gives only
+          with positive ME at t-1.
     Steps:
         1) One entry per sort.
     Output:
@@ -10779,7 +10777,7 @@ def ff_sort_definitions() -> dict[str, tuple[str, list[str], pl.Expr]]:
             me_ok & dec_ok & (pl.col("be") > 0) & pl.col("op").is_not_null(),
         ),
         "inv": ("inv", ["C", "N", "A"], me_ok & dec_ok & pl.col("inv").is_not_null()),
-        "mom": ("mom_2_12", ["L", "N", "H"], pl.col("mom_2_12").is_not_null() & me_ok),
+        "mom": ("mom_2_12", ["L", "N", "H"], pl.col("mom_2_12").is_not_null()),
     }
 
 
@@ -10790,14 +10788,14 @@ def size_breakpoints(frame: pl.DataFrame, size_pool: pl.Expr, min_stocks_bp: int
         its breakpoint pool, bp_pool) with ME > 0, with min_stocks_bp stocks in
         every country.
     Steps:
-        1) One country_breakpoints call over the pool.
+        1) One country_breakpoints call over the pool rows.
     Output:
         [excntry, date, sizemedn], one row per country-date with enough stocks.
     """
     keys = ["excntry", "date"]
     spec = [("me", 0.50, "sizemedn")]
-    pool = size_pool & (pl.col("me") > 0)
-    return country_breakpoints(frame, spec, group_keys=keys, pool=pool, min_stocks=min_stocks_bp)
+    pool = frame.filter(size_pool & (pl.col("me") > 0))
+    return country_breakpoints(pool, spec, group_keys=keys, min_stocks=min_stocks_bp)
 
 
 def compute_breakpoints(
@@ -10825,38 +10823,46 @@ def compute_breakpoints(
     out = size_breakpoints(frame, size_pool, min_stocks_bp)
     for sort, (signal, eligible) in sorts.items():
         bps = country_breakpoints(
-            frame,
+            frame.filter(pl.col("bp_pool") & eligible),
             [(signal, FACTOR_BP_LO_Q, f"{sort}_lo"), (signal, FACTOR_BP_HI_Q, f"{sort}_hi")],
             group_keys=keys,
-            pool=pl.col("bp_pool") & eligible,
             min_stocks=min_stocks_bp,
         )
         out = out.join(bps, on=keys, how="left")
     return out
 
 
-def _assign_bucket(val: str, breaks: list[str], labels: list[str] | list[int]) -> pl.Expr:
+def _assign_bucket(
+    val: str,
+    breaks: list[str],
+    labels: list[str] | list[int],
+    *,
+    ties: Literal["lower", "upper"] = "lower",
+) -> pl.Expr:
     """
     Description:
-        Ladder label of `val`: labels[i] for the first breaks[i] with val <= breaks[i],
-        else labels[-1]; null when val is null. Labels are strings (FF: "S", "L") or
-        integers (HXZ: 1, 2, 3).
+        Ladder label of `val`: labels[i] for the first breaks[i] with val <= breaks[i]
+        (ties="lower"; val < breaks[i] with ties="upper", so a value on a breakpoint
+        goes to the bucket above), else labels[-1]. Null when val is null or the
+        first breakpoint is, i.e. the group has no breakpoints. Labels are strings
+        (FF: "S", "L") or integers (HXZ: 1, 2, 3).
     Steps:
         1) Check len(labels) == len(breaks) + 1.
-        2) One when-branch per breakpoint.
+        2) Null without a value or breakpoints; then one when-branch per breakpoint.
     Output:
         A label expression.
     """
     if len(labels) != len(breaks) + 1:
         raise ValueError("labels must have exactly one more entry than breaks")
+    below = operator.le if ties == "lower" else operator.lt
     out = (
-        pl.when(pl.col(val).is_null())
+        pl.when(pl.col(val).is_null() | pl.col(breaks[0]).is_null())
         .then(pl.lit(None))
-        .when(pl.col(val) <= pl.col(breaks[0]))
+        .when(below(pl.col(val), pl.col(breaks[0])))
         .then(pl.lit(labels[0]))
     )
     for br, lab in zip(breaks[1:], labels[1:-1], strict=True):
-        out = out.when(pl.col(val) <= pl.col(br)).then(pl.lit(lab))
+        out = out.when(below(pl.col(val), pl.col(br))).then(pl.lit(lab))
     return out.otherwise(pl.lit(labels[-1]))
 
 
@@ -10879,7 +10885,7 @@ def assign_ff_portfolios(
     ports = {}
     for sort in sorts:
         signal, labels, eligible = ff_sort_definitions()[sort]
-        ports[f"{sort}_port"] = pl.when(eligible & pl.col(f"{sort}_lo").is_not_null()).then(
+        ports[f"{sort}_port"] = pl.when(eligible).then(
             size + _assign_bucket(signal, [f"{sort}_lo", f"{sort}_hi"], labels)
         )
     return (
