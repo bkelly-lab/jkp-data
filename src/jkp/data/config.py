@@ -530,13 +530,8 @@ SY_EXUS_EXCLUDED_SIZE_GRP = "nano"
 SY_EXUS_SIZE_POOL_GRPS = ["small", "large", "mega"]
 # SY: an annual report sorts months SY_LAG_M + 1 to SY_LAG_M + 12 after its period end.
 SY_LAG_M = 4
-# SY: a report without an announcement date counts as announced at the end of the third
-# month after its period end.
-SY_RDQ_FALLBACK_M = 3
 # SY: DISTRESS needs the 12 months of excess returns its EXRETAVG averages.
 SY_DISTRESS_MIN_SEC_MONTHS = 12
-# Ours: ex-US quarterly niq_at times 4, the annual scale of the ni_atl1 fallback.
-SY_ROA_QTR_SCALE = 4
 # SY: a US quarter has ROA only if the previous quarter ended less than 6 months earlier.
 SY_ROA_MAX_QTR_GAP_M = 6
 # SY: an anomaly's percentiles need 30 ranking-sample values in the month (US). Ours: 10 per

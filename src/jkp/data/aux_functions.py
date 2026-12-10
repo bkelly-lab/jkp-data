@@ -103,9 +103,7 @@ from .config import (
     SY_MIN_STKS_US,
     SY_MOM_RETURNS,
     SY_POSITIVE_ANOMALIES,
-    SY_RDQ_FALLBACK_M,
     SY_ROA_MAX_QTR_GAP_M,
-    SY_ROA_QTR_SCALE,
     SY_SCORE_HIGH_Q,
     SY_SCORE_LOW_Q,
     SY_SIZE_Q,
@@ -7090,11 +7088,6 @@ def add_distress_acc_inputs(df: pl.LazyFrame, quarterly: bool) -> pl.LazyFrame:
     )
 
 
-def _month_diff(a: pl.Expr, b: pl.Expr) -> pl.Expr:
-    """Whole calendar months from b to a."""
-    return (a.dt.year() - b.dt.year()) * 12 + (a.dt.month() - b.dt.month())
-
-
 def _distress_market_panel(msf: pl.LazyFrame, sp500: pl.LazyFrame) -> pl.LazyFrame:
     """
     Description:
@@ -7139,8 +7132,8 @@ def _distress_market_panel(msf: pl.LazyFrame, sp500: pl.LazyFrame) -> pl.LazyFra
             PRICE=pl.col("prc").clip(upper_bound=DISTRESS_PRICE_CAP).log(),
         )
         .with_columns(
-            __gap=_month_diff(pl.col("eom"), pl.col("eom").shift(1).over("gvkey")),
-            **{c: pl.col(c).shift(1).over("gvkey") for c in lagged},
+            __gap=year_month("eom") - year_month("eom").shift(1).over("gvkey", order_by="eom"),
+            **{c: pl.col(c).shift(1).over("gvkey", order_by="eom") for c in lagged},
         )
         .with_columns(pl.when(pl.col("__gap") == 1).then(pl.col(c)).alias(c) for c in lagged)
         .select("gvkey", "id", "excntry", "eom", *lagged)
@@ -7207,14 +7200,9 @@ def _announcement_windows(
            accounting stage; of reports with the same datadate, the quarterly one.
         2) Announcement date: US rule, the earliest Compustat NA rdq (acc_std_qtr); ex-US
            rule, the shared announcement date (_report_announcements: any source, at most
-           ANNOUNCEMENT_MAX_LAG_MONTHS after the period end). Missing, or not after
-           datadate: the end of the REPORT_FALLBACK_MONTHS-th month after datadate.
-        3) Window, per firm and rule: from the month after the announcement month until the
-           month before the next report becomes usable; the last report until it is stale.
-           Of reports first usable in the same month, the latest datadate is kept.
-        4) stale: the month is more than the firm's reporting interval plus REPORT_STALE_EXTRA_MONTHS
-           months after datadate, the interval being the months since the previous report
-           under the rule, at most 12 (first report: 3 if quarterly, 12 if annual).
+           ANNOUNCEMENT_MAX_LAG_MONTHS after the period end).
+        3) The months each report is in force per firm and rule, and stale
+           (report_windows, by gvkey and us).
     Output:
         LazyFrame [gvkey, us, datadate, eom, source, *values, stale]; datadate and source
         (Compustat "NA" or "GLOBAL") are those of the report in force.
@@ -7225,12 +7213,7 @@ def _announcement_windows(
         .group_by(pl.col("gvkey").cast(pl.Utf8), "datadate")
         .agg(pl.col("rdq").min())
     )
-    ann = pl.when("us").then("rdq").otherwise("announced")
-    interval = _month_diff(pl.col("datadate"), pl.col("datadate").shift(1).over("gvkey", "us"))
-    cap_months = pl.coalesce(
-        interval.clip(upper_bound=12), pl.when("quarterly").then(3).otherwise(12)
-    )
-    return (
+    return report_windows(
         reports.filter(pl.any_horizontal(pl.col(values).is_not_null()))
         .with_columns(us=pl.lit([True, False]))
         .explode("us")
@@ -7239,50 +7222,19 @@ def _announcement_windows(
         .unique(["gvkey", "us", "datadate", "quarterly"], keep="first", maintain_order=True)
         .sort("gvkey", "us", "datadate", "quarterly", descending=[False, False, False, True])
         .unique(["gvkey", "us", "datadate"], keep="first", maintain_order=True)
-        .with_columns(eom=pl.col("datadate").dt.month_end())
+        .with_columns(fye=pl.col("datadate").dt.month_end())
         .join(rdq, on=["gvkey", "datadate"], how="left", maintain_order="left")
-        .join(
-            _report_announcements(paths).rename({"fye": "eom"}),
-            on=["gvkey", "eom"],
-            how="left",
-            maintain_order="left",
-        )
-        .with_columns(
-            start=pl.when(ann > pl.col("datadate"))
-            .then(ann)
-            .otherwise(
-                pl.col("datadate").dt.offset_by(f"{REPORT_FALLBACK_MONTHS}mo").dt.month_end()
-            )
-            .dt.offset_by("1mo")
-            .dt.month_end(),
-            cap=pl.col("datadate")
-            .dt.offset_by(pl.format("{}mo", cap_months + REPORT_STALE_EXTRA_MONTHS))
-            .dt.month_end(),
-        )
-        .sort("gvkey", "us", "start", "datadate")
-        .unique(["gvkey", "us", "start"], keep="last", maintain_order=True)
-        .with_columns(
-            last=pl.coalesce(
-                pl.col("start").shift(-1).over("gvkey", "us").dt.offset_by("-1mo").dt.month_end(),
-                "cap",
-            )
-        )
-        .filter(pl.col("last") >= pl.col("start"))
+        .join(_report_announcements(paths), on=["gvkey", "fye"], how="left", maintain_order="left")
         .select(
             "gvkey",
             "us",
             "datadate",
+            "quarterly",
             "source",
-            "cap",
             *values,
-            eom=pl.date_ranges(
-                pl.col("start").dt.month_start(), pl.col("last").dt.month_start(), "1mo"
-            ),
-        )
-        .explode("eom")
-        .with_columns(pl.col("eom").dt.month_end())
-        .with_columns(stale=pl.col("eom") > pl.col("cap"))
-        .drop("cap")
+            announced=pl.when("us").then("rdq").otherwise("announced"),
+        ),
+        ["gvkey", "us"],
     )
 
 
@@ -7313,8 +7265,8 @@ def _decayed_average(value: str, lags: list[int], scale: float) -> pl.Expr:
     ok = pl.lit(True)
     total = pl.lit(0.0)
     for j, lag in enumerate(lags):
-        lagged = pl.col(value).shift(lag).over("gvkey", "us")
-        back = _month_diff(pl.col("eom"), pl.col("eom").shift(lag).over("gvkey", "us"))
+        lagged = pl.col(value).shift(lag).over("gvkey", "us", order_by="eom")
+        back = year_month("eom") - year_month("eom").shift(lag).over("gvkey", "us", order_by="eom")
         ok = ok & lagged.is_not_null() & (back == lag)
         total = total + lagged * DISTRESS_DECAY**j
     return pl.when(ok).then(scale * total)
@@ -7344,7 +7296,7 @@ def _distress_inputs(panel: pl.DataFrame, sigma: pl.DataFrame) -> pl.DataFrame:
     sigma_mean = _cs_mean(panel, "SIGMA")
     scale_n = (1 - DISTRESS_DECAY**3) / (1 - DISTRESS_DECAY**12)
     scale_e = (1 - DISTRESS_DECAY) / (1 - DISTRESS_DECAY**12)
-    gap = _month_diff(pl.col("eom"), pl.col("eom").shift(1).over("gvkey", "us"))
+    gap = year_month("eom") - year_month("eom").shift(1).over("gvkey", "us", order_by="eom")
     return (
         panel.join(sigma_mean, on=["excntry", "eom"], how="left")
         .sort("gvkey", "us", "eom")
@@ -7354,7 +7306,7 @@ def _distress_inputs(panel: pl.DataFrame, sigma: pl.DataFrame) -> pl.DataFrame:
             SIGMA=pl.when(pl.col("__daily")).then(pl.coalesce("SIGMA", "__mean_SIGMA")),
             **{
                 c: pl.when(gap < DISTRESS_LAG_MAX_GAP_MONTHS).then(
-                    pl.col(c).shift(1).over("gvkey", "us")
+                    pl.col(c).shift(1).over("gvkey", "us", order_by="eom")
                 )
                 for c in ["MB", "TLMTA", "CASHMTA"]
             },
@@ -7450,7 +7402,8 @@ def chs_distress(paths: DataPaths) -> None:
         4) Each world_msf security-month takes the score of its gvkey under its own rule; a
            US security-month without CRSP data and without a US-rule score whose firm's
            ex-US-rule report in force is from Compustat Global (the firm files outside North
-           America) takes the ex-US score.
+           America) takes the ex-US score (global_filer_fallback); the report and market
+           security come with the score.
     Output:
         interim/distress.parquet [id, eom, distress, distress_datadate, distress_id]: the
         report in force and the security whose market data the score uses.
@@ -7506,17 +7459,13 @@ def chs_distress(paths: DataPaths) -> None:
         .filter(~pl.col("stale").fill_null(False))
     )
     files_global = market.filter(~pl.col("us")).select(
-        "gvkey", "eom", __global=(pl.col("source") != "NA").fill_null(False)
+        "gvkey", "eom", global_filer=(pl.col("source") != "NA").fill_null(False)
     )
     out = ["distress", "distress_datadate", "distress_id"]
     by_rule = score.lazy().select("gvkey", "us", "eom", *out)
-    take_ex_us = ~pl.col("us") | (
-        pl.col("distress").is_null()
-        & pl.col("__global").fill_null(False)
-        & (pl.col("source_crsp") == 0)
-    )
+    us_score = pl.col("us") & pl.col("distress").is_not_null()
     (
-        msf.select("id", "eom", "source_crsp", gvkey, us=is_us)
+        msf.select("id", "eom", gvkey, us=is_us, crsp=pl.col("source_crsp") == 1)
         .join(files_global.lazy(), on=["gvkey", "eom"], how="left")
         .join(by_rule.filter("us").drop("us"), on=["gvkey", "eom"], how="left")
         .join(
@@ -7528,7 +7477,8 @@ def chs_distress(paths: DataPaths) -> None:
         .select(
             "id",
             "eom",
-            *[pl.when(take_ex_us).then(f"{c}_ex_us").otherwise(c).alias(c) for c in out],
+            distress=global_filer_fallback("distress", "distress_ex_us", 1.0),
+            **{c: pl.when(us_score).then(c).otherwise(f"{c}_ex_us") for c in out[1:]},
         )
         .filter(pl.col("distress").is_not_null())
     ).sink_parquet(paths.interim_dir / "distress.parquet")
@@ -15464,7 +15414,7 @@ def compute_sy_distress(paths: DataPaths, rows: pl.DataFrame) -> pl.DataFrame:
     Output:
         DataFrame [id, eom, distress, datadate, sec_months]; datadate is the report in force.
     """
-    gap = _month_diff(pl.col("eom"), pl.col("eom").shift(1))
+    gap = year_month("eom") - year_month("eom").shift(1)
     sec_months = (
         rows.lazy()
         .select("id", "eom", "in_univ")
@@ -15502,12 +15452,12 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
         1) US: SY's quarterly rows per security from comp_fundq (standard NA filter), linked
            to the securities that carry its gvkey in world_msf in the month of datadate. One row per fiscal quarter (latest
            datadate, then latest rdq, as HXZ), then per datadate (earliest fiscal quarter). Announcement month: rdq if
-           after datadate, else datadate plus SY_RDQ_FALLBACK_M months; the value is live
+           after datadate, else datadate plus REPORT_FALLBACK_MONTHS months; the value is live
            from the next month until the next quarter's first month, the last quarter until
            the month before the end of the calendar quarter after its first month. A quarter needs a previous one less than
            SY_ROA_MAX_QTR_GAP_M months earlier and total assets (nonzero) in the quarter three
            months before; of overlapping quarters the latest datadate wins.
-        2) Ex US: quarterly niq_at times SY_ROA_QTR_SCALE and annual ni_atl1 on the same
+        2) Ex US: quarterly niq_at times QTR_TO_ANNUAL_SCALE and annual ni_atl1 on the same
            announcement windows (_announcement_windows), so the most recently announced
            report with a value is in force and, for the same period end, the quarterly one; stale
            months dropped. A security takes the report in force for the gvkey on its row
@@ -15515,8 +15465,8 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
            (as DISTRESS). A US security without CRSP data and without a step 1 value whose
            firm's report in force
            under this rule is from Compustat Global (the firm files outside North America)
-           takes this ROA divided by SY_ROA_QTR_SCALE, to the US quarterly scale, as for
-           distress.
+           takes this ROA divided by QTR_TO_ANNUAL_SCALE, to the US quarterly scale
+           (global_filer_fallback), as for distress.
     Output:
         LazyFrame [id, eom, ROA].
     """
@@ -15554,7 +15504,9 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
         .with_columns(
             start=pl.when(pl.col("rdq") > pl.col("datadate"))
             .then(pl.col("rdq"))
-            .otherwise(pl.col("datadate").dt.offset_by(f"{SY_RDQ_FALLBACK_M}mo").dt.month_end())
+            .otherwise(
+                pl.col("datadate").dt.offset_by(f"{REPORT_FALLBACK_MONTHS}mo").dt.month_end()
+            )
             .dt.offset_by("1mo")
             .dt.month_end()
         )
@@ -15573,7 +15525,7 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
         )
         .sort("id", "datadate")
         .filter(
-            _month_diff(pl.col("datadate"), pl.col("datadate").shift(1).over("id"))
+            year_month("datadate") - year_month("datadate").shift(1).over("id", order_by="datadate")
             < SY_ROA_MAX_QTR_GAP_M
         )
         .join(
@@ -15613,7 +15565,7 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
                 "public_date",
                 "source",
                 quarterly=pl.lit(True),
-                roa=pl.col("niq_at_qitem") * SY_ROA_QTR_SCALE,
+                roa=pl.col("niq_at_qitem") * QTR_TO_ANNUAL_SCALE,
             ),
             pl.scan_parquet(paths.interim_dir / "achars_world.parquet").select(
                 pl.col("gvkey").cast(pl.Utf8),
@@ -15640,27 +15592,24 @@ def compute_sy_roa(paths: DataPaths, rows: pl.DataFrame) -> pl.LazyFrame:
     )
     return (
         rows.lazy()
-        .select("id", "gvkey", "excntry", "source_crsp", "eom")
+        .select(
+            "id",
+            "gvkey",
+            "eom",
+            us=pl.col("excntry") == US_EXCNTRY,
+            crsp=pl.col("source_crsp") == 1,
+        )
         .join(us, on=["id", "eom"], how="left")
         .join(exus, on=["id", "eom"], how="left")
         .join(
-            windows.select("gvkey", "eom", files_global=pl.col("source") != "NA"),
+            windows.select("gvkey", "eom", global_filer=pl.col("source") != "NA"),
             on=["gvkey", "eom"],
             how="left",
         )
         .select(
             "id",
             "eom",
-            ROA=pl.when(pl.col("excntry") == US_EXCNTRY)
-            .then(
-                pl.coalesce(
-                    "us_roa",
-                    pl.when(pl.col("files_global") & (pl.col("source_crsp") == 0)).then(
-                        safe_div("roa", SY_ROA_QTR_SCALE, "roa")
-                    ),
-                )
-            )
-            .otherwise("roa"),
+            ROA=global_filer_fallback("us_roa", "roa", QTR_TO_ANNUAL_SCALE),
         )
         .filter(pl.col("ROA").is_not_null())
     )

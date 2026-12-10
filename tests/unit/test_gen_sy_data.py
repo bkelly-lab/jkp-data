@@ -29,6 +29,7 @@ from jkp.data.aux_functions import (
     compute_sy_scores,
 )
 from jkp.data.config import (
+    QTR_TO_ANNUAL_SCALE,
     REPORT_STALE_EXTRA_MONTHS,
     SY_ANNUAL_JKP_CHAR,
     SY_ANOMALIES,
@@ -38,7 +39,6 @@ from jkp.data.config import (
     SY_MIN_STKS_EXUS,
     SY_MIN_STKS_US,
     SY_POSITIVE_ANOMALIES,
-    SY_ROA_QTR_SCALE,
 )
 from jkp.data.paths import DataPaths
 
@@ -487,7 +487,7 @@ class TestBuildPanel:
 
 
 # ---------------------------------------------------------------------------
-# File-reading anomaly stages. Timing below assumes SY_RDQ_FALLBACK_M == 3 and
+# File-reading anomaly stages. Timing below assumes REPORT_FALLBACK_MONTHS == 3 and
 # ANNOUNCEMENT_MAX_LAG_MONTHS == 12: a report for the quarter ending 2000-03-31 with no
 # announcement date is first used in July 2000.
 # ---------------------------------------------------------------------------
@@ -746,7 +746,7 @@ class TestComputeSyRoaExUs:
             annual=[("G1", D(1999, 12, 31), 0.10)],
         )
         out = _roa(test_paths, rows)
-        quarterly = 0.02 * SY_ROA_QTR_SCALE
+        quarterly = 0.02 * QTR_TO_ANNUAL_SCALE
         # Annual (Dec 1999, fallback -> April) until the quarter (fallback -> July) takes over;
         # the quarterly value is dropped once stale (Oct onward).
         assert {e.month: v for (_, e), v in out.items()} == {
@@ -763,7 +763,7 @@ class TestComputeSyRoaExUs:
         _roa_inputs(
             test_paths, rows, quarterly=[("G1", self.Q1, 0.02)], annual=[("G1", self.Q1, 0.10)]
         )
-        assert _roa(test_paths, rows)[(1, D(2000, 7, 31))] == 0.02 * SY_ROA_QTR_SCALE
+        assert _roa(test_paths, rows)[(1, D(2000, 7, 31))] == 0.02 * QTR_TO_ANNUAL_SCALE
 
     def test_null_report_is_skipped_so_previous_value_stays_in_force(
         self, test_paths: DataPaths
@@ -812,7 +812,7 @@ class TestComputeSyRoaExUs:
         out = _roa(test_paths, rows)  # also asserts (id, eom) is unique
         assert (1, D(2000, 6, 30)) not in out
         for m in (D(2000, 7, 31), D(2000, 8, 31), D(2000, 9, 30)):
-            assert out[(1, m)] == 0.02 * SY_ROA_QTR_SCALE
+            assert out[(1, m)] == 0.02 * QTR_TO_ANNUAL_SCALE
 
     def test_us_rows_never_take_the_exus_value(self, test_paths: DataPaths) -> None:
         # G1 is carried by a non-US and a US security; the US one has no comp_fundq rows.

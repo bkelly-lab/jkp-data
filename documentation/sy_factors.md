@@ -140,7 +140,7 @@ aux_functions.py:
 - **Announcement timing:** a report is used from the month after its
   announcement month. A report without an announcement date, or with one not
   after its period end, counts as announced at the end of the third month after
-  the period end (`SY_RDQ_FALLBACK_M`). The US announcement date is the earliest
+  the period end (`REPORT_FALLBACK_MONTHS`). The US announcement date is the earliest
   Compustat `rdq` of the fiscal quarter. The report is used until the month
   before the firm's next report becomes usable; the firm's last report is used
   until the month before the end of the calendar quarter after its first month.
@@ -218,7 +218,7 @@ aux_functions.py:
   than 12 months after the period end (`ANNOUNCEMENT_MAX_LAG_MONTHS`). Without
   one, a report counts as announced at the end of the third month after its
   period end.
-- **ROA, ex US:** quarterly `niq_at` times 4 (`SY_ROA_QTR_SCALE`) and annual
+- **ROA, ex US:** quarterly `niq_at` times 4 (`QTR_TO_ANNUAL_SCALE`) and annual
   `ni_atl1` share the announcement windows: the most recently announced report
   with a value is in force (a report without one, such as a half-year report or
   a Japanese Q1 to Q3 report with no quarterly net income, leaves the previous
@@ -233,7 +233,7 @@ aux_functions.py:
   DISTRESS or ROA. Where the US rule gives no value and the firm's report in
   force under the ex-US rule is from Compustat Global, the security takes the
   ex-US value: the firm's ex-US-rule DISTRESS, and the ex-US ROA divided by 4
-  (`SY_ROA_QTR_SCALE`) to the US quarterly scale. A US value that exists is
+  (`QTR_TO_ANNUAL_SCALE`) to the US quarterly scale. A US value that exists is
   never replaced, and CRSP securities always keep the US rule, so the US
   factors are unaffected.
 - **Stale reports:** a value read through the announcement timing is dropped
@@ -276,10 +276,10 @@ we chose it.
 | `SY_EXUS_EXCLUDED_SIZE_GRP` | nano | Ours | Ex US, nano caps at t-1 are not in the ranking sample |
 | `SY_EXUS_SIZE_POOL_GRPS` | small, large, mega | Ours | Ex-US size-median pool at t-1, as the Fama-French factors |
 | `SY_LAG_M` | 4 | SY | An annual report sorts months 5 to 16 after its period end |
-| `SY_RDQ_FALLBACK_M` | 3 | SY | A report without an announcement date counts as announced at the end of the 3rd month after its period end |
+| `REPORT_FALLBACK_MONTHS` | 3 | SY | A report without an announcement date counts as announced at the end of the 3rd month after its period end |
 | `REPORT_STALE_EXTRA_MONTHS` | 3 | Ours | Months past the reporting interval that a report stays usable |
 | `SY_DISTRESS_MIN_SEC_MONTHS` | 12 | SY | Months of history DISTRESS needs |
-| `SY_ROA_QTR_SCALE` | 4 | Ours | Ex-US quarterly `niq_at` is multiplied by this, the annual scale of the `ni_atl1` fallback |
+| `QTR_TO_ANNUAL_SCALE` | 4 | Ours | Ex-US quarterly `niq_at` is multiplied by this, the annual scale of the `ni_atl1` fallback |
 | `SY_ROA_MAX_QTR_GAP_M` | 6 | SY | A US quarter has ROA only if the previous quarter ended less than 6 months earlier |
 | `SY_MIN_STKS_US` | 30 | SY | Sample values an anomaly's percentiles need in a country-month, US |
 | `SY_MIN_STKS_EXUS` | 10 | Ours | The same, ex US |
