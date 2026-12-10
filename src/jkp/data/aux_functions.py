@@ -35,6 +35,11 @@ from .compustat_correction import (
     screen_stock_months,
 )
 from .config import (
+    ABR_MAX_AGE_MONTHS,
+    ABR_MAX_RET_LAG_DAYS,
+    ABR_MIN_DAYS,
+    ABR_REGULAR_DAY_SHARE,
+    ABR_WINDOW,
     ANNOUNCEMENT_MAX_LAG_MONTHS,
     BE_DEFERRED_TAX_END_YEAR,
     CALENDAR_RUN_MAX_GAP_DAYS,
@@ -7110,7 +7115,7 @@ def market_chars_monthly(paths: DataPaths, data_path, market_ret_path, local_cur
     div_range = [1, 3, 6, 12]  # [1,3,6,12,24,36]
     div_spc_range = [1, 12]
     chcsho_lags = [1, 3, 6, 12]
-    eqnpo_lags = [1, 3, 6, 12]
+    eqnpo_lags = [1, 3, 6, 12, 60]
     mom_rev_lags = [
         [0, 1],
         [0, 2],
@@ -8202,6 +8207,7 @@ def acc_chars_list():
         "cogs_gr1",
         "sga_gr1",
         "opex_gr1",
+        "csho_gr1",
         # 3yr Growth
         "at_gr3",
         "ca_gr3",
@@ -9105,7 +9111,7 @@ def merge_world_data_prelim(paths: DataPaths):
     Steps:
         1) Load world_data_prelim and factor files (beta, resmom, mispricing, etc.).
         2) Join all on (id, eom).
-        3) Include firm age variable.
+        3) Include firm age and the earnings announcement return (abr).
 
     Output:
         'world_data_-1.parquet' with enriched world dataset.
@@ -9117,6 +9123,7 @@ def merge_world_data_prelim(paths: DataPaths):
     e = pl.scan_parquet(paths.interim_dir / "mp_factors.parquet")
     f = pl.scan_parquet(paths.interim_dir / "market_chars_d.parquet")
     g = pl.scan_parquet(paths.interim_dir / "firm_age.parquet").select(["id", "eom", "age"])
+    h = pl.scan_parquet(paths.interim_dir / "announcement_return.parquet")
     world_data = (
         a.join(b, how="left", on=["id", "eom"])
         .join(c, how="left", on=["id", "eom"])
@@ -9124,6 +9131,7 @@ def merge_world_data_prelim(paths: DataPaths):
         .join(e, how="left", on=["id", "eom"])
         .join(f, how="left", on=["id", "eom"])
         .join(g, how="left", on=["id", "eom"])
+        .join(h, how="left", on=["id", "eom"])
     )
     world_data.collect().write_parquet(paths.interim_dir / "world_data_-1.parquet")
 
@@ -11544,21 +11552,33 @@ def _compustat_na_filter() -> pl.Expr:
     )
 
 
-def _ibes_gvkey_link(
-    ibes: pl.LazyFrame, sec: pl.LazyFrame, ibes_key: pl.Expr, comp_key: pl.Expr
+def _ibes_tickers_to_gvkeys(
+    ibes: pl.LazyFrame, security_master: pl.LazyFrame, ibes_key: pl.Expr, comp_key: pl.Expr
 ) -> pl.LazyFrame:
-    """IBES ticker -> gvkey through one identifier: IBES rows keyed by `ibes_key`
-    joined to security-master rows keyed by `comp_key`; per ticker the gvkey with
-    the most matching IBES rows wins, then the lowest gvkey. Returns [ticker, gvkey]."""
-    keys = sec.filter(comp_key.is_not_null()).select(comp_key.alias("k"), "gvkey").unique()
+    """
+    Description:
+        IBES ticker -> gvkey through one identifier: the gvkeys whose securities
+        match the most IBES rows of the ticker (several on a tie, which
+        build_announcement_dates resolves per announcement).
+    Steps:
+        1) IBES rows keyed by ibes_key joined to security-master rows keyed by
+           comp_key.
+        2) Per ticker, the gvkeys with the most matching rows.
+    Output:
+        Lazy [ticker, gvkey].
+    """
+    identifiers = (
+        security_master.filter(comp_key.is_not_null())
+        .select(comp_key.alias("identifier"), "gvkey")
+        .unique()
+    )
     return (
         ibes.filter(pl.col("cusip").is_not_null())
-        .select("ticker", ibes_key.alias("k"))
-        .join(keys, on="k", how="inner")
+        .select("ticker", ibes_key.alias("identifier"))
+        .join(identifiers, on="identifier", how="inner")
         .group_by("ticker", "gvkey")
-        .agg(n=pl.len())
-        .sort(["ticker", "n", "gvkey"], descending=[False, True, False])
-        .unique(subset=["ticker"], keep="first", maintain_order=True)
+        .agg(n_rows=pl.len())
+        .filter(pl.col("n_rows") == pl.col("n_rows").max().over("ticker"))
         .select("ticker", "gvkey")
     )
 
@@ -11578,18 +11598,21 @@ def build_announcement_dates(paths: DataPaths) -> None:
         2) IBES international actuals (ibes_actu_epsint): usfirm == 0
            rows with QTR, SAN or ANN periodicity. Rows repeated across measures (EPS,
            FFO, ...) collapse to one.
-        3) IBES ticker -> gvkey, one gvkey per ticker, searching both Compustat
-           security masters (global and North America): SEDOL, then CUSIP
-           (_ibes_gvkey_link), then Compustat's ibtic (lowest gvkey per ticker) for
-           tickers neither identifier links. The IBES cusip field holds either a
-           2-letter country code plus the first 6 SEDOL characters (matched to
-           sedol[:6]) or an 8-character CUSIP (matched to cusip[:8]).
+        3) IBES ticker -> gvkey, searching both Compustat security masters (global
+           and North America): SEDOL, then CUSIP (_ibes_tickers_to_gvkeys), then Compustat's
+           ibtic for tickers neither identifier links. The IBES cusip field holds
+           either a 2-letter country code plus the first 6 SEDOL characters (matched
+           to sedol[:6]) or an 8-character CUSIP (matched to cusip[:8]).
+        4) A ticker with several gvkeys (a tie in 3; a predecessor and a successor
+           company keeping the ticker) takes, per announcement, the gvkey with a
+           security in world_msf in the month of the announcement date, then the
+           lowest gvkey.
     Output:
         interim/announcement_dates.parquet: [source ("comp_na" | "ibes"), gvkey,
         datadate (Compustat datadate | IBES pends), fyearq, fqtr, fyr (Compustat only),
         rdq (Compustat rdq | IBES anndats), periodicity (Compustat rp | IBES pdicity)].
     """
-    parts = [
+    compustat_dates = (
         pl.scan_parquet(paths.raw_tables_dir / "comp_fundq.parquet")
         .filter(_compustat_na_filter())
         .select(
@@ -11602,7 +11625,7 @@ def build_announcement_dates(paths: DataPaths) -> None:
             rdq=pl.col("rdq").cast(pl.Date),
             periodicity=pl.col("rp").cast(pl.Utf8),
         )
-    ]
+    )
     # the link votes over these rows, so it sees the same rows the table keeps
     ibes = pl.scan_parquet(paths.raw_tables_dir / "ibes_actu_epsint.parquet").filter(
         (pl.col("usfirm") == 0)
@@ -11611,34 +11634,47 @@ def build_announcement_dates(paths: DataPaths) -> None:
         & pl.col("anndats").is_not_null()
         & pl.col("pends").is_not_null()
     )
-    sec = pl.concat(
+    security_master = pl.concat(
         [
             pl.scan_parquet(paths.raw_tables_dir / f).select("gvkey", "ibtic", "sedol", "cusip")
             for f in ("comp_g_security.parquet", "comp_security.parquet")
         ]
     ).with_columns(pl.col("gvkey").cast(pl.Utf8))
-    sedol_form = pl.col("cusip").str.contains(r"^[A-Z]{2}[0-9A-Z]{6}$")
-    by_sedol = _ibes_gvkey_link(
-        ibes.filter(sedol_form),
-        sec,
+    sedol_coded = pl.col("cusip").str.contains(r"^[A-Z]{2}[0-9A-Z]{6}$")
+    by_sedol = _ibes_tickers_to_gvkeys(
+        ibes.filter(sedol_coded),
+        security_master,
         pl.col("cusip").str.slice(2, 6),
         pl.col("sedol").str.slice(0, 6),
     )
-    by_cusip = _ibes_gvkey_link(
-        ibes.filter(~sedol_form), sec, pl.col("cusip"), pl.col("cusip").str.slice(0, 8)
+    by_cusip = _ibes_tickers_to_gvkeys(
+        ibes.filter(~sedol_coded),
+        security_master,
+        pl.col("cusip"),
+        pl.col("cusip").str.slice(0, 8),
     )
     by_ibtic = (
-        sec.filter(pl.col("ibtic").is_not_null() & pl.col("gvkey").is_not_null())
+        security_master.filter(pl.col("ibtic").is_not_null() & pl.col("gvkey").is_not_null())
         .select(pl.col("ibtic").alias("ticker"), "gvkey")
         .unique()
-        .sort(["ticker", "gvkey"])
-        .unique(subset=["ticker"], keep="first", maintain_order=True)
     )
-    link = by_sedol
-    for nxt in (by_cusip, by_ibtic):
-        link = pl.concat([link, nxt.join(link, on="ticker", how="anti")])
-    parts.append(
-        ibes.join(link, on="ticker", how="inner")
+    ticker_gvkey = by_sedol
+    for fallback_link in (by_cusip, by_ibtic):
+        ticker_gvkey = pl.concat(
+            [ticker_gvkey, fallback_link.join(ticker_gvkey, on="ticker", how="anti")]
+        )
+    listed_months = (
+        pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
+        .select(pl.col("gvkey").cast(pl.Utf8), "eom", listed=pl.lit(True))
+        .unique()
+    )
+    announcement_key = ["ticker", "pends", "anndats", "pdicity"]
+    ibes_dates = (
+        ibes.join(ticker_gvkey, on="ticker", how="inner")
+        .with_columns(eom=pl.col("anndats").cast(pl.Date).dt.month_end())
+        .join(listed_months, on=["gvkey", "eom"], how="left")
+        .sort([*announcement_key, pl.col("listed").is_null(), "gvkey"])
+        .unique(announcement_key, keep="first", maintain_order=True)
         .select(
             source=pl.lit("ibes"),
             gvkey="gvkey",
@@ -11652,35 +11688,227 @@ def build_announcement_dates(paths: DataPaths) -> None:
         .unique()
         .sort(["gvkey", "datadate", "rdq", "periodicity"])
     )
-    pl.concat(parts).sink_parquet(paths.interim_dir / "announcement_dates.parquet")
+    pl.concat([compustat_dates, ibes_dates]).sink_parquet(
+        paths.interim_dir / "announcement_dates.parquet"
+    )
+
+
+def _abr_calendar(paths: DataPaths) -> pl.LazyFrame:
+    """
+    Description:
+        The day calendar of the abr window, per country: the days with a market
+        return, plus every date on a day of the week the country trades regularly
+        that year (more than ABR_REGULAR_DAY_SHARE of those days), so holidays count as days, as the
+        authors' intck('weekday') for a Monday-to-Friday market. Markets trading on
+        Saturday or Sunday count those days; a weekday a market does not trade
+        (Friday in a Sunday-to-Thursday week) is not a day, and a one-off weekend
+        session adds only itself.
+    Steps:
+        1) The days with a market return (market_returns_daily) of each country.
+        2) Every date from the country's first to its last such day; per (year, day
+           of the week), the share of those dates with a market return.
+        3) The dates with a market return or a share above ABR_REGULAR_DAY_SHARE, numbered in
+           date order.
+    Output:
+        Lazy [excntry, date, day]; two days differ by the number of calendar days
+        between them.
+    """
+    traded = pl.scan_parquet(paths.interim_dir / "market_returns_daily.parquet").select(
+        "excntry", "date"
+    )
+    regular = (
+        pl.col("traded")
+        .mean()
+        .over("excntry", pl.col("date").dt.truncate("1y"), pl.col("date").dt.weekday())
+    )
+    return (
+        traded.group_by("excntry")
+        .agg(date=pl.date_ranges(pl.col("date").min(), pl.col("date").max()))
+        .explode("date")
+        .join(traded.unique().with_columns(traded=pl.lit(True)), on=["excntry", "date"], how="left")
+        .with_columns(pl.col("traded").fill_null(False))
+        .filter(pl.col("traded") | (regular > ABR_REGULAR_DAY_SHARE))
+        .sort("excntry", "date")
+        .select("excntry", "date", day=pl.int_range(pl.len()).over("excntry"))
+    )
+
+
+def load_announcement_dates(paths: DataPaths) -> pl.LazyFrame:
+    """
+    Description:
+        The announcement dates (build_announcement_dates) that count as dates: after
+        the month-end of their period (datadate) and in or before the month
+        ANNOUNCEMENT_MAX_LAG_MONTHS after it. Later dates are mostly recorded late,
+        so a period with only such dates counts as having no date.
+    Steps:
+        1) announcement_dates rows with rdq in that window.
+    Output:
+        Lazy announcement_dates rows, same columns.
+    """
+    period_end = pl.col("datadate").dt.month_end()
+    return pl.scan_parquet(paths.interim_dir / "announcement_dates.parquet").filter(
+        (pl.col("rdq") > period_end)
+        & (
+            pl.col("rdq").dt.month_end()
+            <= period_end.dt.offset_by(f"{ANNOUNCEMENT_MAX_LAG_MONTHS}mo").dt.month_end()
+        )
+    )
+
+
+@measure_time
+def compute_announcement_returns(paths: DataPaths) -> None:
+    """
+    Description:
+        Earnings announcement return (abr) of each security-month: the security's return
+        minus its country's market return over the days around its latest earnings
+        announcement, known at the month end as every JKP characteristic, the signal of the post-earnings-announcement drift factor of
+        Daniel, Hirshleifer and Sun (2020).
+    Steps:
+        1) Announcements (build_announcement_dates): Compustat rdq for US securities, IBES
+           anndats elsewhere, each matched to the securities that carry its gvkey in
+           world_msf at the fiscal period end (Compustat, as Daniel, Hirshleifer and
+           Sun's CCM link) or in the announcement month (IBES). A date in or before
+           the month of the period end, or more than ANNOUNCEMENT_MAX_LAG_MONTHS
+           after it, counts as no date. A
+           security keeps one announcement per fiscal period end, the earliest (on
+           the same day, the shortest periodicity).
+        2) abr of an announcement: the sum of ret - mkt_vw (market_returns_daily) over the
+           days ABR_WINDOW around it on its country's calendar (_abr_calendar; an
+           announcement on a day off takes the day before), from world_dsf returns at most
+           ABR_MAX_RET_LAG_DAYS days after the security's previous return, with at
+           least ABR_MIN_DAYS returns. An announcement whose window ends after its month
+           end gives no abr.
+        3) Each month t, what is known at its end: a security takes the abr of its
+           announcement of the latest fiscal period (as JKP's accounting) announced up
+           to month t, so a later announcement of an earlier period does not replace
+           it, and has none when month t + 1 is more than ABR_MAX_AGE_MONTHS (by the
+           report's periodicity) after that period end. abr of month t is the signal
+           Daniel, Hirshleifer and Sun's drift portfolio holds in month t + 1. Two
+           departures from their code: they measure the age from the latest
+           announcement up to and including the holding month, so an announcement
+           inside it keeps a stock in (look-ahead); and they carry the latest
+           announcement, of whichever period, and of two in one month one in
+           arbitrary order.
+    Output:
+        interim/announcement_return.parquet: [id, eom, abr], one row per world_msf
+        security-month with an abr.
+    """
+    interim = paths.interim_dir
+    first, last = ABR_WINDOW
+    periodicity = (
+        pl.when(pl.col("source") == "comp_na").then(pl.lit("QTR")).otherwise("periodicity")
+    )
+    announcements = (
+        load_announcement_dates(paths)
+        .select(
+            "source",
+            "gvkey",
+            "datadate",
+            "rdq",
+            eom=pl.col("rdq").dt.month_end(),
+            max_age=periodicity.replace_strict(ABR_MAX_AGE_MONTHS, return_dtype=pl.Int64),
+            # Compustat reports link at the fiscal period end, as the authors' CCM link
+            link_eom=pl.when(pl.col("source") == "comp_na")
+            .then(pl.col("datadate"))
+            .otherwise(pl.col("rdq"))
+            .dt.month_end(),
+        )
+        .join(
+            pl.scan_parquet(interim / "world_msf.parquet").select(
+                "id", link_eom="eom", excntry="excntry", gvkey=pl.col("gvkey").cast(pl.Utf8)
+            ),
+            on=["gvkey", "link_eom"],
+        )
+        # US securities take Compustat's dates, the others IBES's
+        .filter((pl.col("excntry") == US_EXCNTRY) == (pl.col("source") == "comp_na"))
+        .sort("id", "datadate", "rdq", "max_age")
+        .unique(["id", "datadate"], keep="first", maintain_order=True)
+        .select("id", "excntry", "eom", "datadate", "rdq", "max_age")
+    )
+    calendar = _abr_calendar(paths).sort("date")
+    window_days = (
+        announcements.select("id", "excntry", "rdq")
+        .unique()
+        .with_columns(month_end=pl.col("rdq").dt.month_end())
+        # an announcement or month end on a day off takes the calendar day before it
+        .sort("rdq")
+        .join_asof(calendar, left_on="rdq", right_on="date", by="excntry")
+        .rename({"day": "rdq_day"})
+        .sort("month_end")
+        .join_asof(calendar, left_on="month_end", right_on="date", by="excntry")
+        .filter(pl.col("rdq_day") + last <= pl.col("day"))
+        .with_columns(day=pl.int_ranges(pl.col("rdq_day") + first, pl.col("rdq_day") + last + 1))
+        .select("id", "rdq", "day")
+        .explode("day")
+    )
+    excess_returns = (
+        pl.scan_parquet(interim / "world_dsf.parquet")
+        .filter(pl.col("ret").is_not_null() & (pl.col("ret_lag_dif") <= ABR_MAX_RET_LAG_DAYS))
+        .join(
+            pl.scan_parquet(interim / "market_returns_daily.parquet").select(
+                "excntry", "date", "mkt_vw"
+            ),
+            on=["excntry", "date"],
+        )
+        .join(calendar, on=["excntry", "date"])
+        .select("id", "day", excess=pl.col("ret") - pl.col("mkt_vw"))
+    )
+    abr = (
+        window_days.join(excess_returns, on=["id", "day"])
+        .group_by("id", "rdq")
+        # added day by day in calendar order, so the same returns give the same abr on
+        # every run (a cumulative sum keeps the order; a plain sum may be reordered)
+        .agg(
+            abr=pl.col("excess").sort_by("day").cum_sum().last(),
+            n_days=pl.col("excess").count(),
+        )
+        .filter(pl.col("n_days") >= ABR_MIN_DAYS)
+    )
+    # Each month's announcement of the latest fiscal period so far carries forward to
+    # the months without one
+    next_month = pl.col("eom").dt.offset_by("1mo").dt.month_end()
+    age_limit = pl.col("datadate").dt.offset_by(pl.format("{}mo", "max_age")).dt.month_end()
+    (
+        pl.scan_parquet(interim / "world_msf.parquet")
+        .select("id", "eom")
+        .join(
+            announcements.join(abr, on=["id", "rdq"])
+            .sort("id", "eom", "datadate", "rdq")
+            .group_by("id", "eom", maintain_order=True)
+            .agg(pl.col("datadate", "max_age", "abr").last())
+            # a later announcement of an earlier fiscal period does not replace one
+            .filter(
+                (pl.col("datadate") > pl.col("datadate").cum_max().shift(1).over("id")).fill_null(
+                    True
+                )
+            ),
+            on=["id", "eom"],
+            how="left",
+        )
+        .sort("id", "eom")
+        .with_columns(pl.col("datadate", "max_age", "abr").forward_fill().over("id"))
+        # none once the next month is too long after the period end
+        .filter(next_month <= age_limit)
+        .select("id", "eom", "abr")
+        .sink_parquet(interim / "announcement_return.parquet")
+    )
 
 
 def _report_announcements(paths: DataPaths) -> pl.LazyFrame:
     """
     Description:
-        When each annual or interim report was first announced, from
-        announcement_dates: the earliest date, from any source or periodicity, for
-        the gvkey's period ending in the fiscal year-end month, after that month-end
-        and at most ANNOUNCEMENT_MAX_LAG_MONTHS after it. Later dates are mostly
-        recorded late, so a report with only such dates counts as having no date.
+        When each annual or interim report was first announced: the earliest date
+        that counts (load_announcement_dates), from any source or periodicity, for
+        the gvkey's period ending in the fiscal year-end month.
     Steps:
-        1) announcement_dates rows with rdq after the period's month-end and in or
-           before the month ANNOUNCEMENT_MAX_LAG_MONTHS after it.
+        1) load_announcement_dates.
         2) Per (gvkey, fiscal year-end month) the earliest rdq, as its month-end.
     Output:
         Lazy [gvkey, fye, announced]; fye and announced are month-ends.
     """
-    fye = pl.col("datadate").dt.month_end()
     return (
-        pl.scan_parquet(paths.interim_dir / "announcement_dates.parquet")
-        .filter(
-            (pl.col("rdq") > fye)
-            & (
-                pl.col("rdq").dt.month_end()
-                <= fye.dt.offset_by(f"{ANNOUNCEMENT_MAX_LAG_MONTHS}mo").dt.month_end()
-            )
-        )
-        .group_by("gvkey", fye=fye)
+        load_announcement_dates(paths)
+        .group_by("gvkey", fye=pl.col("datadate").dt.month_end())
         .agg(announced=pl.col("rdq").dt.month_end().min())
     )
 

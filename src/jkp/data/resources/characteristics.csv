@@ -1,4 +1,5 @@
 characteristic
+abr
 adv_sale
 age
 aliq_at
@@ -73,6 +74,7 @@ corr_1260d
 coskew_21d
 cowc_gr1a
 cowc_gr3a
+csho_gr1
 dbnetis_at
 dbnetis_gr1a
 dbnetis_gr3a
@@ -158,6 +160,7 @@ eqnetis_me
 eqnpo_12m
 eqnpo_1m
 eqnpo_3m
+eqnpo_60m
 eqnpo_6m
 eqnpo_at
 eqnpo_gr1a

@@ -351,6 +351,28 @@ REPORT_STALE_EXTRA_MONTHS = 3
 # reports it is sorted with.
 QTR_TO_ANNUAL_SCALE = 4
 
+# Earnings announcement return (abr): the stock's return minus its country's market
+# return over the days from ABR_WINDOW[0] to ABR_WINDOW[1] around the announcement on
+# the country's calendar (two before through one after, as Daniel, Hirshleifer and Sun
+# 2020, whose calendar is the weekdays), from at least
+# ABR_MIN_DAYS returns. A daily return more than ABR_MAX_RET_LAG_DAYS calendar days after
+# the security's previous return covers days outside the window and is not used: our
+# choice, the longest gap of a holiday weekend.
+ABR_WINDOW = (-2, 1)
+ABR_MIN_DAYS = 2
+ABR_MAX_RET_LAG_DAYS = 5
+# A day of the week is a day of the abr window calendar in a year when the country has
+# a market return on more than this share of those days (else only its traded dates).
+# Our choice: at 0.3 or 0.7 the calendar gains 7,494 or loses 5,965 of its 766,070
+# country-days (2026-12 data).
+ABR_REGULAR_DAY_SHARE = 0.5
+# Month t has no abr when month t + 1 is more than ABR_MAX_AGE_MONTHS after the end of
+# the latest fiscal period the security announced by the end of month t, by the report's
+# periodicity: 6 for quarterly reports, as Daniel, Hirshleifer and Sun; 9 for
+# semiannual and 15 for annual reports, our choice, so that the value lasts until the
+# next report is announced (Compustat quarterly reports count as QTR).
+ABR_MAX_AGE_MONTHS = {"QTR": 6, "SAN": 9, "ANN": 15}
+
 # Floor on the standard deviation of raw USD `ret` over a rolling window. At or
 # below it the window counts as constant and the return-based statistics
 # (betas, residual vols and skews, correlations, residual momentum) are null.
