@@ -576,13 +576,14 @@ def test_long_short_spread_null_portfolio():
 
 
 def _records(rows: list[tuple]) -> pl.DataFrame:
-    """link_fiscal_records output rows: (gvkey, id, be, op, inv, datadate); fiscal 2019."""
+    """link_fiscal_records output rows: (gvkey, id, be, op, inv, datadate); the June
+    2020 sort."""
     return pl.DataFrame(
-        [(g, i, 2019, d, be, op, inv) for g, i, be, op, inv, d in rows],
+        [(g, i, date(2020, 6, 30), d, be, op, inv) for g, i, be, op, inv, d in rows],
         schema={
             "gvkey": pl.Utf8,
             "id": pl.Int64,
-            "year": pl.Int32,
+            "formation_eom": pl.Date,
             "datadate": pl.Date,
             "be": pl.Float64,
             "op": pl.Float64,
@@ -631,8 +632,8 @@ def _annual_signals(
     monkeypatch.setattr(af, "link_fiscal_records", lambda paths: records)
     monkeypatch.setattr(af, "add_dff_book_equity", lambda linked, dff_path: linked)
     out = compute_ff_annual_characteristics(test_paths, panel)
-    assert out.select("id", "port_year").is_duplicated().sum() == 0
-    assert out["port_year"].unique().to_list() == [2020]
+    assert out.select("id", "formation_eom").is_duplicated().sum() == 0
+    assert out["formation_eom"].unique().to_list() == [date(2020, 6, 30)]
     return {r["id"]: r for r in out.iter_rows(named=True)}
 
 
@@ -1881,7 +1882,7 @@ _EXIT_SCHEMA = {
     "excntry": pl.Utf8,
     "id": pl.Int64,
     "sec": pl.Int64,
-    "port_year": pl.Int32,
+    "formation_eom": pl.Date,
     "exit_eom": pl.Date,
 }
 _NO_EXITS = pl.DataFrame(schema=_EXIT_SCHEMA)
@@ -2092,7 +2093,7 @@ class TestComputeFFFactorReturns:
                 "excntry": [US_EXCNTRY],
                 "id": [2],
                 "sec": [2],
-                "port_year": [2020],
+                "formation_eom": [date(2020, 6, 30)],
                 "exit_eom": [date(2020, 7, 31)],
             },
             schema=_EXIT_SCHEMA,
@@ -2109,7 +2110,7 @@ class TestComputeFFFactorReturns:
                 "excntry": [US_EXCNTRY],
                 "id": [2],
                 "sec": [2],
-                "port_year": [2020],
+                "formation_eom": [date(2020, 6, 30)],
                 "exit_eom": [date(2020, 8, 31)],
             },
             schema=_EXIT_SCHEMA,
@@ -2137,7 +2138,7 @@ class TestComputeFFFactorReturns:
                 "excntry": [US_EXCNTRY],
                 "id": [2],
                 "sec": [21],
-                "port_year": [2020],
+                "formation_eom": [date(2020, 6, 30)],
                 "exit_eom": [date(2020, 7, 31)],
             },
             schema=_EXIT_SCHEMA,
@@ -2154,9 +2155,9 @@ class TestComputeFFFactorReturns:
 # =============================================================================
 
 
-def _exits(rows: list[tuple]) -> dict[tuple[int, int], date]:
+def _exits(rows: list[tuple]) -> dict[tuple[int, date], date]:
     """compute_ff_june_exits on (id, date, ret, w) rows of one country ->
-    {(id, port_year): exit_eom}."""
+    {(id, formation_eom): exit_eom}."""
     df = pl.DataFrame(
         [(US_EXCNTRY, *r) for r in rows],
         schema={
@@ -2169,7 +2170,7 @@ def _exits(rows: list[tuple]) -> dict[tuple[int, int], date]:
         orient="row",
     ).with_columns(sec=pl.col("id"))
     out = compute_ff_june_exits(df)
-    return {(r["id"], r["port_year"]): r["exit_eom"] for r in out.iter_rows(named=True)}
+    return {(r["id"], r["formation_eom"]): r["exit_eom"] for r in out.iter_rows(named=True)}
 
 
 def _months(start: date, n: int) -> list[date]:
@@ -2192,13 +2193,13 @@ class TestComputeFFJuneExits:
         """A null return in August 2020: out from August to June 2021."""
         rows = [(1, d, 0.01, 1.0) for d in _months(date(2020, 6, 30), 13)]
         rows[2] = (1, rows[2][1], None, 1.0)
-        assert _exits(rows) == {(1, 2020): date(2020, 8, 31)}
+        assert _exits(rows) == {(1, date(2020, 6, 30)): date(2020, 8, 31)}
 
     def test_null_weight_exits_that_month(self):
         """No weight in July (no ME in June): out from July."""
         rows = [(1, d, 0.01, 1.0) for d in _months(date(2020, 6, 30), 13)]
         rows[1] = (1, rows[1][1], 0.01, None)
-        assert _exits(rows) == {(1, 2020): date(2020, 7, 31)}
+        assert _exits(rows) == {(1, date(2020, 6, 30)): date(2020, 7, 31)}
 
     def test_missing_rows_exit_the_month_after_the_last_row(self):
         """No rows in August and September: out from August, not from October when it
@@ -2206,7 +2207,7 @@ class TestComputeFFJuneExits:
         full = _months(date(2020, 6, 30), 13)
         rows = [(1, d, 0.01, 1.0) for d in full if d.month not in (8, 9)]
         rows += [(2, d, 0.01, 1.0) for d in full]
-        assert _exits(rows) == {(1, 2020): date(2020, 8, 31)}
+        assert _exits(rows) == {(1, date(2020, 6, 30)): date(2020, 8, 31)}
 
     def test_country_wide_missing_month_is_no_exit(self):
         """No stock in the country has an August row: not a missing month."""
@@ -2219,13 +2220,13 @@ class TestComputeFFJuneExits:
         full = _months(date(2020, 6, 30), 14)
         rows = [(1, d, 0.01, 1.0) for d in full if not date(2021, 4, 1) <= d <= date(2021, 6, 30)]
         rows += [(2, d, 0.01, 1.0) for d in full]
-        assert _exits(rows) == {(1, 2020): date(2021, 4, 30)}
+        assert _exits(rows) == {(1, date(2020, 6, 30)): date(2021, 4, 30)}
 
     def test_exit_lasts_until_june(self):
         """An exit in August 2020 doesn't carry into the year from July 2021."""
         rows = [(1, d, 0.01, 1.0) for d in _months(date(2020, 6, 30), 25)]
         rows[2] = (1, rows[2][1], None, 1.0)
-        assert _exits(rows) == {(1, 2020): date(2020, 8, 31)}
+        assert _exits(rows) == {(1, date(2020, 6, 30)): date(2020, 8, 31)}
 
 
 # =============================================================================

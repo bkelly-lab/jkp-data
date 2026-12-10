@@ -9986,17 +9986,17 @@ def _max_return_gap(freq: Literal["monthly", "daily"]) -> int:
     return 1 if freq == "monthly" else FF_RET_MAX_GAP_DAYS
 
 
-def july_june_year(date: str = "date") -> pl.Expr:
+def formation_eom(date: str = "date") -> pl.Expr:
     """
     Description:
-        The July-June year a date falls in, named by the year of its July.
+        The June month end at which the portfolio holding a date was formed: FF
+        portfolios form at the end of June and are held from July to June.
     Steps:
-        1) The date's year from July, the year before through June.
+        1) June 30 of the year the date falls in six months earlier.
     Output:
-        An Int32 year expression.
+        A Date expression.
     """
-    year = pl.col(date).dt.year()
-    return pl.when(pl.col(date).dt.month() >= 7).then(year).otherwise(year - 1)
+    return pl.date(pl.col(date).dt.offset_by("-6mo").dt.year(), 6, 30)
 
 
 def year_month(date: str = "date") -> pl.Expr:
@@ -10015,15 +10015,18 @@ def previous_month_value(col: str | pl.Expr, by: str | list[str], date: str = "d
     """
     Description:
         The value of `col` on the previous row in `by`, when that row is in the
-        previous calendar month; null otherwise.
+        previous calendar month; null otherwise. `date` holds month ends.
     Steps:
-        1) In date order within `by`: the previous row's value where its month index
-           (year_month) is one less than the row's.
+        1) In date order within `by`: the previous row's value where its date is the
+           previous month end.
     Output:
         An expression of col's dtype.
     """
     value = pl.col(col) if isinstance(col, str) else col
-    previous = year_month(date) - year_month(date).shift(1).over(by, order_by=date) == 1
+    previous = (
+        pl.col(date).shift(1).over(by, order_by=date)
+        == pl.col(date).dt.offset_by("-1mo").dt.month_end()
+    )
     return pl.when(previous).then(value.shift(1).over(by, order_by=date))
 
 
@@ -10041,10 +10044,10 @@ def _add_ff_contiguous(
     Output:
         lf with a `contiguous` column.
     """
+    prev = pl.col("date").shift(1).over(by, order_by="date")
     if freq == "monthly":
-        in_reach = year_month() - year_month().shift(1).over(by, order_by="date") == 1
+        in_reach = prev == pl.col("date").dt.offset_by("-1mo").dt.month_end()
     else:
-        prev = pl.col("date").shift(1).over(by, order_by="date")
         in_reach = (pl.col("date") - prev).dt.total_days() <= _max_return_gap(freq)
     return (
         lf.with_columns(_cp=pl.col("date").rank("dense").over("excntry"))
@@ -10354,24 +10357,26 @@ def select_fiscal_records(jkp_acc: pl.DataFrame) -> pl.DataFrame:
     """
     Description:
         Worldwide BE/OP/INV for the FF characteristics in every country: the fiscal
-        records per (gvkey, calendar year) a security can take from JKP's annual
-        accounting, with JKP's values at that record. latest marks the year's latest
-        record (a change of fiscal year-end can give two in one calendar year), which
-        US securities take; latest_known the latest one known at the June sort it
-        feeds (add_known_at_june), which other securities take.
+        records a security can take from JKP's annual accounting at each June sort,
+        with JKP's values at that record. A record first enters the sort of June
+        30 the year after its datadate (formation_eom), so the sort sees the records
+        of one calendar year. latest marks the latest of them (a change of fiscal
+        year-end can give two in one calendar year), which US securities take;
+        latest_known the latest one known at that sort (add_known_at_june), which
+        other securities take.
     Steps:
         1) jkp_acc (load_jkp_annual_accounting, add_known_at_june) holds JKP's
            records, Global over North America where both report the same datadate
            (add_helper_vars).
         2) be = be_x: null when BE <= 0, so the DFF splice can fill that year.
         3) Records with no BE, OP or INV drop; then latest and latest_known per
-           (gvkey, year), keeping the records with either.
+           (gvkey, formation_eom), keeping the records with either.
     Output:
-        Eager [gvkey, datadate, year, be, op, inv, latest, latest_known] (BE in USD,
-        OP/INV unitless), at most two records per (gvkey, year). Securities reach
+        Eager [gvkey, datadate, formation_eom, be, op, inv, latest, latest_known] (BE
+        in USD, OP/INV unitless), at most two records per (gvkey, formation_eom). Securities reach
         these records through link_accounting_to_securities.
     """
-    year = ["gvkey", "year"]
+    sort = ["gvkey", "formation_eom"]
     return (
         jkp_acc.lazy()
         .select(
@@ -10379,7 +10384,7 @@ def select_fiscal_records(jkp_acc: pl.DataFrame) -> pl.DataFrame:
             "datadate",
             "op",
             "known_at_june",
-            year=pl.col("datadate").dt.year(),
+            formation_eom=pl.date(pl.col("datadate").dt.year() + 1, 6, 30),
             be="be_x",
             inv="at_gr1",
         )
@@ -10387,14 +10392,14 @@ def select_fiscal_records(jkp_acc: pl.DataFrame) -> pl.DataFrame:
             pl.col("be").is_not_null() | pl.col("op").is_not_null() | pl.col("inv").is_not_null()
         )
         .with_columns(
-            latest=pl.col("datadate") == pl.col("datadate").max().over(year),
+            latest=pl.col("datadate") == pl.col("datadate").max().over(sort),
             latest_known=(
                 pl.col("datadate")
-                == pl.col("datadate").filter(pl.col("known_at_june")).max().over(year)
+                == pl.col("datadate").filter(pl.col("known_at_june")).max().over(sort)
             ).fill_null(False),
         )
         .filter(pl.col("latest") | pl.col("latest_known"))
-        .select("gvkey", "datadate", "year", "be", "op", "inv", "latest", "latest_known")
+        .select("gvkey", "datadate", "formation_eom", "be", "op", "inv", "latest", "latest_known")
         .sort("gvkey", "datadate")
         .collect()
     )
@@ -10458,29 +10463,31 @@ def link_accounting_to_securities(paths: DataPaths, comp: pl.DataFrame) -> pl.Da
         Fiscal records for every security, linked through the gvkey JKP attaches to
         it in world_msf (for a US CRSP security, JKP's CCM link).
     Steps:
-        1) Fiscal year y-1 links through the gvkey on the security's June y row.
+        1) A record links through the gvkey on the security's row at its
+           formation_eom (the June it first enters a sort, select_fiscal_records).
         2) Early links, US CRSP, June formations FF_CCM_BACKDATE_FROM..THROUGH: when
            the June row has no gvkey, the permno's first gvkey, if it starts after the
            formation and within FF_CCM_BACKDATE_MAX_YEARS of it. Compustat backfilled
            statements of the early 1960s for firms whose link starts years later.
-        3) Inner-join comp (select_fiscal_records) on (gvkey, year), keeping the
-           security's record: the year's latest for a US security (excntry USA, from
+        3) Inner-join comp (select_fiscal_records) on (gvkey, formation_eom), keeping
+           the security's record: the latest for a US security (excntry USA, from
            CRSP or not), French's timing, and the latest known at the June sort for
            others, so a late record gives way to the next candidate: an earlier
-           record of the year, or the fiscal year-end link. The June row is unique
-           per security and year, so the result is too.
-        4) A security with a June y row and no record from steps 1-3 takes the
-           latest record of year y-1 by the same rule, linked at the fiscal year-end:
+           record of the same calendar year, or the fiscal year-end link. The June
+           row is unique per security and June, so the result is too.
+        4) A security with a June row and no record from steps 1-3 takes the latest
+           record with that formation_eom by the same rule, linked at the fiscal
+           year-end:
            a report goes to the securities that carried its gvkey at the end of its
            fiscal period. This covers a link that ended or moved between the fiscal
            year-end and June.
     Output:
-        Eager [gvkey, id, year, datadate, be, op, inv, crsp]; id is the security, the
-        permno for CRSP.
+        Eager [gvkey, id, formation_eom, datadate, be, op, inv, crsp]; id is the
+        security, the permno for CRSP.
     """
     security_gvkeys = load_security_gvkeys(paths)
     june = security_gvkeys.filter(pl.col("eom").dt.month() == 6).with_columns(
-        year=(pl.col("eom").dt.year() - 1).cast(pl.Int32)
+        formation_eom=pl.col("eom")
     )
     first = (
         security_gvkeys.filter(pl.col("crsp") & pl.col("gvkey").is_not_null())
@@ -10499,34 +10506,38 @@ def link_accounting_to_securities(paths: DataPaths, comp: pl.DataFrame) -> pl.Da
             (pl.col("first_eom") > pl.col("eom"))
             & (pl.col("first_eom") <= pl.col("eom").dt.offset_by(f"{FF_CCM_BACKDATE_MAX_YEARS}y"))
         )
-        .select("id", "year", "us", gvkey="first_gvkey", crsp=pl.lit(True))
+        .select("id", "formation_eom", "us", gvkey="first_gvkey", crsp=pl.lit(True))
     )
     link = pl.concat(
         [
-            june.filter(pl.col("gvkey").is_not_null()).select("id", "year", "us", "gvkey", "crsp"),
+            june.filter(pl.col("gvkey").is_not_null()).select(
+                "id", "formation_eom", "us", "gvkey", "crsp"
+            ),
             early,
         ],
         how="vertical_relaxed",
     )
-    cols = ["gvkey", "id", "year", "datadate", "be", "op", "inv", "crsp"]
-    records = comp.lazy().with_columns(pl.col("gvkey").cast(pl.Utf8), pl.col("year").cast(pl.Int32))
+    cols = ["gvkey", "id", "formation_eom", "datadate", "be", "op", "inv", "crsp"]
+    records = comp.lazy().with_columns(pl.col("gvkey").cast(pl.Utf8))
     security_record = (
         pl.when(pl.col("us").fill_null(False)).then("latest").otherwise("latest_known")
     )
     at_june = (
-        link.join(records, on=["gvkey", "year"], how="inner").filter(security_record).select(cols)
+        link.join(records, on=["gvkey", "formation_eom"], how="inner")
+        .filter(security_record)
+        .select(cols)
     )
     period_end = pl.col("datadate").dt.month_end()
     at_fiscal_end = (
         records.join(security_gvkeys, left_on=["gvkey", period_end], right_on=["gvkey", "eom"])
         .filter(security_record)
-        .join(june.select("id", "year"), on=["id", "year"], how="semi")
-        .join(at_june, on=["id", "year"], how="anti")
-        .sort("id", "year", "datadate")
-        .unique(["id", "year"], keep="last", maintain_order=True)
+        .join(june.select("id", "formation_eom"), on=["id", "formation_eom"], how="semi")
+        .join(at_june, on=["id", "formation_eom"], how="anti")
+        .sort("id", "formation_eom", "datadate")
+        .unique(["id", "formation_eom"], keep="last", maintain_order=True)
         .select(cols)
     )
-    return pl.concat([at_june, at_fiscal_end]).sort("id", "year").collect()
+    return pl.concat([at_june, at_fiscal_end]).sort("id", "formation_eom").collect()
 
 
 def link_fiscal_records(paths: DataPaths) -> pl.DataFrame:
@@ -10537,11 +10548,11 @@ def link_fiscal_records(paths: DataPaths) -> pl.DataFrame:
     Steps:
         1) JKP's annual accounting (load_jkp_annual_accounting), flagged known or
            not at the June sort (add_known_at_june).
-        2) The candidate records per (gvkey, year) (select_fiscal_records).
+        2) The candidate records per (gvkey, formation_eom) (select_fiscal_records).
         3) Linked to securities (link_accounting_to_securities).
     Output:
-        Eager [gvkey, id, year, datadate, be, op, inv, crsp], one record per
-        security and year.
+        Eager [gvkey, id, formation_eom, datadate, be, op, inv, crsp], one record
+        per security and June sort.
     """
     jkp_acc = add_known_at_june(load_jkp_annual_accounting(paths), _report_announcements(paths))
     return link_accounting_to_securities(paths, select_fiscal_records(jkp_acc))
@@ -10603,20 +10614,20 @@ def add_dff_book_equity(comp_ccm: pl.DataFrame, dff_path: Path) -> pl.DataFrame:
         Union the DFF hand-collected Moody's BE with the linked Compustat records, to
         extend coverage back to 1926. DFF rows are keyed by permno, the id of a CRSP
         security, so they match only CRSP records (crsp true). be = coalesce(Compustat,
-        DFF) on (id, year, crsp): the DFF BE fills years with no Compustat record or a
+        DFF) on (id, formation_eom, crsp): the DFF BE fills sorts with no Compustat record or a
         null Compustat BE, as in Davis, Fama and French (2000); a Compustat record keeps
         its op and inv.
     Steps:
-        1) DFF rows with BE >= 0 and crsp true, year shifted to t-1 so the June join
-           (port_year = year + 1) pairs DFF be(t) with December t-1 ME.
-        2) Compustat records with a null BE take the DFF BE on (id, year, crsp).
-        3) DFF rows with no Compustat record on (id, year, crsp) are appended, with null
-           gvkey, datadate, op and inv.
+        1) DFF rows with BE >= 0 and crsp true; DFF be(t), public by June 30 of t,
+           enters the June t sort (formation_eom), with December t-1 ME.
+        2) Compustat records with a null BE take the DFF BE on (id, formation_eom, crsp).
+        3) DFF rows with no Compustat record on (id, formation_eom, crsp) are appended,
+           with null gvkey, datadate, op and inv.
     Output:
-        Eager [gvkey, id, year, datadate, be, op, inv, crsp].
+        Eager [gvkey, id, formation_eom, datadate, be, op, inv, crsp].
     """
     keep = ["op", "inv"]
-    select_cols = ["gvkey", "id", "year", "datadate", "be", *keep, "crsp"]
+    select_cols = ["gvkey", "id", "formation_eom", "datadate", "be", *keep, "crsp"]
     dff = (
         load_dff_be(dff_path)
         .rename({"permno": "id"})
@@ -10625,17 +10636,16 @@ def add_dff_book_equity(comp_ccm: pl.DataFrame, dff_path: Path) -> pl.DataFrame:
         .filter(pl.col("be").is_not_null() & (pl.col("be") >= 0))
         .with_columns(
             datadate=pl.lit(None, dtype=pl.Date),
-            # DFF be(t) becomes year t-1, so port_year = year + 1 = t pairs it
-            # with December t-1 ME.
-            year=pl.col("year") - 1,
+            formation_eom=pl.date(pl.col("year"), 6, 30),
             gvkey=pl.lit(None, dtype=pl.Utf8),
             crsp=pl.lit(True),
             **{c: pl.lit(None, dtype=pl.Float64) for c in keep},
         )
         .select(select_cols)
     )
-    # be = coalesce(comp.be, dff.be) on (id, year, crsp); the Compustat row keeps its op/inv.
-    keys = ["id", "year", "crsp"]
+    # be = coalesce(comp.be, dff.be) on (id, formation_eom, crsp); the Compustat row keeps
+    # its op/inv.
+    keys = ["id", "formation_eom", "crsp"]
     comp_pool = (
         comp_ccm.select(select_cols)
         .join(dff.select([*keys, "be"]).rename({"be": "_be_dff"}), on=keys, how="left")
@@ -10651,18 +10661,18 @@ def compute_ff_annual_characteristics(paths: DataPaths, panel: pl.DataFrame) -> 
     Description:
         FF book equity, operating profitability, investment, December ME and B/M
         for every unit in world_msf, in the FF universe or not, keyed by the
-        July-June year they apply to: port_year y uses fiscal year y-1 accounting
-        and December y-1 ME. The June sorts read this table and keep the units in
+        June sort they feed (formation_eom): the June y sort uses the records of
+        calendar year y-1 and December y-1 ME. The June sorts read this table and keep the units in
         the universe that December (dec_universe). A US CRSP security's records
         belong to its company, the permco in world_msf, so every share class of a
         company carries the company's values.
     Steps:
-        1) Fiscal year y-1 records (link_fiscal_records; outside the US the latest
+        1) The sort's records (link_fiscal_records; outside the US the latest
            record known at the June y sort), with the DFF BE of US CRSP permnos
            (add_dff_book_equity), mapped to the unit (the permco for a CRSP security, else the security; a
-           security not in world_msf has no unit and drops). A unit-year with several
+           security not in world_msf has no unit and drops). A unit-June with several
            records keeps the Compustat record (one with BE, then the latest fiscal
-           year-end, then the class with the larger June y ME, then gvkey, then
+           year-end, then the class with the larger June ME, then gvkey, then
            security), whose BE already includes its own permno's DFF BE
            (add_dff_book_equity); a DFF record on another class fills BE only when the
            Compustat BE is missing.
@@ -10670,9 +10680,9 @@ def compute_ff_annual_characteristics(paths: DataPaths, panel: pl.DataFrame) -> 
            that December (dec_universe), else the unit's world_msf December rows,
            aggregated as in build_ff_firm_panel (a US company's me_company, else the
            sum of its rows' me). The B/M, OP and INV sorts need dec_universe.
-        3) Full join on (id, port_year); beme = be / dec_me.
+        3) Full join on (id, formation_eom); beme = be / dec_me.
     Output:
-        Eager [id, port_year, be, op, inv, dec_me, dec_universe, beme].
+        Eager [id, formation_eom, be, op, inv, dec_me, dec_universe, beme].
     """
     acc_cols = ["be", "op", "inv"]
     crsp = pl.col("source_crsp") == 1
@@ -10682,7 +10692,7 @@ def compute_ff_annual_characteristics(paths: DataPaths, panel: pl.DataFrame) -> 
     )
     unit = world_msf.select("security", "id").drop_nulls().unique()
     june_me = world_msf.filter(pl.col("eom").dt.month() == 6).select(
-        "security", year=(pl.col("eom").dt.year() - 1).cast(pl.Int32), june_me="me"
+        "security", formation_eom="eom", june_me="me"
     )
     records = (
         link_fiscal_records(paths)
@@ -10693,10 +10703,10 @@ def compute_ff_annual_characteristics(paths: DataPaths, panel: pl.DataFrame) -> 
     )
     compustat = (
         records.filter(pl.col("gvkey").is_not_null())
-        .join(june_me, on=["security", "year"], how="left")
+        .join(june_me, on=["security", "formation_eom"], how="left")
         .sort(
             "id",
-            "year",
+            "formation_eom",
             pl.col("be").is_null(),
             "datadate",
             "june_me",
@@ -10705,21 +10715,21 @@ def compute_ff_annual_characteristics(paths: DataPaths, panel: pl.DataFrame) -> 
             descending=[False, False, False, True, True, False, False],
             nulls_last=True,
         )
-        .unique(["id", "year"], keep="first", maintain_order=True)
+        .unique(["id", "formation_eom"], keep="first", maintain_order=True)
     )
     dff = (
         records.filter(pl.col("gvkey").is_null())
-        .sort("id", "year", "security")
-        .unique(["id", "year"], keep="first", maintain_order=True)
-        .select("id", "year", be_dff="be")
+        .sort("id", "formation_eom", "security")
+        .unique(["id", "formation_eom"], keep="first", maintain_order=True)
+        .select("id", "formation_eom", be_dff="be")
     )
-    accounting = compustat.join(dff, on=["id", "year"], how="full", coalesce=True).select(
-        "id", pl.coalesce("be", "be_dff").alias("be"), "op", "inv", port_year=pl.col("year") + 1
+    accounting = compustat.join(dff, on=["id", "formation_eom"], how="full", coalesce=True).select(
+        "id", "formation_eom", pl.coalesce("be", "be_dff").alias("be"), "op", "inv"
     )
     me = pl.col("me")
     world_december = (
         world_msf.filter(pl.col("id").is_not_null() & (pl.col("eom").dt.month() == 12))
-        .group_by("id", port_year=pl.col("eom").dt.year() + 1)
+        .group_by("id", formation_eom=pl.col("eom").dt.offset_by("6mo"))
         .agg(
             world_me=pl.coalesce(
                 pl.col("me_company").filter(crsp).max(),
@@ -10731,20 +10741,20 @@ def compute_ff_annual_characteristics(paths: DataPaths, panel: pl.DataFrame) -> 
     december = (
         panel.lazy()
         .filter((pl.col("date").dt.month() == 12) & (me > 0))
-        .select("id", port_year=pl.col("date").dt.year() + 1, universe_me="me")
-        .join(world_december, on=["id", "port_year"], how="full", coalesce=True)
+        .select("id", formation_eom=pl.col("date").dt.offset_by("6mo"), universe_me="me")
+        .join(world_december, on=["id", "formation_eom"], how="full", coalesce=True)
         .select(
             "id",
-            "port_year",
+            "formation_eom",
             dec_me=pl.coalesce("universe_me", "world_me"),
             dec_universe=pl.col("universe_me").is_not_null(),
         )
     )
     return (
-        accounting.join(december, on=["id", "port_year"], how="full", coalesce=True)
-        .select("id", "port_year", *acc_cols, "dec_me", pl.col("dec_universe").fill_null(False))
+        accounting.join(december, on=["id", "formation_eom"], how="full", coalesce=True)
+        .select("id", "formation_eom", *acc_cols, "dec_me", pl.col("dec_universe").fill_null(False))
         .with_columns(beme=safe_div(pl.col("be"), pl.col("dec_me"), "beme"))
-        .sort("id", "port_year")
+        .sort("id", "formation_eom")
         .collect()
     )
 
@@ -10903,10 +10913,11 @@ def assign_ff_june_portfolios(
         Eager: the June rows in country-years with breakpoints, plus <sort>_port
         for each June sort.
     """
-    june_characteristics = (
-        monthly_panel.filter(pl.col("date").dt.month() == 6)
-        .with_columns(port_year=pl.col("date").dt.year())
-        .join(annual_characteristics, on=["id", "port_year"], how="left")
+    june_characteristics = monthly_panel.filter(pl.col("date").dt.month() == 6).join(
+        annual_characteristics,
+        left_on=["id", "date"],
+        right_on=["id", "formation_eom"],
+        how="left",
     )
     sorts = {s: (ff_sort_definitions()[s][0], ff_sort_definitions()[s][2]) for s in FF_JUNE_SORTS}
     june_breakpoints = compute_breakpoints(
@@ -11106,8 +11117,9 @@ def build_ff_return_data(paths: DataPaths) -> pl.DataFrame:
     Steps:
         1) Monthly universe rows (load_factor_universe); null the gap-spanning returns.
            A row without ME stays: weights use ME at t-1 and June, never ME at t.
-        2) Portfolio year: July to June of the row's date. me_base: ME on the holding's
-           row before the year's first row, the end of June when it has a June row.
+        2) The row's formation_eom: the June the July-June holding year was formed.
+           me_base: ME on the holding's row before the year's first row, the end of
+           June when it has a June row.
         3) w = me_base x the year's cumulative (1 + ret) up to t-1, a null ret
            compounding as 0; null unless ME at t-1 is positive.
         4) Listing gap: w is null when the previous row is not the previous period
@@ -11116,7 +11128,7 @@ def build_ff_return_data(paths: DataPaths) -> pl.DataFrame:
         Eager [excntry, id, sec, date, ret, w].
     """
     holding = ["excntry", "id", "sec"]
-    holding_year = [*holding, "period"]
+    holding_year = [*holding, "formation_eom"]
     return (
         load_factor_universe(paths, "monthly")
         .with_columns(
@@ -11125,7 +11137,7 @@ def build_ff_return_data(paths: DataPaths) -> pl.DataFrame:
         .sort([*holding, "date"])
         .pipe(_add_ff_contiguous, "monthly", holding)
         .with_columns(
-            period=july_june_year(),
+            formation_eom=formation_eom(),
             me_lag1=pl.col("me").shift(1).over(holding, order_by="date"),
         )
         .with_columns(
@@ -11265,7 +11277,7 @@ def compute_ff_june_exits(monthly_return_data: pl.DataFrame) -> pl.DataFrame:
         2) exit_eom per holding and July-June year of that month: the earliest. A
            holding held from June has a June row, so its gaps start in July or later.
     Output:
-        Eager [excntry, id, sec, port_year, exit_eom].
+        Eager [excntry, id, sec, formation_eom, exit_eom].
     """
     holding = ["excntry", "id", "sec"]
     missed = ~pl.col("contiguous").fill_null(True)
@@ -11285,7 +11297,7 @@ def compute_ff_june_exits(monthly_return_data: pl.DataFrame) -> pl.DataFrame:
             .otherwise(pl.col("date"))
         )
         .filter(missed | pl.col("ret").is_null() | pl.col("w").is_null())
-        .group_by(*holding, port_year=july_june_year("exit_eom"))
+        .group_by(*holding, formation_eom=formation_eom("exit_eom"))
         .agg(pl.col("exit_eom").min())
         .collect()
     )
@@ -11366,18 +11378,18 @@ def compute_ff_factor_returns(
         [excntry, date, smb_ff3, smb_ff5, hml_ff, rmw_ff, cma_ff, umd_ff].
     """
     held = (
-        return_data.with_columns(port_year=july_june_year())
+        return_data.with_columns(formation_eom=formation_eom())
         .join(
             june_assignments.select(
                 "excntry",
                 "id",
                 *[f"{s}_port" for s in FF_JUNE_SORTS],
-                port_year=pl.col("date").dt.year(),
+                formation_eom="date",
             ),
-            on=["excntry", "id", "port_year"],
+            on=["excntry", "id", "formation_eom"],
             how="inner",
         )
-        .join(june_exits, on=["excntry", "id", "sec", "port_year"], how="left")
+        .join(june_exits, on=["excntry", "id", "sec", "formation_eom"], how="left")
         .filter(pl.col("exit_eom").is_null() | (pl.col("date").dt.month_end() < pl.col("exit_eom")))
     )
     labels = {s: ff_sort_definitions()[s][1] for s in [*FF_JUNE_SORTS, "mom"]}
