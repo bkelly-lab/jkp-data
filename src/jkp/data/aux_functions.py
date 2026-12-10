@@ -12673,22 +12673,6 @@ def gen_hxz_data(
     )
 
 
-def _is_financial() -> pl.Expr:
-    """Financial firm, from JKP world_msf's sic, naics and gics of the month. US: SIC
-    6000-6999. Elsewhere the first classification present: NAICS sector 52 or 53,
-    else SIC 6000-6999, else GICS sector 40 or 60. With no code, non-financial."""
-    return (
-        pl.when(pl.col("excntry") == US_EXCNTRY)
-        .then(pl.col("sic").is_between(6000, 6999))
-        .when(pl.col("naics").is_not_null())
-        .then(pl.col("naics").cast(pl.Utf8).str.slice(0, 2).is_in(["52", "53"]))
-        .when(pl.col("sic").is_not_null())
-        .then(pl.col("sic").is_between(6000, 6999))
-        .otherwise(pl.col("gics").cast(pl.Utf8).str.slice(0, 2).is_in(["40", "60"]))
-        .fill_null(False)
-    )
-
-
 def build_dhs_panel(paths: DataPaths, first_year: int = DHS_FIRST_YEAR) -> pl.DataFrame:
     """
     Description:
@@ -12706,7 +12690,7 @@ def build_dhs_panel(paths: DataPaths, first_year: int = DHS_FIRST_YEAR) -> pl.Da
         1) load_factor_universe; id = the security (sec); a return spanning a gap
            (ret_lag_dif over one month) is null.
         2) Keep rows with a return and ME > 0; null ME where last_day_prc is false.
-        3) is_fin from JKP's world_msf (_is_financial); is_fin_june, FIN's financial
+        3) is_fin from JKP's world_msf (is_financial); is_fin_june, FIN's financial
            screen at formation: is_fin of the stock's last world_msf month up to the
            June that starts the July-June year, else the month's.
         4) me_lag1, the weight, and is_fin_lag1, PEAD's financial screen at
@@ -12742,11 +12726,11 @@ def build_dhs_panel(paths: DataPaths, first_year: int = DHS_FIRST_YEAR) -> pl.Da
             on=["id", "date"],
             how="left",
         )
-        .with_columns(is_fin=_is_financial(), formed=pl.date(july_june_year(), 6, 30))
+        .with_columns(is_fin=is_financial(), formed=pl.date(july_june_year(), 6, 30))
         # FIN's screen at formation: the stock's last world_msf month up to the June
         .sort("formed")
         .join_asof(
-            industry.select("id", formed="eom", is_fin_june=_is_financial()).sort("formed"),
+            industry.select("id", formed="eom", is_fin_june=is_financial()).sort("formed"),
             on="formed",
             by="id",
         )
