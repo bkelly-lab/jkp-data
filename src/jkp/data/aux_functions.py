@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import date
 from math import exp, sqrt
 from pathlib import Path
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 import duckdb
 import polars as pl
@@ -35,6 +35,7 @@ from .compustat_correction import (
     screen_stock_months,
 )
 from .config import (
+    ANNOUNCEMENT_MAX_LAG_MONTHS,
     BE_DEFERRED_TAX_END_YEAR,
     CALENDAR_RUN_MAX_GAP_DAYS,
     CMP_MIN_STD,
@@ -42,15 +43,35 @@ from .config import (
     CORRECTION_SPILL_COMPRESSION,
     CRSP_V_PRICE_CHANGE_TOL,
     DAILY_TURNOVER_FIXED_POINT_SCALE,
+    DFF_BE_FIRST_YEAR,
     DOWNLOAD_SPLIT_FIRST_YEAR,
     END_DATE,
+    FACTOR_BP_HI_Q,
+    FACTOR_BP_LO_Q,
+    FACTOR_MIN_STOCKS_BP,
+    FACTOR_MIN_STOCKS_PF,
+    FF_CCM_BACKDATE_FROM,
+    FF_CCM_BACKDATE_MAX_YEARS,
+    FF_CCM_BACKDATE_THROUGH,
+    FF_JUNE_SORTS,
+    FF_RET_MAX_GAP_DAYS,
+    FF_UMD_DAILY_LOOKBACK,
+    FF_UMD_DAILY_SKIP,
+    FF_UMD_MIN_DAYS,
+    FF_UMD_MIN_MONTHS,
+    FF_UMD_MONTHLY_LOOKBACK,
+    FF_UMD_MONTHLY_SKIP,
+    FF_US_BP_EXCLUDE_NAICS,
+    FF_US_BP_EXCLUDE_SIC,
     MAIN_FILTERS,
     NI_AT_MIN_STD,
     RES_MOM_MIN_STD,
     RET_MIN_STD,
+    TRADING_DAYS_DUCKDB_MEMORY_LIMIT,
+    US_EXCNTRY,
 )
 from .output_writer import write_dataframe
-from .paths import DataPaths, get_fx_cad_backfill_path
+from .paths import DataPaths, get_dff_be_path, get_fx_cad_backfill_path
 from .wrds_connection import (
     _attach_wrds,
     _install_postgres_extension,
@@ -1139,6 +1160,7 @@ def download_raw_data_tables(
         "comp.g_fundq",
         "comp.secd",
         "comp.g_secd",
+        "ibes.actu_epsint",
     ]
 
     # Tables with a known date column are filtered to end_date during download.
@@ -1153,6 +1175,7 @@ def download_raw_data_tables(
         "comp.fundq": "datadate",
         "comp.g_funda": "datadate",
         "comp.g_fundq": "datadate",
+        "ibes.actu_epsint": "anndats",
     }
 
     conninfo = gen_wrds_connection_info(username)
@@ -3919,45 +3942,47 @@ def prefer_global(
 def quarterize(df: pl.LazyFrame, var_list: list[str]) -> pl.LazyFrame:
     """
     Description:
-        Convert quarterly Compustat levels to quarter-over-quarter flows with guardrails.
+        Convert quarterly Compustat year-to-date values to quarterly flows.
 
     Steps:
-        1) Drop rows without a fiscal quarter (fqtr missing). Compustat keeps these from a firm's old
-           fiscal calendar after it changes its fiscal year-end.
+        1) Set aside rows without a fiscal quarter (fqtr missing). Compustat keeps these from a firm's
+           old fiscal calendar after it changes its fiscal year-end. One is kept as a transition
+           quarter when it is the only row on its datadate and its fiscal year (gvkey, fyr, fyearq)
+           has no rows with a fiscal quarter; the others are dropped.
         2) Keep one row per [gvkey,fyr,fyearq,fqtr]: the earliest datadate.
-        3) Per [gvkey,fyr,fyearq], add running count and diffs var_q = Δ(var).
-        4) Build deletion mask for first obs or quarter breaks; null-out invalid diffs.
-        5) Return unique, sorted quarterly panel with *_q flows.
+        3) var_q is the year-to-date value in Q1 and the change from the previous fiscal quarter
+           when that quarter is present in the same fiscal year; otherwise missing.
+        4) Add the transition quarters with missing flows: a year-to-date value without a fiscal
+           quarter has no previous quarter to difference against.
 
     Output:
-        Quarterly panel with flow variables var_q for each input in var_list.
+        Quarterly panel with flow variables var_q for each input in var_list, sorted by
+        [gvkey,fyr,fyearq,fqtr,datadate] and unique on [gvkey,fyr,fyearq,fqtr] apart from the
+        transition quarters.
     """
-    list_aux1 = [col("gvkey").cum_count().over(["gvkey", "fyr", "fyearq"]).alias("count_aux")] + [
-        col(var).cast(pl.Float64).diff().alias(var + "_q") for var in var_list
-    ]
-    c1 = (col("fqtr") != 1).fill_null(pl.lit(True).cast(pl.Boolean))
-    c2 = (col("fqtr").diff() != 1).fill_null(pl.lit(True).cast(pl.Boolean))
-    list_aux2 = [
-        pl.when(col("count_aux") == 1).then(col(var)).otherwise(col(var + "_q")).alias(var + "_q")
-        for var in var_list
-    ] + [pl.when(col("count_aux") == 1).then(c1).otherwise(c2).alias("del")]
-    list_aux3 = [
-        pl.when(col("del")).then(fl_none()).otherwise(col(var + "_q")).alias(var + "_q")
-        for var in var_list
-    ]
-    df = (
-        df.filter(col("fqtr").is_not_null())
-        .sort(["gvkey", "fyr", "fyearq", "fqtr", "datadate"])
-        .unique(["gvkey", "fyr", "fyearq", "fqtr"], keep="first", maintain_order=True)
-        .with_columns(list_aux1)
-        .sort(["gvkey", "fyr", "fyearq", "fqtr"])
-        .with_columns(list_aux2)
-        .with_columns(list_aux3)
-        .drop(["del", "count_aux"])
-        .unique(["gvkey", "fyr", "fyearq", "fqtr"])
-        .sort(["gvkey", "fyr", "fyearq", "fqtr"])
+    fy = ["gvkey", "fyr", "fyearq"]
+    transition = (
+        col("fqtr").is_null()
+        & (pl.len().over("gvkey", "datadate") == 1)
+        & col("fqtr").is_null().all().over(fy)
     )
-    return df
+    regular = (
+        df.filter(col("fqtr").is_not_null())
+        .sort([*fy, "fqtr", "datadate"])
+        .unique([*fy, "fqtr"], keep="first", maintain_order=True)
+        .with_columns(
+            pl.when(col("fqtr") == 1)
+            .then(col(var).cast(pl.Float64))
+            .when(col("fqtr").shift(1).over(fy) == col("fqtr") - 1)
+            .then(col(var).cast(pl.Float64).diff().over(fy))
+            .alias(f"{var}_q")
+            for var in var_list
+        )
+    )
+    transition_rows = df.filter(transition).with_columns(
+        fl_none().alias(f"{var}_q") for var in var_list
+    )
+    return pl.concat([regular, transition_rows]).sort([*fy, "fqtr", "datadate"])
 
 
 def one_row_per_date(df: pl.LazyFrame) -> pl.LazyFrame:
@@ -4015,6 +4040,8 @@ def cumulate_4q(df: pl.LazyFrame, var_list: list[str]) -> pl.LazyFrame:
         Create 4-quarter cumulative (TTM) level variables and enforce continuity checks.
         Assumes df is unique on (gvkey, fyr, fyearq, fqtr) and sorted by those columns, so the
         three rows before a row are the firm's preceding fiscal quarters whenever they exist.
+        The transition quarters kept by quarterize (fqtr missing) get no sum: their fiscal year
+        has no other rows, so they never sit inside a run of four consecutive quarters.
 
     Steps:
         1) For each *q in var_list, name the TTM variable by stripping the trailing 'q'.
@@ -4207,13 +4234,15 @@ def standardized_accounting_data(
            quarterly: gvkey, fyr, fyearq, fqtr), keep the GLOBAL row.
         4) If convert_to_usd: join FX and convert listed vars (annual & quarterly).
         5) Load ME and join to annual/quarterly panels.
-        6) Quarterly: drop rows without fqtr and quarterize …y → …y_q, coalesce to …q; create ni_qtr/sale_qtr/ocf_qtr; cumulate 4Q flows with continuity checks; normalize currency codes; de-dupe to one row per (gvkey, datadate), keeping the established fiscal calendar. Add the annual-only items (e.g., emp, csho_gr1) as nulls.
+        6) Quarterly: drop rows without fqtr, except transition quarters at a fiscal year-end change, and quarterize …y → …y_q, coalesce to …q; create ni_qtr/sale_qtr/ocf_qtr; cumulate 4Q flows with continuity checks; normalize currency codes; de-dupe to one row per (gvkey, datadate), keeping the established fiscal calendar. Add the annual-only items (e.g., emp, csho_gr1) as nulls.
         7) Annual: add empty quarterly helpers; join ME; sort.
         8) Optionally add helper variables.
         9) Unique by (gvkey, datadate), drop row index, sort, and write 'acc_std_ann.parquet' and 'acc_std_qtr.parquet'.
 
     Output:
         Two Parquet files: 'acc_std_ann.parquet' (annual) and 'acc_std_qtr.parquet' (quarterly) standardized accounting data.
+        Minority interest is carried as mib, mibt and mibn: since 2009 Compustat reports the
+        redeemable (mib) and non-redeemable (mibn) parts separately, with mibt their total.
     """
     g_fundq_cols = (
         pl.scan_parquet(paths.raw_tables_dir / "comp_g_fundq.parquet").collect_schema().names()
@@ -4302,6 +4331,8 @@ def standardized_accounting_data(
         "pstkl",
         "pstk",
         "mib",
+        "mibt",
+        "mibn",
         "icapt",
     ]  # Liabilities
     # Variables in avars_other are not measured in currency units, and only available in annual data
@@ -4509,6 +4540,8 @@ def standardized_accounting_data(
         "pstkq",
         "icaptq",
         "mibq",
+        "mibtq",
+        "mibnq",
         "gdwlq",
         "req",
         "atq",
@@ -5921,10 +5954,24 @@ def temp_rat_other_spc():
     return pl.when(c1 & c2).then(col_expr).otherwise(fl_none()).alias("ap_turnover")
 
 
+def _as_expr(x: str | pl.Expr | float) -> pl.Expr:
+    """A column name, a Polars expression or a numeric literal as an expression."""
+    if isinstance(x, str):
+        return pl.col(x)
+    if isinstance(x, pl.Expr):
+        return x
+    return pl.lit(x)
+
+
 def safe_div(num, den, name, mode=1):
     """
     Description:
         Safe division utility with multiple guard modes.
+
+        `num`/`den` may each be a column-name str, a Polars expression, or a
+        numeric literal — they are coerced to expressions internally, so
+        composite numerators/denominators (e.g. ``col("a") - col("b")``) can be
+        passed directly without materializing an intermediate column.
 
     Steps:
         Mode 1: num/den if den≠0.
@@ -5940,46 +5987,38 @@ def safe_div(num, den, name, mode=1):
     Output:
         Polars expression named 'name' with NULLs on guard failures.
     """
+    num = _as_expr(num)
+    den = _as_expr(den)
 
     if mode == 1:
-        return pl.when(col(den) != 0).then(col(num) / col(den)).otherwise(fl_none()).alias(name)
+        return pl.when(den != 0).then(num / den).otherwise(fl_none()).alias(name)
     if mode == 2:
-        return (
-            pl.when(col(den) != 0)
-            .then(col(num) / (col(den).abs()))
-            .otherwise(fl_none())
-            .alias(name)
-        )
+        return pl.when(den != 0).then(num / (den.abs())).otherwise(fl_none()).alias(name)
     if mode == 3:
-        return pl.when(col(den) > 0).then(col(num) / col(den)).otherwise(fl_none()).alias(name)
+        return pl.when(den > 0).then(num / den).otherwise(fl_none()).alias(name)
     if mode == 4:
         cond1 = col("count") > 12
-        cond2 = (col(den).shift(12) > 0).over(["gvkey", "curcd"])
-        col_exp = (col(num) / col(den).shift(12)).over(["gvkey", "curcd"])
+        cond2 = (den.shift(12) > 0).over(["gvkey", "curcd"])
+        col_exp = (num / den.shift(12)).over(["gvkey", "curcd"])
         return pl.when(cond1 & cond2).then(col_exp).otherwise(fl_none()).alias(name)
     if mode == 5:
-        return (
-            pl.when(col(den) != 0)
-            .then(col(num) * col("fx") / col(den))
-            .otherwise(fl_none())
-            .alias(name)
-        )
+        return pl.when(den != 0).then(num * col("fx") / den).otherwise(fl_none()).alias(name)
     if mode == 6:
-        cond1 = (col(den).shift(12) != 0).over(["gvkey", "curcd"])
-        col_exp = (col(num) / col(den).shift(12)).over(["gvkey", "curcd"])
+        cond1 = (den.shift(12) != 0).over(["gvkey", "curcd"])
+        col_exp = (num / den.shift(12)).over(["gvkey", "curcd"])
         return pl.when(cond1).then(col_exp).otherwise(fl_none()).alias(name)
     if mode == 7:
-        cond1 = (col(den).shift(12) > 0).over(["gvkey", "curcd"])
-        col_exp = (col(num) / col(den)).shift(12).over(["gvkey", "curcd"])
+        cond1 = (den.shift(12) > 0).over(["gvkey", "curcd"])
+        col_exp = (num / den).shift(12).over(["gvkey", "curcd"])
         return pl.when(cond1).then(col_exp).otherwise(fl_none()).alias(name)
     if mode == 8:
-        cond1 = col(num) > 0
-        cond2 = col(den) > 0
-        return pl.when(cond1 & cond2).then(col(num) / col(den)).otherwise(fl_none()).alias(name)
+        cond1 = num > 0
+        cond2 = den > 0
+        return pl.when(cond1 & cond2).then(num / den).otherwise(fl_none()).alias(name)
     if mode == 9:
         cond1 = col("count") > 3
-        cond2 = col(den).shift(3) > 0
-        col_exp = col(num) / col(den).shift(3)
+        cond2 = den.shift(3) > 0
+        col_exp = num / den.shift(3)
         return pl.when(cond1 & cond2).then(col_exp).otherwise(fl_none()).alias(name)
 
 
@@ -7262,6 +7301,34 @@ def char_pf_rets():
     return [lms, smb]
 
 
+def country_breakpoints(
+    df: pl.DataFrame | pl.LazyFrame,
+    specs: list[tuple[str, float, str]],
+    *,
+    group_keys: list[str],
+    min_stocks: int | None = None,
+) -> pl.DataFrame | pl.LazyFrame:
+    """
+    Description:
+        Per-`group_keys` QUANTILE_DISC breakpoints over every row of df: the caller
+        keeps only its breakpoint pool. specs = [(col, quantile, alias)]. When
+        min_stocks is given, groups with fewer rows are dropped.
+    Steps:
+        1) Keep the group keys and the columns the specs read.
+        2) One Polars SQL aggregation per group, with HAVING COUNT(*) >= min_stocks
+           when min_stocks is given.
+    Output:
+        [*group_keys, <alias> ...], one row per group, eager or lazy as df.
+    """
+    breaks_sql = ", ".join(f"QUANTILE_DISC({c}, {q}) AS {a}" for c, q, a in specs)
+    cols = list(dict.fromkeys(c for c, _, _ in specs))
+    gk = ", ".join(group_keys)
+    having = "" if min_stocks is None else f" HAVING COUNT(*) >= {min_stocks}"
+    return df.select(*group_keys, *cols).sql(
+        f"SELECT {gk}, {breaks_sql} FROM self GROUP BY {gk}{having}"
+    )
+
+
 def sort_ff_style(char, min_stocks_bp, min_stocks_pf, date_col, data, sf):
     """
     Description:
@@ -7289,22 +7356,15 @@ def sort_ff_style(char, min_stocks_bp, min_stocks_pf, date_col, data, sf):
         .then(pl.lit("mid"))
         .otherwise(pl.lit("low"))
     ).alias("char_pf")
-    bp_stocks = data.filter(c1).sql(f"""
-                SELECT
-                    eom,
-                    excntry_l,
-                    COUNT(*) AS n,
-                    QUANTILE_DISC({char}_l, 0.3) AS bp_p30,
-                    QUANTILE_DISC({char}_l, 0.7) AS bp_p70
-                FROM self
-                GROUP BY excntry_l, eom
-                ORDER BY excntry_l, eom
-            """)
+    bp_stocks = country_breakpoints(
+        data.filter(c1),
+        [(f"{char}_l", 0.3, "bp_p30"), (f"{char}_l", 0.7, "bp_p70")],
+        group_keys=["excntry_l", "eom"],
+        min_stocks=min_stocks_bp,
+    )
     data = (
-        data.join(bp_stocks, how="left", on=["excntry_l", "eom"])
-        .filter(
-            (col("n") >= min_stocks_bp) & (col(f"{char}_l").is_not_null()) & (col("size_pf") != "")
-        )
+        data.join(bp_stocks, how="inner", on=["excntry_l", "eom"])
+        .filter((col(f"{char}_l").is_not_null()) & (col("size_pf") != ""))
         .select(
             ["excntry_l", "id", "eom", "size_pf", "me_l", "be_me_l", char_pf_exp]
         )  # This select doesn't impact performance but it helps in debugging
@@ -9904,6 +9964,1699 @@ def dimsonbeta(
             _guard_constant("ret", coeffs.list.head(3).list.sum(), min_std=RET_MIN_STD).alias(name)
         )
         .filter(pl.col(name).is_not_null() & pl.col(name).is_not_nan())
+    )
+
+
+def _max_return_gap(freq: Literal["monthly", "daily"]) -> int:
+    """
+    Description:
+        The longest span a good return covers, in ret_lag_dif units.
+    Steps:
+        1) One month monthly, FF_RET_MAX_GAP_DAYS calendar days daily.
+    Output:
+        The span as an int.
+    """
+    return 1 if freq == "monthly" else FF_RET_MAX_GAP_DAYS
+
+
+def formation_eom(date: str = "date") -> pl.Expr:
+    """
+    Description:
+        The June month end at which the portfolio holding a date was formed: FF
+        portfolios form at the end of June and are held from July to June.
+    Steps:
+        1) June 30 of the year the date falls in six months earlier.
+    Output:
+        A Date expression.
+    """
+    return pl.date(pl.col(date).dt.offset_by("-6mo").dt.year(), 6, 30)
+
+
+def previous_month_value(col: str | pl.Expr, by: str | list[str], date: str = "date") -> pl.Expr:
+    """
+    Description:
+        The value of `col` on the previous row in `by`, when that row is in the
+        previous calendar month; null otherwise. `date` holds month ends.
+    Steps:
+        1) In date order within `by`: the previous row's value where its date is the
+           previous month end.
+    Output:
+        An expression of col's dtype.
+    """
+    value = pl.col(col) if isinstance(col, str) else col
+    previous = (
+        pl.col(date).shift(1).over(by, order_by=date)
+        == pl.col(date).dt.offset_by("-1mo").dt.month_end()
+    )
+    return pl.when(previous).then(value.shift(1).over(by, order_by=date))
+
+
+def _add_ff_contiguous(
+    lf: pl.LazyFrame, freq: Literal["monthly", "daily"], by: list[str]
+) -> pl.LazyFrame:
+    """
+    Description:
+        Flags rows whose previous row in `by` is the previous period: the previous
+        calendar month (daily: at most FF_RET_MAX_GAP_DAYS days back) or the
+        country's previous date, so a market-wide closure is not a gap.
+    Steps:
+        1) The country's previous date: the previous of its unique dates in lf.
+        2) contiguous, in date order within `by`; null on the first row in `by`.
+    Output:
+        lf with a `contiguous` column.
+    """
+    prev = pl.col("date").shift(1).over(by, order_by="date")
+    if freq == "monthly":
+        in_reach = prev == pl.col("date").dt.offset_by("-1mo").dt.month_end()
+    else:
+        in_reach = (pl.col("date") - prev).dt.total_days() <= _max_return_gap(freq)
+    country_prev = (
+        lf.select("excntry", "date")
+        .unique()
+        .with_columns(country_prev=pl.col("date").shift(1).over("excntry", order_by="date"))
+    )
+    return (
+        lf.join(country_prev, on=["excntry", "date"], how="left", maintain_order="left")
+        .with_columns(contiguous=in_reach | (prev == pl.col("country_prev")))
+        .drop("country_prev")
+    )
+
+
+def in_sample_at_period_start_or_end(
+    listed: pl.Expr, freq: Literal["monthly", "daily"], by: str
+) -> pl.Expr:
+    """
+    Description:
+        Whether a security meets a sample condition at the start or the end of the
+        period. Daily, the row's own flag. Monthly, the row's (the month end) or the
+        security's previous month's (the month start): sample flags are set as of
+        month end, so a security that delists or leaves the sample mid-month would
+        otherwise lose the month's return, which it earned from the start of the
+        month.
+    Steps:
+        1) Monthly: true when the row's flag is, or the row of the previous month
+           in `by` has it.
+    Output:
+        Boolean expression; a null flag counts as false.
+    """
+    listed = listed.fill_null(False)
+    if freq == "daily":
+        return listed
+    return listed | previous_month_value(listed, by).fill_null(False)
+
+
+def _add_ff_us_bp_screen(raw: pl.LazyFrame, paths: DataPaths) -> pl.LazyFrame:
+    """
+    Description:
+        bp_screen on raw CIZ rows: True when the class may join the US NYSE
+        breakpoint pool on that date. False when it has no price on the period's
+        last trading day (last_day_prc), its SIC is in FF_US_BP_EXCLUDE_SIC, or its
+        NAICS, from the crsp_stksecurityinfohist record in effect on caldt, starts
+        with one of FF_US_BP_EXCLUDE_NAICS. A missing SIC or NAICS passes.
+    Steps:
+        1) As-of join of the security-info records on (permno, caldt).
+        2) bp_screen from last_day_prc, siccd and naics.
+    Output:
+        raw with bp_screen and last_day_prc; caldt and siccd dropped.
+    """
+    info = pl.scan_parquet(paths.raw_tables_dir / "crsp_stksecurityinfohist.parquet").select(
+        permno=pl.col("permno").cast(pl.Int64),
+        start=pl.col("secinfostartdt").cast(pl.Date),
+        end=pl.col("secinfoenddt").cast(pl.Date),
+        naics=pl.col("naics").cast(pl.String),
+    )
+    naics = pl.when(pl.col("caldt") <= pl.col("end")).then(pl.col("naics")).fill_null("")
+    excluded = pl.any_horizontal(
+        pl.col("siccd").cast(pl.Int64).is_in(FF_US_BP_EXCLUDE_SIC).fill_null(False),
+        *[naics.str.starts_with(code) for code in FF_US_BP_EXCLUDE_NAICS],
+    )
+    return (
+        raw.sort("caldt")
+        .join_asof(info.sort("start"), left_on="caldt", right_on="start", by="permno")
+        .with_columns(bp_screen=pl.col("last_day_prc") & ~excluded)
+        .drop("caldt", "siccd", "start", "end", "naics")
+    )
+
+
+def load_factor_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.LazyFrame:
+    """
+    Description:
+        The rows of the FF universe, with the columns that carry each rule that
+        differs between the US and other countries (the CRSP-only rules of the
+        accounting link and the annual characteristics are in
+        link_accounting_to_securities and compute_ff_annual_characteristics).
+        - US: JKP's CRSP common-share rows of US-incorporated companies on NYSE,
+          AMEX or NASDAQ; the raw CIZ files add only what the world files don't
+          carry, usincflg and, daily, primaryexch and permco. Monthly, a class keeps
+          a month in which it was in the sample at the start
+          (in_sample_at_period_start_or_end), so a mid-month delisting keeps its
+          last return; bp_pool reads the month-end exchange. The unit (id) is the
+          company, the CRSP permco, as it is (Fama and French split some permcos
+          by hand: group stocks, tracking stocks, relistings); the holding (sec) is the
+          class, the CRSP permno. w_cls, the class's ME at t-1 from its CRSP
+          common-share rows, so a class back on N/A/Q keeps it (null after a gap in
+          CRSP, _add_ff_contiguous), weights the classes' returns in the firm panel.
+          Monthly rows carry JKP's me_company, the ME of all the
+          company's classes; daily rows have none. bp_pool marks the NYSE-listed
+          classes and bp_screen the ones that pass _add_ff_us_bp_screen; the FF
+          breakpoint pool needs both (build_ff_firm_panel), HXZ's only bp_pool.
+          last_day_prc, false on a monthly row priced before the month's last
+          trading day, keeps the row out of portfolio formation
+          (build_ff_firm_panel). ret_lag_dif is the world
+          file's, as in every country: JKP sets it to 1 on every CRSP row, so the
+          gap rule never nulls a US return.
+        - Elsewhere: JKP's main sample (common stock, main observation, primary
+          security, main exchange). Monthly, as in the US, a security keeps a month
+          in which it was common, main observation and on the main exchange at the
+          start (in_sample_at_period_start_or_end); primary security is the
+          month's own, JKP's choice of the company's security, not a listing
+          event. The unit and the holding (sec) are the
+          security; last_day_prc and bp_screen are true. size_grp small, large or
+          mega forms the breakpoint pool (daily rows take it from the previous
+          month's world_msf row, the latest known on every day of the month).
+        Returns are JKP's: in the US, CIZ's return plus CRSP's delisting return, and
+        -30% where a bad delisting has none (prepare_crsp_sf).
+    Steps:
+        1) World rows from CRSP or outside the US, in the sample (US: common;
+           elsewhere: common, main observation and main exchange), each flag the
+           row's or, monthly, the previous month's (in_sample_at_period_start_or_end);
+           outside the US also the primary security.
+        2) w_cls on the US rows; raw CIZ rows with usincflg Y joined on, and US rows
+           kept when they have one and are on N, A or Q (the row's or, monthly, the
+           previous month's).
+        3) Each rule column set per row by whether it is a CRSP row; id = permco in the US.
+    Output:
+        Lazy [excntry, id, sec, date, ret, me, me_company, prc, ret_lag_dif, w_cls,
+        bp_pool, bp_screen, last_day_prc], one row per US class or other security.
+    """
+    monthly = freq == "monthly"
+    crsp = pl.col("source_crsp") == 1
+    permno = pl.col("permno").cast(pl.Int64)
+    if monthly:
+        world = pl.scan_parquet(paths.interim_dir / "world_msf.parquet").with_columns(
+            date=pl.col("eom")
+        )
+        raw = pl.scan_parquet(paths.raw_tables_dir / "crsp_msf_v2.parquet").select(
+            "usincflg",
+            "siccd",
+            permno=permno,
+            caldt=pl.col("mthcaldt").cast(pl.Date),
+            date=pl.col("mthcaldt").cast(pl.Date).dt.month_end(),
+            last_day_prc=(
+                pl.col("mthprcdt").cast(pl.Date) == pl.col("mthcaldt").cast(pl.Date)
+            ).fill_null(False),
+        )
+    else:
+        # size_grp of the previous month, the latest known on every day of the month
+        world = (
+            pl.scan_parquet(paths.interim_dir / "world_dsf.parquet")
+            .with_columns(me_company=pl.lit(None, dtype=pl.Float64))
+            .join(
+                pl.scan_parquet(paths.interim_dir / "world_msf.parquet").select(
+                    "id", "size_grp", eom=pl.col("eom").dt.offset_by("1mo").dt.month_end()
+                ),
+                on=["id", "eom"],
+                how="left",
+            )
+        )
+        raw = pl.scan_parquet(paths.raw_tables_dir / "crsp_dsf_v2.parquet").select(
+            "usincflg",
+            "primaryexch",
+            "permco",
+            "siccd",
+            permno=permno,
+            caldt=pl.col("dlycaldt").cast(pl.Date),
+            date=pl.col("dlycaldt").cast(pl.Date),
+            last_day_prc=pl.lit(True),
+        )
+    main_sample = (pl.col("common") == 1) & (pl.col("obs_main") == 1) & (pl.col("exch_main") == 1)
+    listed = pl.when(crsp).then(pl.col("common") == 1).otherwise(main_sample)
+    return (
+        world.with_columns(pl.col("id").cast(pl.Int64))
+        .filter(crsp | (pl.col("excntry") != US_EXCNTRY))
+        .filter(in_sample_at_period_start_or_end(listed, freq, "id"))
+        .filter(crsp | (pl.col("primary_sec") == 1))
+        .sort("id", "date")
+        .pipe(_add_ff_contiguous, freq, ["id"])
+        .with_columns(
+            w_cls=pl.when(crsp & pl.col("contiguous")).then(
+                pl.col("me").shift(1).over("id", order_by="date")
+            )
+        )
+        .join(
+            raw.filter(in_sample_at_period_start_or_end(pl.col("usincflg") == "Y", freq, "permno"))
+            .pipe(_add_ff_us_bp_screen, paths)
+            .with_columns(in_raw=pl.lit(True)),
+            left_on=["id", "date"],
+            right_on=["permno", "date"],
+            how="left",
+        )
+        .filter(~crsp | pl.col("in_raw").fill_null(False))
+        .filter(
+            in_sample_at_period_start_or_end(
+                ~crsp | pl.col("primaryexch").is_in(["N", "A", "Q"]), freq, "id"
+            )
+        )
+        .select(
+            pl.col("excntry"),
+            pl.when(crsp).then(pl.col("permco").cast(pl.Int64)).otherwise(pl.col("id")).alias("id"),
+            pl.col("date", "ret", "me"),
+            pl.when(crsp).then(pl.col("me_company")).alias("me_company"),
+            pl.col("prc", "ret_lag_dif", "w_cls"),
+            pl.col("id").alias("sec"),
+            pl.when(crsp)
+            .then(pl.col("primaryexch") == "N")
+            .otherwise(pl.col("size_grp").is_in(["small", "large", "mega"]))
+            .alias("bp_pool"),
+            pl.when(crsp).then(pl.col("bp_screen")).otherwise(True).alias("bp_screen"),
+            pl.when(crsp).then(pl.col("last_day_prc")).otherwise(True).alias("last_day_prc"),
+        )
+    )
+
+
+def build_ff_firm_panel(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.DataFrame:
+    """
+    Description:
+        The FF panel: one row per unit and date in the FF universe, with the same
+        aggregation in every country; it forms the portfolios and holds UMD (the
+        June legs hold each class, build_ff_return_data). A US firm combines
+        its share classes as
+        securities in a portfolio: the return weighted by each class's ME at t-1
+        over classes with a return and a positive weight, ME JKP's me_company
+        where the rows carry it (US monthly) and otherwise the sum of the rows'
+        me, and in the breakpoint pool if any row is in bp_pool and passes
+        bp_screen. A unit with one row
+        that date keeps that row's values, so elsewhere the panel is the security's
+        own rows. Rows without ME stay in: momentum counts a priced row whose shares
+        are missing. A class priced before the month's last trading day (last_day_prc
+        false) has no ME or price in the panel, so it can't form a portfolio that
+        month (the June and December sorts, UMD's t-1 ME and t-13 price); its returns
+        still count in the holdings (build_ff_return_data).
+    Steps:
+        1) load_factor_universe; null me, me_company and prc where last_day_prc is false.
+        2) Aggregate to (excntry, id, date).
+    Output:
+        Eager [excntry, id, date, ret, me, prc, ret_lag_dif, bp_pool]; prc
+        is the largest |price|, used only to check that a price exists.
+    """
+    me = pl.col("me")
+    ok = pl.col("ret").is_not_null() & (pl.col("w_cls") > 0)
+    class_vw_ret = safe_div(
+        (pl.col("ret") * pl.col("w_cls")).filter(ok).sum(), pl.col("w_cls").filter(ok).sum(), "ret"
+    )
+    return (
+        load_factor_universe(paths, freq)
+        .with_columns(pl.when("last_day_prc").then(pl.col("me", "me_company", "prc")))
+        .group_by("excntry", "id", "date")
+        .agg(
+            ret=pl.when(pl.len() == 1).then(pl.col("ret").first()).otherwise(class_vw_ret),
+            me=pl.coalesce(
+                pl.col("me_company").max(), pl.when(me.is_not_null().any()).then(me.sum())
+            ),
+            prc=pl.col("prc").abs().max(),
+            ret_lag_dif=pl.col("ret_lag_dif").max(),
+            bp_pool=(pl.col("bp_pool") & pl.col("bp_screen")).any(),
+        )
+        .collect()
+    )
+
+
+def load_jkp_annual_accounting(paths: DataPaths) -> pl.DataFrame:
+    """
+    Description:
+        JKP's annual accounting at each fiscal record, for the FF loaders. FF
+        operating profitability divides JKP's ope_x by book equity plus minority
+        interest: Fama and French (2015) divide by book equity alone, and French's
+        data library now adds minority interest; we follow the data library.
+    Steps:
+        1) acc_std_ann report rows: be_x and op = ope_x / (be_x + MI), null when
+           be_x is (BE <= 0) or be_x + MI <= 0, with MI = coalesce(mibt, mib + mibn)
+           and missing parts 0. A negative denominator would flip OP's sign, so a
+           loss-making firm would sort as robust.
+           Since 2009 Compustat splits minority interest into redeemable (mib) and
+           non-redeemable (mibn) parts, with mibt = mib + mibn; before 2009 mib is
+           the total.
+        2) Left-join at_gr1 from achars_world at the record's first public_date.
+    Output:
+        Eager [gvkey, datadate, be_x, op, at_gr1], keyed (gvkey, datadate), USD
+        (acc_std_ann is built with convert_to_usd=1). be_x is null when BE <= 0 or
+        its inputs are missing.
+    """
+    mi = pl.coalesce(pl.col("mibt"), pl.col("mib").fill_null(0.0) + pl.col("mibn").fill_null(0.0))
+    at_gr1 = (
+        pl.scan_parquet(paths.interim_dir / "achars_world.parquet")
+        .select("gvkey", "datadate", "public_date", "at_gr1")
+        .sort("gvkey", "datadate", "public_date")
+        .unique(["gvkey", "datadate"], keep="first", maintain_order=True)
+        .drop("public_date")
+    )
+    return (
+        pl.scan_parquet(paths.interim_dir / "acc_std_ann.parquet")
+        .filter(pl.col("source").is_not_null())
+        .select(
+            "gvkey",
+            "datadate",
+            "be_x",
+            op=safe_div(pl.col("ope_x"), pl.col("be_x") + mi, "op", mode=3),
+        )
+        .join(at_gr1, on=["gvkey", "datadate"], how="left")
+        .collect()
+    )
+
+
+def select_fiscal_records(jkp_acc: pl.DataFrame) -> pl.DataFrame:
+    """
+    Description:
+        Worldwide BE/OP/INV for the FF characteristics in every country: the fiscal
+        records a security can take from JKP's annual accounting at each June sort,
+        with JKP's values at that record. A record first enters the sort of June
+        30 the year after its datadate (formation_eom), so the sort sees the records
+        of one calendar year. latest marks the latest of them (a change of fiscal
+        year-end can give two in one calendar year), which US securities take;
+        latest_known the latest one known at that sort (add_known_at_june), which
+        other securities take.
+    Steps:
+        1) jkp_acc (load_jkp_annual_accounting, add_known_at_june) holds JKP's
+           records, Global over North America where both report the same datadate
+           (add_helper_vars).
+        2) be = be_x: null when BE <= 0, so the DFF splice can fill that year.
+        3) Records with no BE, OP or INV drop; then latest and latest_known per
+           (gvkey, formation_eom), keeping the records with either.
+    Output:
+        Eager [gvkey, datadate, formation_eom, be, op, inv, latest, latest_known] (BE
+        in USD, OP/INV unitless), at most two records per (gvkey, formation_eom). Securities reach
+        these records through link_accounting_to_securities.
+    """
+    sort = ["gvkey", "formation_eom"]
+    return (
+        jkp_acc.lazy()
+        .select(
+            "gvkey",
+            "datadate",
+            "op",
+            "known_at_june",
+            formation_eom=pl.date(pl.col("datadate").dt.year() + 1, 6, 30),
+            be="be_x",
+            inv="at_gr1",
+        )
+        .filter(
+            pl.col("be").is_not_null() | pl.col("op").is_not_null() | pl.col("inv").is_not_null()
+        )
+        .with_columns(
+            latest=pl.col("datadate") == pl.col("datadate").max().over(sort),
+            latest_known=(
+                pl.col("datadate")
+                == pl.col("datadate").filter(pl.col("known_at_june")).max().over(sort)
+            ).fill_null(False),
+        )
+        .filter(pl.col("latest") | pl.col("latest_known"))
+        .select("gvkey", "datadate", "formation_eom", "be", "op", "inv", "latest", "latest_known")
+        .sort("gvkey", "datadate")
+        .collect()
+    )
+
+
+def add_known_at_june(jkp_acc: pl.DataFrame, announced: pl.LazyFrame) -> pl.DataFrame:
+    """
+    Description:
+        Whether each of JKP's annual records is known at the June sort it would
+        feed: a record of calendar year y feeds the June y+1 sort, so a record
+        announced after June 30, y+1 is not known at that sort.
+    Steps:
+        1) Left-join each record's announcement (_report_announcements) on (gvkey,
+           fiscal year-end month).
+        2) known_at_june: announced by June 30 of the year after its datadate, or
+           without an announcement date.
+    Output:
+        Eager jkp_acc rows plus known_at_june.
+    """
+    return (
+        jkp_acc.lazy()
+        .join(
+            announced,
+            left_on=["gvkey", pl.col("datadate").dt.month_end()],
+            right_on=["gvkey", "fye"],
+            how="left",
+        )
+        .select(
+            *jkp_acc.columns,
+            known_at_june=pl.col("announced").is_null()
+            | (pl.col("announced") <= pl.date(pl.col("datadate").dt.year() + 1, 6, 30)),
+        )
+        .collect()
+    )
+
+
+def load_security_gvkeys(paths: DataPaths) -> pl.LazyFrame:
+    """
+    Description:
+        The gvkey each security carries each month in world_msf (for a US CRSP
+        security, JKP's CCM link), the table every builder links reports through.
+    Steps:
+        1) world_msf, one row per security-month; gvkey null where the security has
+           none that month; us = excntry USA; crsp = a CRSP row.
+    Output:
+        Lazy [id, eom, excntry, gvkey, us, crsp].
+    """
+    return pl.scan_parquet(paths.interim_dir / "world_msf.parquet").select(
+        pl.col("id").cast(pl.Int64),
+        "eom",
+        "excntry",
+        gvkey=pl.col("gvkey").cast(pl.Utf8),
+        us=pl.col("excntry") == US_EXCNTRY,
+        crsp=pl.col("source_crsp") == 1,
+    )
+
+
+def link_accounting_to_securities(paths: DataPaths, comp: pl.DataFrame) -> pl.DataFrame:
+    """
+    Description:
+        Fiscal records for every security, linked through the gvkey JKP attaches to
+        it in world_msf (for a US CRSP security, JKP's CCM link).
+    Steps:
+        1) A record links through the gvkey on the security's row at its
+           formation_eom (the June it first enters a sort, select_fiscal_records).
+        2) Early links, US CRSP, June formations FF_CCM_BACKDATE_FROM..THROUGH: when
+           the June row has no gvkey, the permno's first gvkey, if it starts after the
+           formation and within FF_CCM_BACKDATE_MAX_YEARS of it. Compustat backfilled
+           statements of the early 1960s for firms whose link starts years later.
+        3) Inner-join comp (select_fiscal_records) on (gvkey, formation_eom), keeping
+           the security's record: the latest for a US security (excntry USA, from
+           CRSP or not), French's timing, and the latest known at the June sort for
+           others, so a late record gives way to the next candidate: an earlier
+           record of the same calendar year, or the fiscal year-end link. The June
+           row is unique per security and June, so the result is too.
+        4) A security with a June row and no record from steps 1-3 takes the latest
+           record with that formation_eom by the same rule, linked at the fiscal
+           year-end:
+           a report goes to the securities that carried its gvkey at the end of its
+           fiscal period. This covers a link that ended or moved between the fiscal
+           year-end and June.
+    Output:
+        Eager [gvkey, id, formation_eom, datadate, be, op, inv, crsp]; id is the
+        security, the permno for CRSP.
+    """
+    security_gvkeys = load_security_gvkeys(paths)
+    june = security_gvkeys.filter(pl.col("eom").dt.month() == 6).with_columns(
+        formation_eom=pl.col("eom")
+    )
+    first = (
+        security_gvkeys.filter(pl.col("crsp") & pl.col("gvkey").is_not_null())
+        .sort("id", "eom")
+        .group_by("id")
+        .agg(first_eom=pl.col("eom").first(), first_gvkey=pl.col("gvkey").first())
+    )
+    early = (
+        june.filter(
+            pl.col("crsp")
+            & pl.col("gvkey").is_null()
+            & pl.col("eom").dt.year().is_between(FF_CCM_BACKDATE_FROM, FF_CCM_BACKDATE_THROUGH)
+        )
+        .join(first, on="id", how="inner")
+        .filter(
+            (pl.col("first_eom") > pl.col("eom"))
+            & (pl.col("first_eom") <= pl.col("eom").dt.offset_by(f"{FF_CCM_BACKDATE_MAX_YEARS}y"))
+        )
+        .select("id", "formation_eom", "us", gvkey="first_gvkey", crsp=pl.lit(True))
+    )
+    link = pl.concat(
+        [
+            june.filter(pl.col("gvkey").is_not_null()).select(
+                "id", "formation_eom", "us", "gvkey", "crsp"
+            ),
+            early,
+        ],
+        how="vertical_relaxed",
+    )
+    cols = ["gvkey", "id", "formation_eom", "datadate", "be", "op", "inv", "crsp"]
+    records = comp.lazy().with_columns(pl.col("gvkey").cast(pl.Utf8))
+    security_record = (
+        pl.when(pl.col("us").fill_null(False)).then("latest").otherwise("latest_known")
+    )
+    at_june = (
+        link.join(records, on=["gvkey", "formation_eom"], how="inner")
+        .filter(security_record)
+        .select(cols)
+    )
+    period_end = pl.col("datadate").dt.month_end()
+    at_fiscal_end = (
+        records.join(security_gvkeys, left_on=["gvkey", period_end], right_on=["gvkey", "eom"])
+        .filter(security_record)
+        .join(june.select("id", "formation_eom"), on=["id", "formation_eom"], how="semi")
+        .join(at_june, on=["id", "formation_eom"], how="anti")
+        .sort("id", "formation_eom", "datadate")
+        .unique(["id", "formation_eom"], keep="last", maintain_order=True)
+        .select(cols)
+    )
+    return pl.concat([at_june, at_fiscal_end]).sort("id", "formation_eom").collect()
+
+
+def link_fiscal_records(paths: DataPaths) -> pl.DataFrame:
+    """
+    Description:
+        Each security's fiscal records from JKP's annual accounting, the chain every
+        builder that sorts on annual accounting shares.
+    Steps:
+        1) JKP's annual accounting (load_jkp_annual_accounting), flagged known or
+           not at the June sort (add_known_at_june).
+        2) The candidate records per (gvkey, formation_eom) (select_fiscal_records).
+        3) Linked to securities (link_accounting_to_securities).
+    Output:
+        Eager [gvkey, id, formation_eom, datadate, be, op, inv, crsp], one record
+        per security and June sort.
+    """
+    jkp_acc = add_known_at_june(load_jkp_annual_accounting(paths), _report_announcements(paths))
+    return link_accounting_to_securities(paths, select_fiscal_records(jkp_acc))
+
+
+def load_dff_be(path: Path) -> pl.DataFrame:
+    """
+    Description:
+        Parse the Davis-Fama-French hand-collected Moody's book equity file
+        into a long Polars DataFrame. Missing values (-99.990) become null.
+        Distributed via Ken French's data library:
+        https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/data_library.html#BookEquity
+        The BE columns are the years from DFF_BE_FIRST_YEAR, one per field after
+        the three id fields.
+    Steps:
+        1) Read each line as one string; collapse whitespace; split to a list.
+        2) Year range from DFF_BE_FIRST_YEAR and the field count.
+        3) Name fields; unpivot BE columns to long; null -99.990; cast dtypes.
+    Output:
+        DataFrame: permno (i64), year (i32), be (f64 nullable, $ millions).
+        BE for year t is publicly available by June 30 of year t.
+    """
+    raw = pl.read_csv(path, has_header=False, separator="\x01", new_columns=["raw"]).with_columns(
+        pl.col("raw").str.strip_chars().str.replace_all(r"\s+", " ").str.split(" ")
+    )
+
+    n_fields = raw.select(pl.col("raw").list.len().unique()).to_series()
+    if len(n_fields) != 1:
+        msg = f"ragged records: field counts {sorted(n_fields)}"
+        raise ValueError(msg)
+    years = [DFF_BE_FIRST_YEAR + i for i in range(n_fields[0] - 3)]
+
+    fields = ["permno", "first_moody_year", "last_moody_year", *[f"be_{y}" for y in years]]
+    return (
+        raw.with_columns(pl.col("raw").list.to_struct(fields=fields))
+        .unnest("raw")
+        .unpivot(
+            index="permno",
+            on=[f"be_{y}" for y in years],
+            variable_name="year",
+            value_name="be",
+        )
+        .with_columns(
+            pl.col("permno").cast(pl.Int64),
+            pl.col("year").str.strip_prefix("be_").cast(pl.Int32),
+            pl.when(pl.col("be").cast(pl.Float64) == -99.99)
+            .then(None)
+            .otherwise(pl.col("be"))
+            .cast(pl.Float64)
+            .alias("be"),
+        )
+        .sort(["permno", "year"])
+    )
+
+
+def add_dff_book_equity(comp_ccm: pl.DataFrame, dff_path: Path) -> pl.DataFrame:
+    """
+    Description:
+        Union the DFF hand-collected Moody's BE with the linked Compustat records, to
+        extend coverage back to 1926. DFF rows are keyed by permno, the id of a CRSP
+        security, so they match only CRSP records (crsp true). be = coalesce(Compustat,
+        DFF) on (id, formation_eom, crsp): the DFF BE fills sorts with no Compustat record or a
+        null Compustat BE, as in Davis, Fama and French (2000); a Compustat record keeps
+        its op and inv.
+    Steps:
+        1) DFF rows with BE >= 0 and crsp true; DFF be(t), public by June 30 of t,
+           enters the June t sort (formation_eom), with December t-1 ME.
+        2) Compustat records with a null BE take the DFF BE on (id, formation_eom, crsp).
+        3) DFF rows with no Compustat record on (id, formation_eom, crsp) are appended,
+           with null gvkey, datadate, op and inv.
+    Output:
+        Eager [gvkey, id, formation_eom, datadate, be, op, inv, crsp].
+    """
+    keep = ["op", "inv"]
+    select_cols = ["gvkey", "id", "formation_eom", "datadate", "be", *keep, "crsp"]
+    dff = (
+        load_dff_be(dff_path)
+        .rename({"permno": "id"})
+        # Negative DFF BE is dropped; BE == 0 flows through and is later
+        # excluded by the beme > 0 eligibility rule.
+        .filter(pl.col("be").is_not_null() & (pl.col("be") >= 0))
+        .with_columns(
+            datadate=pl.lit(None, dtype=pl.Date),
+            formation_eom=pl.date(pl.col("year"), 6, 30),
+            gvkey=pl.lit(None, dtype=pl.Utf8),
+            crsp=pl.lit(True),
+            **{c: pl.lit(None, dtype=pl.Float64) for c in keep},
+        )
+        .select(select_cols)
+    )
+    # be = coalesce(comp.be, dff.be) on (id, formation_eom, crsp); the Compustat row keeps
+    # its op/inv.
+    keys = ["id", "formation_eom", "crsp"]
+    comp_pool = (
+        comp_ccm.select(select_cols)
+        .join(dff.select([*keys, "be"]).rename({"be": "_be_dff"}), on=keys, how="left")
+        .with_columns(be=pl.coalesce("be", "_be_dff"))
+        .drop("_be_dff")
+    )
+    dff_only = dff.join(comp_pool.select(keys), on=keys, how="anti")
+    return pl.concat([comp_pool, dff_only], how="vertical_relaxed")
+
+
+def compute_ff_annual_characteristics(paths: DataPaths, panel: pl.DataFrame) -> pl.DataFrame:
+    """
+    Description:
+        FF book equity, operating profitability, investment, December ME and B/M
+        for every unit in world_msf, in the FF universe or not, keyed by the
+        June sort they feed (formation_eom): the June y sort uses the records of
+        calendar year y-1 and December y-1 ME. The June sorts read this table and keep the units in
+        the universe that December (dec_universe). A US CRSP security's records
+        belong to its company, the permco in world_msf, so every share class of a
+        company carries the company's values.
+    Steps:
+        1) The sort's records (link_fiscal_records; outside the US the latest
+           record known at the June y sort), with the DFF BE of US CRSP permnos
+           (add_dff_book_equity), mapped to the unit (the permco for a CRSP security, else the security; a
+           security not in world_msf has no unit and drops). A unit-June with several
+           records keeps the Compustat record (one with BE, then the latest fiscal
+           year-end, then the class with the larger June ME, then gvkey, then
+           security), whose BE already includes its own permno's DFF BE
+           (add_dff_book_equity); a DFF record on another class fills BE only when the
+           Compustat BE is missing.
+        2) December y-1 ME, kept when > 0: the panel's for a unit in the FF universe
+           that December (dec_universe), else the unit's world_msf December rows,
+           aggregated as in build_ff_firm_panel (a US company's me_company, else the
+           sum of its rows' me). The B/M, OP and INV sorts need dec_universe.
+        3) Full join on (id, formation_eom); beme = be / dec_me.
+    Output:
+        Eager [id, formation_eom, be, op, inv, dec_me, dec_universe, beme].
+    """
+    acc_cols = ["be", "op", "inv"]
+    crsp = pl.col("source_crsp") == 1
+    world_msf = pl.scan_parquet(paths.interim_dir / "world_msf.parquet").with_columns(
+        security=pl.col("id").cast(pl.Int64),
+        id=pl.when(crsp).then(pl.col("permco")).otherwise(pl.col("id")).cast(pl.Int64),
+    )
+    unit = world_msf.select("security", "id").drop_nulls().unique()
+    june_me = world_msf.filter(pl.col("eom").dt.month() == 6).select(
+        "security", formation_eom="eom", june_me="me"
+    )
+    records = (
+        link_fiscal_records(paths)
+        .pipe(add_dff_book_equity, get_dff_be_path())
+        .lazy()
+        .rename({"id": "security"})
+        .join(unit, on="security", how="inner")
+    )
+    compustat = (
+        records.filter(pl.col("gvkey").is_not_null())
+        .join(june_me, on=["security", "formation_eom"], how="left")
+        .sort(
+            "id",
+            "formation_eom",
+            pl.col("be").is_null(),
+            "datadate",
+            "june_me",
+            "gvkey",
+            "security",
+            descending=[False, False, False, True, True, False, False],
+            nulls_last=True,
+        )
+        .unique(["id", "formation_eom"], keep="first", maintain_order=True)
+    )
+    dff = (
+        records.filter(pl.col("gvkey").is_null())
+        .sort("id", "formation_eom", "security")
+        .unique(["id", "formation_eom"], keep="first", maintain_order=True)
+        .select("id", "formation_eom", be_dff="be")
+    )
+    accounting = compustat.join(dff, on=["id", "formation_eom"], how="full", coalesce=True).select(
+        "id", "formation_eom", pl.coalesce("be", "be_dff").alias("be"), "op", "inv"
+    )
+    me = pl.col("me")
+    world_december = (
+        world_msf.filter(pl.col("id").is_not_null() & (pl.col("eom").dt.month() == 12))
+        .group_by("id", formation_eom=pl.col("eom").dt.offset_by("6mo"))
+        .agg(
+            world_me=pl.coalesce(
+                pl.col("me_company").filter(crsp).max(),
+                pl.when(me.is_not_null().any()).then(me.sum()),
+            )
+        )
+        .filter(pl.col("world_me") > 0)
+    )
+    december = (
+        panel.lazy()
+        .filter((pl.col("date").dt.month() == 12) & (me > 0))
+        .select("id", formation_eom=pl.col("date").dt.offset_by("6mo"), universe_me="me")
+        .join(world_december, on=["id", "formation_eom"], how="full", coalesce=True)
+        .select(
+            "id",
+            "formation_eom",
+            dec_me=pl.coalesce("universe_me", "world_me"),
+            dec_universe=pl.col("universe_me").is_not_null(),
+        )
+    )
+    return (
+        accounting.join(december, on=["id", "formation_eom"], how="full", coalesce=True)
+        .select("id", "formation_eom", *acc_cols, "dec_me", pl.col("dec_universe").fill_null(False))
+        .with_columns(beme=safe_div(pl.col("be"), pl.col("dec_me"), "beme"))
+        .sort("id", "formation_eom")
+        .collect()
+    )
+
+
+def ff_sort_definitions() -> dict[str, tuple[str, list[str], pl.Expr]]:
+    """
+    Description:
+        The four FF sorts. B/M, OP and INV form in June; momentum forms every period.
+        - B/M: positive beme and June ME, and the unit in the FF universe in
+          December t-1 with positive ME (dec_universe).
+        - OP and INV: positive June ME and dec_universe (French requires June and
+          December t-1 ME for all four FF5 sorts); OP also needs positive BE and
+          positive BE plus minority interest.
+        - Momentum: the 2-12 signal, which compute_ff_momentum_signal gives only
+          with positive ME at t-1.
+    Steps:
+        1) One entry per sort.
+    Output:
+        {sort: (signal column, portfolio labels from low to high signal, eligibility)}.
+    """
+    me_ok = pl.col("me") > 0
+    dec_ok = pl.col("dec_universe").fill_null(False)
+    return {
+        "bm": ("beme", ["L", "M", "H"], (pl.col("beme") > 0) & me_ok & dec_ok),
+        "op": (
+            "op",
+            ["W", "N", "R"],
+            me_ok & dec_ok & (pl.col("be") > 0) & pl.col("op").is_not_null(),
+        ),
+        "inv": ("inv", ["C", "N", "A"], me_ok & dec_ok & pl.col("inv").is_not_null()),
+        "mom": ("mom_2_12", ["L", "N", "H"], pl.col("mom_2_12").is_not_null()),
+    }
+
+
+def size_breakpoints(frame: pl.DataFrame, size_pool: pl.Expr, min_stocks_bp: int) -> pl.DataFrame:
+    """
+    Description:
+        The size median per (excntry, date) over the builder's size pool (FF's is
+        its breakpoint pool, bp_pool) with ME > 0, with min_stocks_bp stocks in
+        every country.
+    Steps:
+        1) One country_breakpoints call over the pool rows.
+    Output:
+        [excntry, date, sizemedn], one row per country-date with enough stocks.
+    """
+    keys = ["excntry", "date"]
+    spec = [("me", 0.50, "sizemedn")]
+    pool = frame.filter(size_pool & (pl.col("me") > 0))
+    return country_breakpoints(pool, spec, group_keys=keys, min_stocks=min_stocks_bp)
+
+
+def compute_breakpoints(
+    frame: pl.DataFrame,
+    size_pool: pl.Expr,
+    sorts: dict[str, tuple[str, pl.Expr]],
+    min_stocks_bp: int,
+) -> pl.DataFrame:
+    """
+    Description:
+        Per-country breakpoints at each formation date: the size median over
+        size_pool (size_breakpoints), whatever the stock's sort
+        eligibility, and the 30th and 70th percentiles of each sort's signal over
+        the bp_pool stocks eligible for that sort. sorts maps a sort name to its
+        signal column and eligibility expression. A breakpoint needs min_stocks_bp
+        pool stocks. The sorts are independent: a country-date with the size
+        median forms each sort that has its own breakpoints.
+    Steps:
+        1) Size median per (excntry, date) (size_breakpoints).
+        2) Each sort's 30/70 breakpoints, left-joined to the size median.
+    Output:
+        [excntry, date, sizemedn, <sort>_lo, <sort>_hi for each sort].
+    """
+    keys = ["excntry", "date"]
+    out = size_breakpoints(frame, size_pool, min_stocks_bp)
+    for sort, (signal, eligible) in sorts.items():
+        bps = country_breakpoints(
+            frame.filter(pl.col("bp_pool") & eligible),
+            [(signal, FACTOR_BP_LO_Q, f"{sort}_lo"), (signal, FACTOR_BP_HI_Q, f"{sort}_hi")],
+            group_keys=keys,
+            min_stocks=min_stocks_bp,
+        )
+        out = out.join(bps, on=keys, how="left")
+    return out
+
+
+def _assign_bucket(
+    val: str,
+    breaks: list[str],
+    labels: list[str] | list[int],
+    *,
+    ties: Literal["lower", "upper"] = "lower",
+) -> pl.Expr:
+    """
+    Description:
+        Ladder label of `val`: labels[i] for the first breaks[i] with val <= breaks[i]
+        (ties="lower"; val < breaks[i] with ties="upper", so a value on a breakpoint
+        goes to the bucket above), else labels[-1]. Null when val is null or the
+        first breakpoint is, i.e. the group has no breakpoints. Labels are strings
+        (FF: "S", "L") or integers (HXZ: 1, 2, 3).
+    Steps:
+        1) Check len(labels) == len(breaks) + 1.
+        2) Null without a value or breakpoints; then one when-branch per breakpoint.
+    Output:
+        A label expression.
+    """
+    if len(labels) != len(breaks) + 1:
+        raise ValueError("labels must have exactly one more entry than breaks")
+    below = operator.le if ties == "lower" else operator.lt
+    out = (
+        pl.when(pl.col(val).is_null() | pl.col(breaks[0]).is_null())
+        .then(pl.lit(None))
+        .when(below(pl.col(val), pl.col(breaks[0])))
+        .then(pl.lit(labels[0]))
+    )
+    for br, lab in zip(breaks[1:], labels[1:-1], strict=True):
+        out = out.when(below(pl.col(val), pl.col(br))).then(pl.lit(lab))
+    return out.otherwise(pl.lit(labels[-1]))
+
+
+def assign_ff_portfolios(
+    frame: pl.DataFrame, breaks: pl.DataFrame, sorts: list[str]
+) -> pl.DataFrame:
+    """
+    Description:
+        Each unit's portfolio in each sort at the formation date: S or B by the size
+        median, then the sort's label by its 30/70 breakpoints, e.g. "SH". Null when
+        the unit is not eligible for the sort or the country-date has no breakpoints
+        for it.
+    Steps:
+        1) Inner-join the breakpoints on (excntry, date).
+        2) One <sort>_port column per sort; the breakpoint columns are dropped.
+    Output:
+        frame's rows in country-dates with breakpoints, plus <sort>_port per sort.
+    """
+    size = _assign_bucket("me", ["sizemedn"], ["S", "B"])
+    ports = {}
+    for sort in sorts:
+        signal, labels, eligible = ff_sort_definitions()[sort]
+        ports[f"{sort}_port"] = pl.when(eligible).then(
+            size + _assign_bucket(signal, [f"{sort}_lo", f"{sort}_hi"], labels)
+        )
+    return (
+        frame.join(breaks, on=["excntry", "date"], how="inner")
+        .with_columns(**ports)
+        .drop([c for c in breaks.columns if c not in ("excntry", "date")])
+    )
+
+
+def assign_ff_june_portfolios(
+    monthly_panel: pl.DataFrame, annual_characteristics: pl.DataFrame, min_stocks_bp: int
+) -> pl.DataFrame:
+    """
+    Description:
+        The June portfolio assignments for the B/M, OP and INV sorts, formed once a
+        year and held from July to June at both frequencies.
+    Steps:
+        1) June rows of the monthly panel, left-joined to the annual
+           characteristics (compute_ff_annual_characteristics), so stocks without
+           accounting stay in the size-breakpoint pools; the size pool is the
+           breakpoint pool.
+        2) Breakpoints per country and June (compute_breakpoints).
+        3) Assignments (assign_ff_portfolios).
+    Output:
+        Eager: the June rows in country-years with breakpoints, plus <sort>_port
+        for each June sort.
+    """
+    june_characteristics = monthly_panel.filter(pl.col("date").dt.month() == 6).join(
+        annual_characteristics,
+        left_on=["id", "date"],
+        right_on=["id", "formation_eom"],
+        how="left",
+    )
+    sorts = {s: (ff_sort_definitions()[s][0], ff_sort_definitions()[s][2]) for s in FF_JUNE_SORTS}
+    june_breakpoints = compute_breakpoints(
+        june_characteristics, pl.col("bp_pool"), sorts, min_stocks_bp
+    )
+    return assign_ff_portfolios(june_characteristics, june_breakpoints, FF_JUNE_SORTS)
+
+
+def compute_ff_momentum_filter(
+    src: pl.LazyFrame, calendar: pl.LazyFrame, min_rows: int
+) -> pl.LazyFrame:
+    """
+    Description:
+        Momentum eligibility on each stock's dates, the same in every country: a
+        price at the window's start date, a good return at its end date, ME > 0 at
+        the formation date, and at least `min_rows` rows in (start, end]. me_lag1 and
+        pool_lag1 (bp_pool) come from the row at the formation date. A -100% return
+        in (start, end] makes the stock ineligible, since its log return is
+        undefined. calendar gives, per (excntry, date), start_date, end_date and
+        formation_date.
+    Steps:
+        1) Per (excntry, id): row number, cumulative log return and cumulative
+           count of -100% returns, in date order.
+        2) Read the stock's rows at start_date, end_date and formation_date by date,
+           not by row shift, because interior rows may be missing.
+        3) Eligibility from the conditions above.
+    Output:
+        [excntry, id, date, me_lag1, pool_lag1, cum_log_start, cum_log_end, eligible_mom].
+    """
+    by = ["excntry", "id"]
+    s = src.sort([*by, "date"]).with_columns(
+        rn=pl.int_range(pl.len()).over(by, order_by="date"),
+        cum_log=pl.col("log_ret").cum_sum().over(by, order_by="date"),
+        cum_wipe=pl.col("wipe").cum_sum().over(by, order_by="date"),
+    )
+
+    n_rows = pl.col("rn_end") - pl.col("rn_start")
+    endpoints_ok = pl.col("prc_start") & pl.col("good_end")
+    no_wipe = pl.col("wipe_end") == pl.col("wipe_start")
+    return (
+        s.select(*by, "date")
+        .join(calendar, on=["excntry", "date"], how="left")
+        .join(
+            s.select(
+                *by,
+                start_date="date",
+                rn_start="rn",
+                prc_start="has_prc",
+                cum_log_start="cum_log",
+                wipe_start="cum_wipe",
+            ),
+            on=[*by, "start_date"],
+            how="left",
+        )
+        .join(
+            s.select(
+                *by,
+                end_date="date",
+                rn_end="rn",
+                good_end="good_ret",
+                cum_log_end="cum_log",
+                wipe_end="cum_wipe",
+            ),
+            on=[*by, "end_date"],
+            how="left",
+        )
+        .join(
+            s.select(*by, formation_date="date", me_lag1="me", pool_lag1="bp_pool"),
+            on=[*by, "formation_date"],
+            how="left",
+        )
+        .select(
+            *by,
+            "date",
+            "me_lag1",
+            "pool_lag1",
+            "cum_log_start",
+            "cum_log_end",
+            eligible_mom=(
+                endpoints_ok & no_wipe & (pl.col("me_lag1") > 0) & (n_rows >= min_rows)
+            ).fill_null(False),
+        )
+    )
+
+
+def compute_ff_momentum_signal(
+    panel: pl.DataFrame, rows: pl.DataFrame, freq: Literal["monthly", "daily"]
+) -> pl.DataFrame:
+    """
+    Description:
+        The prior (2-12) return of each factor row, the same rule in every country,
+        judged on the panel, every universe row with or without ME. Eligibility
+        follows French's detail pages (a price at the window start, a good return at
+        its end, ME at t-1), except that instead of requiring the stock listed
+        throughout the window, every country needs
+        FF_UMD_MIN_MONTHS/DAYS rows in it (compute_ff_momentum_filter); periods outside the
+        universe count as missing. The signal compounds the unit's returns, a
+        missing return as 0 and a return spanning a gap in full, so the first return
+        after a halt counts: monthly t-12..t-2 in calendar months, daily t-250..t-21
+        in the country's trading dates (French's daily detail).
+        A window holding a -100% return has no signal.
+        UMD builds this signal rather than reading JKP's ret_12_1, which covers the
+        same t-12..t-2 window, for three reasons: the US unit is the company
+        (permco), so a multi-class company's return compounds at company level,
+        while ret_12_1 is per security (the two agree for single-class firms);
+        months outside the FF universe count as missing in every country, while
+        ret_12_1 compounds every month of the security's history, so a stock
+        entering the universe (e.g. after a redomicile or a de-SPAC) is not sorted
+        at once on returns from before it entered; and the daily signal needs the
+        country's trading-day window t-250..t-21.
+    Steps:
+        1) Per panel row: has_prc (prc > 0), good_ret (a return spanning at most max_gap),
+           log_ret, wipe (a -100% return, whose log_ret counts as 0).
+        2) Calendar per (excntry, date): the window's start and end dates and the
+           formation date, months back or the country's trading dates back;
+           compute_ff_momentum_filter.
+        3) Join to the factor rows; me and w become ME at t-1, UMD's size and weight,
+           and bp_pool the breakpoint pool at t-1, so the sort uses only what is
+           known at formation.
+    Output:
+        Eager [excntry, id, date, ret, bp_pool, me, w, mom_2_12].
+    """
+    src = panel.lazy().select(
+        "excntry",
+        "id",
+        "date",
+        "me",
+        "bp_pool",
+        has_prc=pl.col("prc") > 0,
+        good_ret=pl.col("ret").is_not_null() & (pl.col("ret_lag_dif") <= _max_return_gap(freq)),
+        log_ret=pl.when(pl.col("ret") > -1.0).then((1.0 + pl.col("ret")).log()).otherwise(0.0),
+        wipe=(pl.col("ret") <= -1.0).fill_null(False).cast(pl.Int64),
+    )
+    target = rows.lazy().select("excntry", "id", "date", "ret")
+    if freq == "monthly":
+        start, end, min_rows = FF_UMD_MONTHLY_LOOKBACK, FF_UMD_MONTHLY_SKIP, FF_UMD_MIN_MONTHS
+
+        def back(n: int) -> pl.Expr:
+            return pl.col("date").dt.offset_by(f"-{n}mo").dt.month_end()
+    else:
+        start, end, min_rows = FF_UMD_DAILY_LOOKBACK, FF_UMD_DAILY_SKIP, FF_UMD_MIN_DAYS
+
+        def back(n: int) -> pl.Expr:
+            return pl.col("date").shift(n).over("excntry", order_by="date")
+
+    calendar = (
+        src.select("excntry", "date")
+        .unique()
+        .with_columns(start_date=back(start), end_date=back(end), formation_date=back(1))
+    )
+    mom = (pl.col("cum_log_end") - pl.col("cum_log_start")).exp() - 1.0
+    return (
+        target.join(
+            compute_ff_momentum_filter(src, calendar, min_rows),
+            on=["excntry", "id", "date"],
+            how="left",
+        )
+        .select(
+            "excntry",
+            "id",
+            "date",
+            "ret",
+            bp_pool=pl.col("pool_lag1").fill_null(False),
+            me="me_lag1",
+            w="me_lag1",
+            mom_2_12=pl.when(pl.col("eligible_mom").fill_null(False)).then(mom),
+        )
+        .collect()
+    )
+
+
+def assign_ff_momentum_portfolios(
+    panel: pl.DataFrame, freq: Literal["monthly", "daily"], min_stocks_bp: int
+) -> pl.DataFrame:
+    """
+    Description:
+        The UMD portfolio assignments at one frequency, re-formed every period. UMD
+        holds the panel's units, with a return spanning a gap nulled.
+    Steps:
+        1) Momentum signal (compute_ff_momentum_signal) on every panel row; the
+           size pool is the breakpoint pool.
+        2) Breakpoints per country and period (compute_breakpoints).
+        3) Assignments (assign_ff_portfolios).
+    Output:
+        Eager: the momentum rows in country-periods with breakpoints, plus
+        mom_port.
+    """
+    rows = panel.select(
+        "excntry",
+        "id",
+        "date",
+        ret=pl.when(pl.col("ret_lag_dif") <= _max_return_gap(freq)).then(pl.col("ret")),
+    )
+    momentum_data = compute_ff_momentum_signal(panel, rows, freq)
+    signal, _, eligible = ff_sort_definitions()["mom"]
+    momentum_breakpoints = compute_breakpoints(
+        momentum_data, pl.col("bp_pool"), {"mom": (signal, eligible)}, min_stocks_bp
+    )
+    return assign_ff_portfolios(momentum_data, momentum_breakpoints, ["mom"])
+
+
+def build_ff_return_data(paths: DataPaths) -> pl.DataFrame:
+    """
+    Description:
+        The monthly rows the June portfolios hold, with FF value weights (the daily
+        rows are these holdings, build_daily_return_data); the same rule in
+        every country. The holding is the security: a US firm's classes are held
+        separately, so the firm's weight is the sum of its classes' and a class that
+        leaves takes its value with it (compute_ff_june_exits). A return spanning a gap (ret_lag_dif over one month) is nulled, not row-dropped, so the row's ME still
+        serves formation and the weight lags. Fama and French hold each portfolio from
+        July to June, so a stock's weight is its ME at the end of June grown by its
+        total return since then (buy-and-hold): share issues, buybacks and share-count
+        errors during the year don't move it.
+    Steps:
+        1) Monthly universe rows (load_factor_universe); null the gap-spanning returns.
+           A row without ME stays: weights use ME at t-1 and June, never ME at t.
+        2) The row's formation_eom: the June the July-June holding year was formed.
+           me_base: ME on the holding's row before the year's first row, the end of
+           June when it has a June row.
+        3) w = me_base x the year's cumulative (1 + ret) up to t-1, a null ret
+           compounding as 0; null unless ME at t-1 is positive.
+        4) Listing gap: w is null when the previous row is not the previous period
+           (_add_ff_contiguous).
+    Output:
+        Eager [excntry, id, sec, date, ret, w].
+    """
+    holding = ["excntry", "id", "sec"]
+    holding_year = [*holding, "formation_eom"]
+    return (
+        load_factor_universe(paths, "monthly")
+        .with_columns(
+            ret=pl.when(pl.col("ret_lag_dif") <= _max_return_gap("monthly")).then(pl.col("ret"))
+        )
+        .sort([*holding, "date"])
+        .pipe(_add_ff_contiguous, "monthly", holding)
+        .with_columns(
+            formation_eom=formation_eom(),
+            me_lag1=pl.col("me").shift(1).over(holding, order_by="date"),
+        )
+        .with_columns(
+            me_base=pl.col("me_lag1").first().over(holding_year, order_by="date"),
+            growth=(1.0 + pl.col("ret").fill_null(0.0))
+            .cum_prod()
+            .over(holding_year, order_by="date"),
+        )
+        .select(
+            *holding,
+            "date",
+            "ret",
+            w=pl.when(pl.col("contiguous") & (pl.col("me_lag1") > 0)).then(
+                pl.col("me_base")
+                * pl.col("growth").shift(1).over(holding_year, order_by="date").fill_null(1.0)
+            ),
+        )
+        .collect()
+    )
+
+
+@measure_time
+def build_trading_day_returns(paths: DataPaths) -> None:
+    """
+    Description:
+        Every world_dsf security's returns on its country's trading days, the table
+        the factor builders' daily holdings read (build_daily_return_data). The
+        trading days are JKP's daily market-return dates (market_returns,
+        drop_non_trading_days), so the factors share the market factor's calendar.
+        A return on another date compounds into the month's next trading day, or its
+        last when none follows, so no return is lost and none leaves its month.
+        DuckDB rather than Polars: nearly every (security, trading day) group has one
+        row, and Polars' hash group_by over the ~486M groups needs ~240 GiB, DuckDB's
+        ~70 GiB.
+    Steps:
+        1) Map each world_dsf date to a trading day of its country and month: the
+           date itself or the next one (ASOF join), else the month's last. Dates in a
+           month without trading days are dropped.
+        2) Per security and trading day: the compounded return (a null return as 0)
+           and the ME of the latest date with a non-null ME.
+    Output:
+        interim/world_dsf_trading_days.parquet: [excntry, sec, date, ret, me]; sec is
+        the world_dsf id.
+    """
+    days = (paths.interim_dir / "market_returns_daily.parquet").as_posix()
+    dsf = (paths.interim_dir / "world_dsf.parquet").as_posix()
+    out = (paths.interim_dir / "world_dsf_trading_days.parquet").as_posix()
+    with _duckdb_connect(paths) as con:
+        con.execute(f"SET memory_limit = '{TRADING_DAYS_DUCKDB_MEMORY_LIMIT}'")
+        con.execute(f"""
+        COPY (
+            WITH days AS (
+                SELECT excntry, date, last_day(date) AS eom FROM read_parquet('{days}')
+            ),
+            month_last AS (
+                SELECT excntry, eom, max(date) AS last_date FROM days GROUP BY excntry, eom
+            ),
+            dsf AS (
+                SELECT excntry, CAST(id AS BIGINT) AS sec, date, ret, me
+                FROM read_parquet('{dsf}')
+            ),
+            dates AS (SELECT DISTINCT excntry, date, last_day(date) AS eom FROM dsf),
+            trading_day AS (
+                SELECT d.excntry, d.date, coalesce(n.date, l.last_date) AS trading_date
+                FROM dates AS d
+                ASOF LEFT JOIN days AS n
+                    ON d.excntry = n.excntry AND d.eom = n.eom AND d.date <= n.date
+                JOIN month_last AS l ON d.excntry = l.excntry AND d.eom = l.eom
+            )
+            SELECT
+                s.excntry,
+                s.sec,
+                t.trading_date AS date,
+                product(1 + coalesce(s.ret, 0)) - 1 AS ret,
+                arg_max(s.me, s.date) FILTER (WHERE s.me IS NOT NULL) AS me
+            FROM dsf AS s
+            JOIN trading_day AS t ON s.excntry = t.excntry AND s.date = t.date
+            GROUP BY s.excntry, s.sec, t.trading_date
+        ) TO '{out}' (FORMAT PARQUET)
+        """)
+
+
+def build_daily_return_data(
+    paths: DataPaths,
+    monthly_return_data: pl.DataFrame,
+    weight: pl.Expr,
+    label_cols: tuple[str, ...] = (),
+) -> pl.DataFrame:
+    """
+    Description:
+        The daily rows of monthly holdings: a holding with a monthly return and
+        weight is held on every trading day of its country that month, with the
+        caller's labels (label_cols of monthly_return_data, e.g. portfolios) on each
+        day. Its daily weight is `weight`, evaluated per holding and month in date
+        order over w_month (the monthly weight), ret (the day's return, 0 when
+        missing) and me (the security's last world_dsf ME that day, null without
+        one). For example:
+        - grown (Fama-French): pl.col("w_month") * (1.0 + pl.col("ret")).cum_prod()
+          .shift(1).fill_null(1.0), the monthly weight grown by the daily returns
+          since the start of the month, so the daily portfolio returns compound to
+          the monthly ones;
+        - previous day's ME (Hou, Xue and Zhang): pl.when(pl.col("me") > 0)
+          .then(pl.col("me")).forward_fill().shift(1).fill_null(pl.col("w_month"));
+        - the monthly weight on every day (Stambaugh and Yuan): pl.col("w_month").
+        The returns are the security's world_dsf returns on its country's trading
+        days (build_trading_day_returns), whatever its daily flags: the monthly
+        holdings already decide what is held, and a US class kept on its previous
+        month's flags (in_sample_at_period_start_or_end) earns its returns to month
+        end. A day without a return earns 0: a stock that stops trading mid-month is
+        held at its last price to month end, as its monthly return is, and a return
+        spanning days without a row is kept whole.
+    Steps:
+        1) The monthly rows with a return and a positive weight.
+        2) The held rows on each trading day of their month, with the security's
+           return that day (build_trading_day_returns; 0 when missing) and ME.
+        3) w = weight per holding and month, in date order.
+    Output:
+        Eager [excntry, id, sec, date, ret, w, *label_cols].
+    """
+    holding = ["excntry", "id", "sec"]
+    month = pl.col("date").dt.month_end()
+    days = pl.scan_parquet(paths.interim_dir / "market_returns_daily.parquet").select(
+        "excntry", "date", eom=month
+    )
+    held = (
+        monthly_return_data.lazy()
+        .filter(pl.col("ret").is_not_null() & (pl.col("w") > 0))
+        .select(*holding, *label_cols, eom="date", w_month="w")
+    )
+    rets = pl.scan_parquet(paths.interim_dir / "world_dsf_trading_days.parquet")
+    return (
+        held.join(days, on=["excntry", "eom"])
+        .join(rets, on=["excntry", "sec", "date"], how="left")
+        .with_columns(ret=pl.col("ret").fill_null(0.0))
+        .select(
+            *holding,
+            "date",
+            "ret",
+            weight.over([*holding, "eom"], order_by="date").alias("w"),
+            *label_cols,
+        )
+        .collect()
+    )
+
+
+def compute_ff_june_exits(monthly_return_data: pl.DataFrame) -> pl.DataFrame:
+    """
+    Description:
+        The month each holding (a US share class, a security elsewhere) leaves its
+        June portfolios: the first month from July in which it earns no monthly
+        return, because it has no row, a null return, or no weight. It stays out
+        until the next June, in the monthly and daily portfolios; a US firm keeps
+        its other classes. A month in which the whole country has no data is not a
+        missing month.
+    Steps:
+        1) Per holding, the first missing month of each flagged row: its own month for a
+           null ret or w, the month after the previous row when the previous row is
+           not the previous month (_add_ff_contiguous).
+        2) exit_eom per holding and July-June year of that month: the earliest. A
+           holding held from June has a June row, so its gaps start in July or later.
+    Output:
+        Eager [excntry, id, sec, formation_eom, exit_eom].
+    """
+    holding = ["excntry", "id", "sec"]
+    missed = ~pl.col("contiguous").fill_null(True)
+    return (
+        monthly_return_data.lazy()
+        .sort([*holding, "date"])
+        .pipe(_add_ff_contiguous, "monthly", holding)
+        .with_columns(
+            exit_eom=pl.when(missed)
+            .then(
+                pl.col("date")
+                .shift(1)
+                .over(holding, order_by="date")
+                .dt.offset_by("1mo")
+                .dt.month_end()
+            )
+            .otherwise(pl.col("date"))
+        )
+        .filter(missed | pl.col("ret").is_null() | pl.col("w").is_null())
+        .group_by(*holding, formation_eom=formation_eom("exit_eom"))
+        .agg(pl.col("exit_eom").min())
+        .collect()
+    )
+
+
+def compute_portfolio_returns(
+    frame: pl.DataFrame, sort: str, buckets: list[str], min_stocks_pf: int
+) -> pl.DataFrame:
+    """
+    Description:
+        One sort's value-weighted portfolio returns per (excntry, date), one per
+        label in buckets (the values of <sort>_port), over rows with a return and a
+        positive weight. A portfolio with fewer than min_stocks_pf units (firms in
+        the US) is null, in every country; a portfolio nobody holds that date is a
+        null column.
+    Steps:
+        1) Value-weighted return per (excntry, date, bucket), null below min_stocks_pf.
+        2) Pivot to one column per bucket, adding null columns for missing ones.
+    Output:
+        [excntry, date, <sort>_<bucket> for each bucket], in the order of buckets.
+    """
+    port = pl.col(f"{sort}_port")
+    wide = (
+        frame.filter((pl.col("w") > 0) & pl.col("ret").is_not_null() & port.is_not_null())
+        .group_by("excntry", "date", port.alias("bucket"))
+        .agg(
+            vwret=safe_div((pl.col("ret") * pl.col("w")).sum(), pl.col("w").sum(), "vwret"),
+            n=pl.col("id").n_unique(),
+        )
+        .with_columns(vwret=pl.when(pl.col("n") >= min_stocks_pf).then(pl.col("vwret")))
+        .pivot(values="vwret", index=["excntry", "date"], on="bucket")
+    )
+    missing = [pl.lit(None, dtype=pl.Float64).alias(b) for b in buckets if b not in wide.columns]
+    return wide.with_columns(*missing).select(
+        "excntry", "date", *[pl.col(b).alias(f"{sort}_{b}") for b in buckets]
+    )
+
+
+def _long_short_spread(
+    sort: str, long: list[str], short: list[str], ignore_nulls: bool = False
+) -> pl.Expr:
+    """
+    Description:
+        A long-short spread of one sort's portfolio returns.
+    Steps:
+        1) The mean of the sort's `long` portfolio returns minus the mean of its
+           `short` ones; a null portfolio makes its leg null, or with ignore_nulls
+           drops out of its mean.
+    Output:
+        A Float64 expression over the <sort>_<bucket> columns.
+    """
+    long_mean = pl.mean_horizontal(*[f"{sort}_{b}" for b in long], ignore_nulls=ignore_nulls)
+    short_mean = pl.mean_horizontal(*[f"{sort}_{b}" for b in short], ignore_nulls=ignore_nulls)
+    return long_mean - short_mean
+
+
+def compute_ff_factor_returns(
+    return_data: pl.DataFrame,
+    june_assignments: pl.DataFrame,
+    june_exits: pl.DataFrame,
+    momentum_assignments: pl.DataFrame,
+    min_stocks_pf: int,
+) -> pl.DataFrame:
+    """
+    Description:
+        FF3/FF5 and UMD factor returns at return_data's frequency. The June
+        assignments hold from July to June, so daily FF3/FF5 hold the monthly June
+        portfolios and only returns and weights are daily; momentum assignments
+        form every period. SMB3 is the
+        B/M sort's size spread and SMB5 averages the size spreads of the June sorts.
+    Steps:
+        1) Broadcast each unit's June assignments to its holdings' rows of the
+           following July-June, up to each holding's exit month (compute_ff_june_exits).
+        2) One leg per sort (compute_portfolio_returns).
+        3) Full join on (excntry, date): a country-date can pass the minimum-stock
+           rules for UMD but not for FF3/FF5. Then the spreads.
+    Output:
+        [excntry, date, smb_ff3, smb_ff5, hml_ff, rmw_ff, cma_ff, umd_ff].
+    """
+    held = (
+        return_data.with_columns(formation_eom=formation_eom())
+        .join(
+            june_assignments.select(
+                "excntry",
+                "id",
+                *[f"{s}_port" for s in FF_JUNE_SORTS],
+                formation_eom="date",
+            ),
+            on=["excntry", "id", "formation_eom"],
+            how="inner",
+        )
+        .join(june_exits, on=["excntry", "id", "sec", "formation_eom"], how="left")
+        .filter(pl.col("exit_eom").is_null() | (pl.col("date").dt.month_end() < pl.col("exit_eom")))
+    )
+    labels = {s: ff_sort_definitions()[s][1] for s in [*FF_JUNE_SORTS, "mom"]}
+    buckets = {s: [f"{size}{lab}" for size in "SB" for lab in labels[s]] for s in labels}
+    legs = [
+        compute_portfolio_returns(held, s, buckets[s], min_stocks_pf) for s in FF_JUNE_SORTS
+    ] + [compute_portfolio_returns(momentum_assignments, "mom", buckets["mom"], min_stocks_pf)]
+    smb = {
+        s: _long_short_spread(s, [f"S{lab}" for lab in labels[s]], [f"B{lab}" for lab in labels[s]])
+        for s in FF_JUNE_SORTS
+    }
+    return (
+        functools.reduce(
+            lambda a, b: a.join(b, on=["excntry", "date"], how="full", coalesce=True), legs
+        )
+        .select(
+            "excntry",
+            "date",
+            smb_ff3=smb["bm"],
+            smb_ff5=pl.mean_horizontal(*smb.values(), ignore_nulls=False),
+            hml_ff=_long_short_spread("bm", ["SH", "BH"], ["SL", "BL"]),
+            rmw_ff=_long_short_spread("op", ["SR", "BR"], ["SW", "BW"]),
+            cma_ff=_long_short_spread("inv", ["SC", "BC"], ["SA", "BA"]),
+            umd_ff=_long_short_spread("mom", ["SH", "BH"], ["SL", "BL"]),
+        )
+        .sort("excntry", "date")
+    )
+
+
+@measure_time
+def gen_ff_data(
+    paths: DataPaths,
+    monthly_factors_path: Path,
+    daily_factors_path: Path,
+) -> None:
+    """
+    Description:
+        Fama-French FF3/FF5/UMD factor returns for every country, monthly and daily.
+        Portfolios are formed first: the June B/M, OP and INV sorts once a year,
+        shared by both frequencies, and the momentum sort every period at each
+        frequency. The factor returns then follow from those assignments.
+        Methodology, references and the differences from Fama and French:
+        documentation/ff_factors.md. Reads interim/announcement_dates.parquet, so
+        build_announcement_dates must run first (main.py does).
+    Steps:
+        1) Monthly: the firm panel (build_ff_firm_panel), the annual
+           characteristics (compute_ff_annual_characteristics), June sorts
+           (assign_ff_june_portfolios) and momentum sorts
+           (assign_ff_momentum_portfolios); then the held rows
+           (build_ff_return_data), each holding's exit month
+           (compute_ff_june_exits) and the factor returns.
+        2) Daily: momentum sorts on the daily data, the monthly holdings on each
+           trading day (build_daily_return_data), then the factor returns with the
+           same June sorts and exits.
+    Output:
+        - <monthly_factors_path> [excntry, eom, smb_ff3, smb_ff5, hml_ff, rmw_ff, cma_ff, umd_ff]
+        - <daily_factors_path> [excntry, date, smb_ff3, smb_ff5, hml_ff, rmw_ff, cma_ff, umd_ff]
+    """
+    # 1) Monthly: June sorts, exits, momentum, factor returns. Each frame is dropped
+    # once used, so the daily build runs with only the June sorts, exits and holdings.
+    monthly_panel = build_ff_firm_panel(paths, "monthly")
+    annual_characteristics = compute_ff_annual_characteristics(paths, monthly_panel)
+    june_assignments = assign_ff_june_portfolios(
+        monthly_panel, annual_characteristics, FACTOR_MIN_STOCKS_BP
+    )
+    del annual_characteristics
+    monthly_momentum_assignments = assign_ff_momentum_portfolios(
+        monthly_panel, "monthly", FACTOR_MIN_STOCKS_BP
+    )
+    del monthly_panel
+    monthly_return_data = build_ff_return_data(paths)
+    june_exits = compute_ff_june_exits(monthly_return_data)
+    compute_ff_factor_returns(
+        monthly_return_data,
+        june_assignments,
+        june_exits,
+        monthly_momentum_assignments,
+        FACTOR_MIN_STOCKS_PF,
+    ).rename({"date": "eom"}).write_parquet(monthly_factors_path)
+    del monthly_momentum_assignments
+
+    # 2) Daily: momentum and factor returns, with the June sorts, exits and holdings.
+    daily_momentum_assignments = assign_ff_momentum_portfolios(
+        build_ff_firm_panel(paths, "daily"), "daily", FACTOR_MIN_STOCKS_BP
+    )
+    daily_return_data = build_daily_return_data(
+        paths,
+        monthly_return_data,
+        pl.col("w_month") * (1.0 + pl.col("ret")).cum_prod().shift(1).fill_null(1.0),
+    )
+    del monthly_return_data
+    compute_ff_factor_returns(
+        daily_return_data,
+        june_assignments,
+        june_exits,
+        daily_momentum_assignments,
+        FACTOR_MIN_STOCKS_PF,
+    ).write_parquet(daily_factors_path)
+
+
+def _compustat_na_filter() -> pl.Expr:
+    """Standard Compustat NA screen (INDL/STD/D/C), shared by the FF, HXZ and
+    mispricing funda/fundq loaders."""
+    return (
+        (pl.col("indfmt") == "INDL")
+        & (pl.col("datafmt") == "STD")
+        & (pl.col("popsrc") == "D")
+        & (pl.col("consol") == "C")
+    )
+
+
+def _ibes_gvkey_link(
+    ibes: pl.LazyFrame, sec: pl.LazyFrame, ibes_key: pl.Expr, comp_key: pl.Expr
+) -> pl.LazyFrame:
+    """IBES ticker -> gvkey through one identifier: IBES rows keyed by `ibes_key`
+    joined to security-master rows keyed by `comp_key`; per ticker the gvkey with
+    the most matching IBES rows wins, then the lowest gvkey. Returns [ticker, gvkey]."""
+    keys = sec.filter(comp_key.is_not_null()).select(comp_key.alias("k"), "gvkey").unique()
+    return (
+        ibes.filter(pl.col("cusip").is_not_null())
+        .select("ticker", ibes_key.alias("k"))
+        .join(keys, on="k", how="inner")
+        .group_by("ticker", "gvkey")
+        .agg(n=pl.len())
+        .sort(["ticker", "n", "gvkey"], descending=[False, True, False])
+        .unique(subset=["ticker"], keep="first", maintain_order=True)
+        .select("ticker", "gvkey")
+    )
+
+
+@measure_time
+def build_announcement_dates(paths: DataPaths) -> None:
+    """
+    Description:
+        Earnings announcement dates as the sources report them, in one table for every
+        consumer; main.py builds it once, before the factor builders read it. Raw
+        facts only: no date is chosen across sources and no frequency is derived;
+        consumers apply their own rules.
+    Steps:
+        1) Compustat North America quarterly reports (comp_fundq, standard NA filter):
+           every report with its rdq as reported (null when Compustat has none) and its
+           reporting periodicity rp.
+        2) IBES international actuals (ibes_actu_epsint): usfirm == 0
+           rows with QTR, SAN or ANN periodicity. Rows repeated across measures (EPS,
+           FFO, ...) collapse to one.
+        3) IBES ticker -> gvkey, one gvkey per ticker, searching both Compustat
+           security masters (global and North America): SEDOL, then CUSIP
+           (_ibes_gvkey_link), then Compustat's ibtic (lowest gvkey per ticker) for
+           tickers neither identifier links. The IBES cusip field holds either a
+           2-letter country code plus the first 6 SEDOL characters (matched to
+           sedol[:6]) or an 8-character CUSIP (matched to cusip[:8]).
+    Output:
+        interim/announcement_dates.parquet: [source ("comp_na" | "ibes"), gvkey,
+        datadate (Compustat datadate | IBES pends), fyearq, fqtr, fyr (Compustat only),
+        rdq (Compustat rdq | IBES anndats), periodicity (Compustat rp | IBES pdicity)].
+    """
+    parts = [
+        pl.scan_parquet(paths.raw_tables_dir / "comp_fundq.parquet")
+        .filter(_compustat_na_filter())
+        .select(
+            source=pl.lit("comp_na"),
+            gvkey=pl.col("gvkey").cast(pl.Utf8),
+            datadate=pl.col("datadate").cast(pl.Date),
+            fyearq=pl.col("fyearq").cast(pl.Int64),
+            fqtr=pl.col("fqtr").cast(pl.Int64),
+            fyr=pl.col("fyr").cast(pl.Int64),
+            rdq=pl.col("rdq").cast(pl.Date),
+            periodicity=pl.col("rp").cast(pl.Utf8),
+        )
+    ]
+    # the link votes over these rows, so it sees the same rows the table keeps
+    ibes = pl.scan_parquet(paths.raw_tables_dir / "ibes_actu_epsint.parquet").filter(
+        (pl.col("usfirm") == 0)
+        & pl.col("pdicity").is_in(["QTR", "SAN", "ANN"])
+        & pl.col("ticker").is_not_null()
+        & pl.col("anndats").is_not_null()
+        & pl.col("pends").is_not_null()
+    )
+    sec = pl.concat(
+        [
+            pl.scan_parquet(paths.raw_tables_dir / f).select("gvkey", "ibtic", "sedol", "cusip")
+            for f in ("comp_g_security.parquet", "comp_security.parquet")
+        ]
+    ).with_columns(pl.col("gvkey").cast(pl.Utf8))
+    sedol_form = pl.col("cusip").str.contains(r"^[A-Z]{2}[0-9A-Z]{6}$")
+    by_sedol = _ibes_gvkey_link(
+        ibes.filter(sedol_form),
+        sec,
+        pl.col("cusip").str.slice(2, 6),
+        pl.col("sedol").str.slice(0, 6),
+    )
+    by_cusip = _ibes_gvkey_link(
+        ibes.filter(~sedol_form), sec, pl.col("cusip"), pl.col("cusip").str.slice(0, 8)
+    )
+    by_ibtic = (
+        sec.filter(pl.col("ibtic").is_not_null() & pl.col("gvkey").is_not_null())
+        .select(pl.col("ibtic").alias("ticker"), "gvkey")
+        .unique()
+        .sort(["ticker", "gvkey"])
+        .unique(subset=["ticker"], keep="first", maintain_order=True)
+    )
+    link = by_sedol
+    for nxt in (by_cusip, by_ibtic):
+        link = pl.concat([link, nxt.join(link, on="ticker", how="anti")])
+    parts.append(
+        ibes.join(link, on="ticker", how="inner")
+        .select(
+            source=pl.lit("ibes"),
+            gvkey="gvkey",
+            datadate=pl.col("pends").cast(pl.Date),
+            fyearq=pl.lit(None, pl.Int64),
+            fqtr=pl.lit(None, pl.Int64),
+            fyr=pl.lit(None, pl.Int64),
+            rdq=pl.col("anndats").cast(pl.Date),
+            periodicity=pl.col("pdicity").cast(pl.Utf8),
+        )
+        .unique()
+        .sort(["gvkey", "datadate", "rdq", "periodicity"])
+    )
+    pl.concat(parts).sink_parquet(paths.interim_dir / "announcement_dates.parquet")
+
+
+def _report_announcements(paths: DataPaths) -> pl.LazyFrame:
+    """
+    Description:
+        When each annual or interim report was first announced, from
+        announcement_dates: the earliest date, from any source or periodicity, for
+        the gvkey's period ending in the fiscal year-end month, after that month-end
+        and at most ANNOUNCEMENT_MAX_LAG_MONTHS after it. Later dates are mostly
+        recorded late, so a report with only such dates counts as having no date.
+    Steps:
+        1) announcement_dates rows with rdq after the period's month-end and in or
+           before the month ANNOUNCEMENT_MAX_LAG_MONTHS after it.
+        2) Per (gvkey, fiscal year-end month) the earliest rdq, as its month-end.
+    Output:
+        Lazy [gvkey, fye, announced]; fye and announced are month-ends.
+    """
+    fye = pl.col("datadate").dt.month_end()
+    return (
+        pl.scan_parquet(paths.interim_dir / "announcement_dates.parquet")
+        .filter(
+            (pl.col("rdq") > fye)
+            & (
+                pl.col("rdq").dt.month_end()
+                <= fye.dt.offset_by(f"{ANNOUNCEMENT_MAX_LAG_MONTHS}mo").dt.month_end()
+            )
+        )
+        .group_by("gvkey", fye=fye)
+        .agg(announced=pl.col("rdq").dt.month_end().min())
     )
 
 

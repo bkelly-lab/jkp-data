@@ -5,6 +5,8 @@ from .aux_functions import (
     add_ret_exc_wins,
     ap_factors,
     bidask_hl,
+    build_announcement_dates,
+    build_trading_day_returns,
     classify_stocks_size_groups,
     combine_ann_qtr_chars,
     combine_crsp_comp_sf,
@@ -20,6 +22,7 @@ from .aux_functions import (
     filter_world,
     finish_daily_chars,
     firm_age,
+    gen_ff_data,
     gen_raw_data_dfs,
     market_beta,
     market_chars_monthly,
@@ -138,6 +141,13 @@ def run_pipeline(
         interim / "market_chars_m.parquet",
         interim / "acc_chars_world.parquet",
         interim / "world_data_prelim.parquet",
+    )
+    build_announcement_dates(paths)
+    build_trading_day_returns(paths)
+    gen_ff_data(
+        paths,
+        interim / "ff_factors_monthly.parquet",
+        interim / "ff_factors_daily.parquet",
     )
     ap_factors(
         paths,
