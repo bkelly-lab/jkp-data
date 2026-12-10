@@ -10983,6 +10983,26 @@ def add_known_at_june(jkp_acc: pl.DataFrame, announced: pl.LazyFrame) -> pl.Data
     )
 
 
+def load_security_gvkeys(paths: DataPaths) -> pl.LazyFrame:
+    """
+    Description:
+        The gvkey each security carries each month in world_msf (for a US CRSP
+        security, JKP's CCM link), the table every builder links reports through.
+    Steps:
+        1) world_msf, one row per security-month; gvkey null where the security has
+           none that month; us = excntry USA; crsp = a CRSP row.
+    Output:
+        Lazy [id, eom, gvkey, us, crsp].
+    """
+    return pl.scan_parquet(paths.interim_dir / "world_msf.parquet").select(
+        pl.col("id").cast(pl.Int64),
+        "eom",
+        gvkey=pl.col("gvkey").cast(pl.Utf8),
+        us=pl.col("excntry") == US_EXCNTRY,
+        crsp=pl.col("source_crsp") == 1,
+    )
+
+
 def link_accounting_to_securities(paths: DataPaths, comp: pl.DataFrame) -> pl.DataFrame:
     """
     Description:
@@ -11001,32 +11021,23 @@ def link_accounting_to_securities(paths: DataPaths, comp: pl.DataFrame) -> pl.Da
            record of the year, or the fiscal year-end link. The June row is unique
            per security and year, so the result is too.
         4) A security with a June y row and no record from steps 1-3 takes the
-           latest record of year y-1 whose gvkey is on its row in the fiscal year-end
-           month, by the same rule: a link that ended or moved between the fiscal
+           latest record of year y-1 by the same rule, linked at the fiscal year-end:
+           a report goes to the securities that carried its gvkey at the end of its
+           fiscal period. This covers a link that ended or moved between the fiscal
            year-end and June.
     Output:
         Eager [gvkey, id, year, datadate, be, op, inv, crsp]; id is the security, the
         permno for CRSP.
     """
-    msf = pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
-    june = msf.filter(pl.col("eom").dt.month() == 6).select(
-        pl.col("id").cast(pl.Int64),
-        "eom",
-        gvkey=pl.col("gvkey").cast(pl.Utf8),
-        year=(pl.col("eom").dt.year() - 1).cast(pl.Int32),
-        crsp=pl.col("source_crsp") == 1,
-        us=pl.col("excntry") == US_EXCNTRY,
+    security_gvkeys = load_security_gvkeys(paths)
+    june = security_gvkeys.filter(pl.col("eom").dt.month() == 6).with_columns(
+        year=(pl.col("eom").dt.year() - 1).cast(pl.Int32)
     )
     first = (
-        msf.filter((pl.col("source_crsp") == 1) & pl.col("gvkey").is_not_null())
+        security_gvkeys.filter(pl.col("crsp") & pl.col("gvkey").is_not_null())
         .sort("id", "eom")
         .group_by("id")
         .agg(first_eom=pl.col("eom").first(), first_gvkey=pl.col("gvkey").first())
-        .select(
-            pl.col("id").cast(pl.Int64),
-            "first_eom",
-            first_gvkey=pl.col("first_gvkey").cast(pl.Utf8),
-        )
     )
     early = (
         june.filter(
@@ -11056,19 +11067,9 @@ def link_accounting_to_securities(paths: DataPaths, comp: pl.DataFrame) -> pl.Da
     at_june = (
         link.join(records, on=["gvkey", "year"], how="inner").filter(security_record).select(cols)
     )
+    period_end = pl.col("datadate").dt.month_end()
     at_fiscal_end = (
-        records.with_columns(eom=pl.col("datadate").dt.month_end())
-        .join(
-            msf.select(
-                pl.col("id").cast(pl.Int64),
-                "eom",
-                gvkey=pl.col("gvkey").cast(pl.Utf8),
-                crsp=pl.col("source_crsp") == 1,
-                us=pl.col("excntry") == US_EXCNTRY,
-            ),
-            on=["gvkey", "eom"],
-            how="inner",
-        )
+        records.join(security_gvkeys, left_on=["gvkey", period_end], right_on=["gvkey", "eom"])
         .filter(security_record)
         .join(june.select("id", "year"), on=["id", "year"], how="semi")
         .join(at_june, on=["id", "year"], how="anti")
@@ -12413,8 +12414,8 @@ def compute_announcement_returns(paths: DataPaths) -> None:
     carried_cols = ["datadate", "max_age", "abr", "global_filer"]
     announcements = link_announcements_to_securities(paths)
     in_force = (
-        pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
-        .select("id", "eom", us=pl.col("excntry") == US_EXCNTRY, crsp=pl.col("source_crsp") == 1)
+        load_security_gvkeys(paths)
+        .select("id", "eom", "us", "crsp")
         .join(pl.LazyFrame({"us_rule": [True, False]}), how="cross")
         .filter(pl.when(us_rule).then("us").otherwise(~pl.col("crsp")))
         .join(
@@ -12689,12 +12690,13 @@ def load_hxz_security_months(paths: DataPaths) -> pl.DataFrame:
         security's gvkey, its company (firm: the CRSP permco, as in the FF builder;
         null outside CRSP) and its ME, read once for the I/A and Roe stages.
     Steps:
-        1) world_msf [id, eom, gvkey, me]; firm = permco on CRSP rows; us = excntry
-           USA; crsp = a CRSP row.
+        1) world_msf [id, eom, gvkey, me], with us = excntry USA and crsp = a CRSP
+           row, named and cast as in load_security_gvkeys; firm = permco on CRSP
+           rows.
         2) me_prev: the ME at the end of the previous calendar month, null when the
            security has no row there.
     Output:
-        Eager [id, eom, gvkey, firm, us, crsp, me, me_prev].
+        Eager [id, eom, gvkey, us, crsp, me, firm, me_prev].
     """
     crsp = pl.col("source_crsp") == 1
     return (
@@ -12702,11 +12704,11 @@ def load_hxz_security_months(paths: DataPaths) -> pl.DataFrame:
         .select(
             pl.col("id").cast(pl.Int64),
             "eom",
-            "me",
             gvkey=pl.col("gvkey").cast(pl.Utf8),
-            firm=pl.when(crsp).then(pl.col("permco")).cast(pl.Int64),
             us=pl.col("excntry") == US_EXCNTRY,
             crsp=crsp,
+            me=pl.col("me"),
+            firm=pl.when(crsp).then(pl.col("permco")).cast(pl.Int64),
             me_prev=pl.when(
                 pl.col("eom").shift(1).over("id", order_by="eom")
                 == pl.col("eom").dt.offset_by("-1mo").dt.month_end()
@@ -13391,7 +13393,7 @@ def select_dhs_reports(paths: DataPaths) -> pl.LazyFrame:
 
 
 def link_dhs_reports_to_securities(
-    reports: pl.LazyFrame, security_months: pl.LazyFrame, first_year: int
+    paths: DataPaths, reports: pl.LazyFrame, first_year: int
 ) -> pl.LazyFrame:
     """
     Description:
@@ -13407,7 +13409,10 @@ def link_dhs_reports_to_securities(
         gvkey it carried at the end of the fiscal period. The previous book equity
         is the gvkey's.
     Steps:
-        1) Reports from first_year, joined to security_months at the link month.
+        1) Reports from first_year, joined to the securities that carried their
+           gvkey in the link month (load_security_gvkeys), each rule on its
+           securities: the US rule on US ones, the ex-US rule on those without
+           CRSP data.
         2) The ex-US fiscal-year-end fallback for June securities without a link.
         3) The latest report per (id, us_rule, year); be_prev, the previous fiscal
            year's be_x of the security (US rule) or of the gvkey (ex-US rule).
@@ -13426,24 +13431,38 @@ def link_dhs_reports_to_securities(
         .then(pl.col("datadate").dt.month_end())
         .otherwise(pl.date(pl.col("year") + 1, 6, 30))
     )
-    security_gvkeys = security_months.filter(pl.col("gvkey").is_not_null()).select(
-        "us_rule", "eom", "gvkey", "id", "us", "crsp"
+    security_gvkeys = (
+        load_security_gvkeys(paths)
+        .join(pl.LazyFrame({"us_rule": [True, False]}), how="cross")
+        .filter(pl.when(us_rule).then("us").otherwise(~pl.col("crsp")))
     )
     reports_in_sample = reports.filter(
         pl.when(us_rule)
         .then(compustat_fyear >= first_year)
         .otherwise(pl.col("year") + 1 >= first_year)
     )
-    at_link_month = reports_in_sample.with_columns(eom=link_month).join(
-        security_gvkeys, on=["us_rule", "gvkey", "eom"]
+    at_link_month = (
+        reports_in_sample.with_columns(link_month=link_month)
+        .join(
+            security_gvkeys.filter(pl.col("gvkey").is_not_null()),
+            left_on=["us_rule", "gvkey", "link_month"],
+            right_on=["us_rule", "gvkey", "eom"],
+        )
+        .drop("link_month")
     )
-    june_securities = security_months.filter(~us_rule & (pl.col("eom").dt.month() == 6)).select(
+    june_securities = security_gvkeys.filter(~us_rule & (pl.col("eom").dt.month() == 6)).select(
         "id", year=pl.col("eom").dt.year().cast(pl.Int32) - 1
     )
+    # a report goes to the securities that carried its gvkey at the end of its fiscal period
     at_fiscal_end = (
         reports_in_sample.filter(~us_rule)
-        .with_columns(eom=pl.col("datadate").dt.month_end())
-        .join(security_gvkeys, on=["us_rule", "gvkey", "eom"])
+        .with_columns(period_end=pl.col("datadate").dt.month_end())
+        .join(
+            security_gvkeys.filter(pl.col("gvkey").is_not_null()),
+            left_on=["us_rule", "gvkey", "period_end"],
+            right_on=["us_rule", "gvkey", "eom"],
+        )
+        .drop("period_end")
         .join(june_securities, on=["id", "year"], how="semi")
         .join(at_link_month.filter(~us_rule), on=["id", "year"], how="anti")
     )
@@ -13560,9 +13579,7 @@ def compute_dhs_issuance_characteristics(
         .join(pl.LazyFrame({"us_rule": [True, False]}), how="cross")
         .filter(pl.when(us_rule).then("us").otherwise(~pl.col("crsp")))
     )
-    linked_reports = link_dhs_reports_to_securities(
-        select_dhs_reports(paths), security_months, first_year
-    )
+    linked_reports = link_dhs_reports_to_securities(paths, select_dhs_reports(paths), first_year)
     compustat_fyear = pl.col("datadate").dt.year() - (pl.col("datadate").dt.month() <= 5).cast(
         pl.Int32
     )
