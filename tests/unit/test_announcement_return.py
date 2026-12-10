@@ -1,4 +1,4 @@
-"""Unit tests for announcement_return, the earnings announcement return (abr)."""
+"""Unit tests for compute_announcement_returns, the earnings announcement return (abr)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from datetime import date, timedelta
 import polars as pl
 import pytest
 
-from jkp.data.aux_functions import announcement_return, build_announcement_dates
+from jkp.data.aux_functions import build_announcement_dates, compute_announcement_returns
 
 # security -> (country, gvkey)
 SECURITIES = {
@@ -102,7 +102,7 @@ class TestAnnouncementReturn:
                 ("ibes", "001", date(2018, 12, 31), date(2019, 1, 23), "QTR"),
             ],
         )
-        announcement_return(test_paths)
+        compute_announcement_returns(test_paths)
         abr = _abr(test_paths, 1)
         expected = (11 + 12 + 13 + 14) / 1000 - 4 * MKT
         assert sorted(abr) == [
@@ -126,7 +126,7 @@ class TestAnnouncementReturn:
                 ("comp_na", "005", date(2019, 3, 31), date(2019, 4, 17), "Q"),
             ],
         )
-        announcement_return(test_paths)
+        compute_announcement_returns(test_paths)
         january = (14 + 15 + 16 + 17) / 1000 - 4 * MKT
         april = (15 + 16 + 17 + 18) / 1000 - 4 * MKT
         abr = _abr(test_paths, 5)
@@ -148,7 +148,7 @@ class TestAnnouncementReturn:
                 ("comp_na", "001", date(2018, 12, 31), date(2019, 5, 8), "Q"),
             ],
         )
-        announcement_return(test_paths)
+        compute_announcement_returns(test_paths)
         abr = _abr(test_paths, 1)
         assert date(2019, 3, 31) not in abr
         assert date(2019, 4, 30) not in abr
@@ -159,7 +159,7 @@ class TestAnnouncementReturn:
         """ISR trades Sunday to Thursday: a Thursday 2019-02-14 announcement's window is
         Tuesday, Wednesday, Thursday and Sunday; the idle Friday is not a day."""
         _write_inputs(test_paths, [("ibes", "007", date(2018, 12, 31), date(2019, 2, 14), "QTR")])
-        announcement_return(test_paths)
+        compute_announcement_returns(test_paths)
         abr = _abr(test_paths, 7)
         expected = (12 + 13 + 14 + 17) / 1000 - 4 * MKT
         assert abr[date(2019, 2, 28)] == pytest.approx(expected, abs=1e-12)
@@ -168,7 +168,7 @@ class TestAnnouncementReturn:
         """GBR traded on Saturday 2019-01-05 only: a Friday 2019-03-15 announcement's
         window is Wednesday to Friday and Monday."""
         _write_inputs(test_paths, [("ibes", "002", date(2018, 12, 31), date(2019, 3, 15), "QTR")])
-        announcement_return(test_paths)
+        compute_announcement_returns(test_paths)
         expected = (13 + 14 + 15 + 18) / 1000 - 4 * MKT
         assert _abr(test_paths, 2)[date(2019, 3, 31)] == pytest.approx(expected, abs=1e-12)
 
@@ -176,7 +176,7 @@ class TestAnnouncementReturn:
         """KOR trades on Saturdays: a Friday 2019-02-15 announcement's window is
         Wednesday to Saturday."""
         _write_inputs(test_paths, [("ibes", "006", date(2018, 12, 31), date(2019, 2, 15), "QTR")])
-        announcement_return(test_paths)
+        compute_announcement_returns(test_paths)
         abr = _abr(test_paths, 6)
         expected = (13 + 14 + 15 + 16) / 1000 - 4 * MKT
         assert abr[date(2019, 2, 28)] == pytest.approx(expected, abs=1e-12)
@@ -193,7 +193,7 @@ class TestAnnouncementReturn:
                 ("ibes", "002", date(2019, 6, 30), date(2019, 9, 18), "ANN"),
             ],
         )
-        announcement_return(test_paths)
+        compute_announcement_returns(test_paths)
         abr = _abr(test_paths, 2)
         assert min(abr) == date(2019, 8, 31)
         assert max(abr) == date(2020, 2, 29)
@@ -212,7 +212,7 @@ class TestAnnouncementReturn:
                 ("ibes", "006", date(2018, 6, 30), date(2019, 6, 12), "ANN"),
             ],
         )
-        announcement_return(test_paths)
+        compute_announcement_returns(test_paths)
         assert _abr(test_paths, 2) == {}
         abr = _abr(test_paths, 6)
         assert sorted(abr) == [date(2019, 6, 30), date(2019, 7, 31), date(2019, 8, 31)]
@@ -230,7 +230,7 @@ class TestAnnouncementReturn:
                 ("ibes", "002", date(2018, 12, 31), date(2019, 10, 16), "ANN"),
             ],
         )
-        announcement_return(test_paths)
+        compute_announcement_returns(test_paths)
         abr = _abr(test_paths, 2)
         assert sorted(abr) == _month_ends(2019, 8, 2020, 2)
         august = (12 + 13 + 14 + 15) / 1000 - 4 * MKT
@@ -240,7 +240,7 @@ class TestAnnouncementReturn:
         """A Compustat date of 2019-03-20 for the quarter to 2019-03-31 comes before the
         quarter ends, so it gives no abr, as in the authors' code."""
         _write_inputs(test_paths, [("comp_na", "005", date(2019, 3, 31), date(2019, 3, 20), "Q")])
-        announcement_return(test_paths)
+        compute_announcement_returns(test_paths)
         assert _abr(test_paths, 5) == {}
 
     def test_too_few_window_returns_give_no_abr(self, test_paths):
@@ -250,7 +250,7 @@ class TestAnnouncementReturn:
             test_paths,
             [("comp_na", g, date(2018, 12, 31), date(2019, 2, 13), "Q") for g in ("003", "004")],
         )
-        announcement_return(test_paths)
+        compute_announcement_returns(test_paths)
         assert _abr(test_paths, 3) == {}
         assert _abr(test_paths, 4) == {}
 
