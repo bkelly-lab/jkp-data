@@ -12779,64 +12779,24 @@ def build_dhs_panel(paths: DataPaths, first_year: int = DHS_FIRST_YEAR) -> pl.Da
     )
 
 
-def compute_dhs_issuance_characteristics(
-    paths: DataPaths, first_year: int = DHS_FIRST_YEAR
-) -> pl.DataFrame:
+def select_dhs_reports(paths: DataPaths) -> pl.LazyFrame:
     """
     Description:
-        The two issuance signals of the FIN factor of Daniel, Hirshleifer and Sun
-        (2020) for the sort of each June: NS, log(1 + csho_gr1), the change in split-
-        adjusted shares outstanding over the fiscal year ending in the previous
-        calendar year, and IR, minus JKP's eqnpo_60m, the five-year change in market
-        equity not explained by returns, at the June. A report is the latest
-        acc_std_ann report of its gvkey and calendar year of the fiscal year end
-        (fy). A signal is null when the book equity (be_x) of the fiscal year before
-        its report is missing or negative; for IR, that of fy = June year - 1. NS of
-        zero is null, as the authors drop it. One pipeline for every country; the
-        rules that differ are expressions on us_rule:
-        - US rule, every US security, as the authors' code: a report links to the
-          securities that carry its gvkey at its fiscal year end, one report per
-          security and year (the latest), from Compustat fiscal year first_year
-          (DHS_FIRST_YEAR), whose report has no NS; book equity is lagged along the
-          security, so for a CRSP permno it may come from its previous gvkey. IR
-          needs a return in each of the DHS_IR_MONTHS (60) calendar months up to the June, counting
-          from first_year. One departure: the authors also require the security's
-          report of fy = June year, usually filed the next spring, which drops firms
-          that disappear in between (look-ahead).
-        - Ex-US rule, every security without CRSP data, as the Fama-French and HXZ
-          factors: a report links to the security that carries its gvkey in the
-          June after its fiscal year, from the June of first_year; a security with
-          that June row and no report through its June gvkey takes the latest
-          report of the year through the gvkey on its row in the fiscal year-end
-          month. Book equity is lagged along the gvkey. A report announced after
-          the June (_report_announcements) is not known at the sort and drops
-          before the latest report of the year is picked (add_known_at_june), so
-          an earlier record of the same year that was public by June takes its
-          place; without one, the stock has neither signal that year. A report
-          without an announcement date counts as known, as the June t / fiscal
-          year t - 1 convention assumes.
-        A security outside the US takes the ex-US rule; a CRSP security the US
-        rule. A US security without CRSP data takes the US rule, and where that
-        gives a signal no value and its firm's report under the ex-US rule is from
-        Compustat Global (a firm filing outside North America), the ex-US-rule
-        signal; the DHS panel does not sort these securities.
+        The fiscal reports the FIN signals use, per rule: the latest acc_std_ann
+        report of each gvkey and calendar year of its fiscal year end (year). The
+        US rule takes every report, as the authors' code; the ex-US rule only those
+        known at the June sort (add_known_at_june), so an earlier report of the
+        year that was public by June takes the place of a later one.
     Steps:
-        1) The latest report per gvkey and fy: every report for the US rule, those
-           known at the June for the ex-US rule.
-        2) Each report linked to its securities in world_data_prelim (US rule at
-           the fiscal year end; ex-US rule in the June, else at the fiscal year
-           end), one per security, rule and fy, with the previous year's book
-           equity; NS for June fy + 1.
-        3) IR of each June row, with the book equity of its fy - 1 report.
-        4) Per security and June, the rule's signals; the Compustat Global
-           fallback for US securities without CRSP data.
+        1) JKP's annual accounting with a gvkey and a source, flagged known or not
+           at the June sort.
+        2) One copy per rule (us_rule); the ex-US copy keeps the known reports.
+        3) The latest report per (gvkey, year, us_rule).
     Output:
-        Eager [id, port_year, ns, ir], one row per security and June (port_year)
-        with either signal.
+        Lazy [gvkey, datadate, source, be_x, csho_gr1, year, us_rule].
     """
-    interim = paths.interim_dir
-    annual = (
-        pl.scan_parquet(interim / "acc_std_ann.parquet")
+    jkp_acc = (
+        pl.scan_parquet(paths.interim_dir / "acc_std_ann.parquet")
         .filter(pl.col("gvkey").is_not_null() & pl.col("source").is_not_null())
         .select(
             pl.col("gvkey").cast(pl.Utf8),
@@ -12844,27 +12804,177 @@ def compute_dhs_issuance_characteristics(
             "source",
             "be_x",
             "csho_gr1",
-            fy=pl.col("datadate").dt.year().cast(pl.Int32),
+            year=pl.col("datadate").dt.year().cast(pl.Int32),
         )
     )
-
-    us_rule = pl.col("us_rule")
-    rules = pl.LazyFrame({"us_rule": [True, False]})
-    # the latest report per gvkey and fy: the US rule takes every report, as the
-    # authors' code; the ex-US rule only those known at the June sort
-    reports = (
-        add_known_at_june(annual.collect(), _report_announcements(paths))
+    return (
+        add_known_at_june(jkp_acc.collect(), _report_announcements(paths))
         .lazy()
-        .join(rules, how="cross")
-        .filter(pl.when(us_rule).then(True).otherwise("known_at_june"))
-        .sort("gvkey", "us_rule", "fy", "datadate")
-        .unique(["gvkey", "fy", "us_rule"], keep="last", maintain_order=True)
+        .join(pl.LazyFrame({"us_rule": [True, False]}), how="cross")
+        .filter(pl.col("us_rule") | pl.col("known_at_june"))
+        .sort("gvkey", "us_rule", "year", "datadate")
+        .unique(["gvkey", "year", "us_rule"], keep="last", maintain_order=True)
         .drop("known_at_june")
     )
-    # a US security takes the US rule, any other the ex-US rule; a US security without
-    # CRSP data takes both, and global_filer_fallback chooses at the end
-    securities = (
-        pl.scan_parquet(interim / "world_data_prelim.parquet")
+
+
+def link_dhs_reports_to_securities(
+    reports: pl.LazyFrame, security_months: pl.LazyFrame, first_year: int
+) -> pl.LazyFrame:
+    """
+    Description:
+        Each report of select_dhs_reports linked to its securities, one per
+        security, rule and year, with the book equity of the previous fiscal year.
+        US rule, as the authors' code: a report goes to the securities that
+        carried its gvkey at the end of its fiscal period, from Compustat fiscal
+        year first_year; the previous book equity is the security's, so for a CRSP
+        permno it may come from its previous gvkey. Ex-US rule, as the FF and HXZ
+        factors: a report goes to the security that carries its gvkey in the June
+        after its fiscal year, from the June of first_year; a security with that
+        June row and no report through its June gvkey takes the report through the
+        gvkey it carried at the end of the fiscal period. The previous book equity
+        is the gvkey's.
+    Steps:
+        1) Reports from first_year, joined to security_months at the link month.
+        2) The ex-US fiscal-year-end fallback for June securities without a link.
+        3) The latest report per (id, us_rule, year); be_prev, the previous fiscal
+           year's be_x of the security (US rule) or of the gvkey (ex-US rule).
+    Output:
+        Lazy [id, us_rule, us, crsp, gvkey, datadate, source, be_x, csho_gr1, year,
+        be_prev].
+    """
+    us_rule = pl.col("us_rule")
+    by_rule = ["id", "us_rule"]
+    # Compustat's fiscal year: one ending in January to May belongs to the year before
+    compustat_fyear = pl.col("datadate").dt.year() - (pl.col("datadate").dt.month() <= 5).cast(
+        pl.Int32
+    )
+    link_month = (
+        pl.when(us_rule)
+        .then(pl.col("datadate").dt.month_end())
+        .otherwise(pl.date(pl.col("year") + 1, 6, 30))
+    )
+    security_gvkeys = security_months.filter(pl.col("gvkey").is_not_null()).select(
+        "us_rule", "eom", "gvkey", "id", "us", "crsp"
+    )
+    reports_in_sample = reports.filter(
+        pl.when(us_rule)
+        .then(compustat_fyear >= first_year)
+        .otherwise(pl.col("year") + 1 >= first_year)
+    )
+    at_link_month = reports_in_sample.with_columns(eom=link_month).join(
+        security_gvkeys, on=["us_rule", "gvkey", "eom"]
+    )
+    june_securities = security_months.filter(~us_rule & (pl.col("eom").dt.month() == 6)).select(
+        "id", year=pl.col("eom").dt.year().cast(pl.Int32) - 1
+    )
+    at_fiscal_end = (
+        reports_in_sample.filter(~us_rule)
+        .with_columns(eom=pl.col("datadate").dt.month_end())
+        .join(security_gvkeys, on=["us_rule", "gvkey", "eom"])
+        .join(june_securities, on=["id", "year"], how="semi")
+        .join(at_link_month.filter(~us_rule), on=["id", "year"], how="anti")
+    )
+    along_security = {"partition_by": by_rule, "order_by": "year"}
+    return (
+        pl.concat([at_link_month, at_fiscal_end])
+        .sort(*by_rule, "year", "datadate", "gvkey")
+        .unique([*by_rule, "year"], keep="last", maintain_order=True)
+        .with_columns(
+            be_prev_security=pl.when(
+                pl.col("year") - pl.col("year").shift(1).over(**along_security) == 1
+            ).then(pl.col("be_x").shift(1).over(**along_security))
+        )
+        .join(
+            reports.filter(us_rule).select("gvkey", be_prev_gvkey="be_x", year=pl.col("year") + 1),
+            on=["gvkey", "year"],
+            how="left",
+        )
+        .with_columns(be_prev=pl.when(us_rule).then("be_prev_security").otherwise("be_prev_gvkey"))
+        .drop("be_prev_security", "be_prev_gvkey")
+    )
+
+
+def compute_dhs_ir(
+    security_months: pl.LazyFrame, linked_reports: pl.LazyFrame, first_year: int
+) -> pl.LazyFrame:
+    """
+    Description:
+        IR, the composite issuance of the FIN factor: minus JKP's eqnpo_60m in
+        June, null when the be_x of the report of the fiscal year before the June
+        is missing or negative. Under the US rule, as the authors' code, IR also
+        needs a return in each of the DHS_IR_MONTHS calendar months up to the June,
+        counting from first_year.
+    Steps:
+        1) Per security and rule, the months with a return over the DHS_IR_MONTHS
+           months to each month, and the first month of that window.
+        2) June rows from first_year; IR, null under the US rule without every
+           return.
+        3) The be_x of the security's report of the year before the June.
+    Output:
+        Lazy [id, us_rule, port_year, ir].
+    """
+    us_rule = pl.col("us_rule")
+    by_rule = ["id", "us_rule"]
+    june_year = pl.col("eom").dt.year().cast(pl.Int32)
+    counts_for_ir = (
+        pl.col("ret").is_not_null()
+        & (pl.col("ret_lag_dif") == 1)
+        & (pl.col("eom").dt.year() >= first_year)
+    )
+    has_all_returns = (pl.col("months_with_return") == DHS_IR_MONTHS) & (
+        pl.col("window_start")
+        == pl.col("eom").dt.offset_by(f"-{DHS_IR_MONTHS - 1}mo").dt.month_end()
+    )
+    ir_window = {"partition_by": by_rule, "order_by": "eom"}
+    return (
+        security_months.with_columns(
+            months_with_return=counts_for_ir.cast(pl.Int32)
+            .rolling_sum(DHS_IR_MONTHS, min_samples=DHS_IR_MONTHS)
+            .over(**ir_window),
+            window_start=pl.col("eom").shift(DHS_IR_MONTHS - 1).over(**ir_window),
+        )
+        .filter((pl.col("eom").dt.month() == 6) & (june_year >= first_year))
+        .select(*by_rule, port_year=june_year, ir=pl.when(~us_rule | has_all_returns).then("ir"))
+        # the IR of June t needs only the report known by then, of year t - 1
+        .join(
+            linked_reports.select(*by_rule, "be_x", port_year=pl.col("year") + 1),
+            on=[*by_rule, "port_year"],
+        )
+        .select(*by_rule, "port_year", ir=pl.when(pl.col("be_x") >= 0).then(pl.col("ir")))
+    )
+
+
+def compute_dhs_issuance_characteristics(
+    paths: DataPaths, first_year: int = DHS_FIRST_YEAR
+) -> pl.DataFrame:
+    """
+    Description:
+        The two issuance signals of the FIN factor of Daniel, Hirshleifer and Sun
+        (2020) for the sort of each June: NS, log(1 + csho_gr1) of the report of
+        the year before the June, null when zero or when the be_x of the year
+        before that report is missing or negative; and IR (compute_dhs_ir). A US
+        security takes the US rule, any other the ex-US rule; a US security
+        without CRSP data takes the ex-US-rule signal where the US rule gives none
+        and its firm files with Compustat Global (global_filer_fallback). Under the
+        US rule the first fiscal year (first_year) has no NS. The departures from
+        the authors' code are in documentation/dhs_factors.md.
+    Steps:
+        1) The securities of each rule: world_data_prelim, US securities under the
+           US rule and those without CRSP data under the ex-US rule.
+        2) Reports (select_dhs_reports), linked to securities
+           (link_dhs_reports_to_securities); NS.
+        3) IR (compute_dhs_ir).
+        4) Per security and June, each rule's signals; the Compustat Global
+           fallback.
+    Output:
+        Eager [id, port_year, ns, ir], one row per security and June (port_year)
+        with either signal.
+    """
+    us_rule = pl.col("us_rule")
+    by_rule = ["id", "us_rule"]
+    security_months = (
+        pl.scan_parquet(paths.interim_dir / "world_data_prelim.parquet")
         .select(
             "eom",
             "ret",
@@ -12875,105 +12985,32 @@ def compute_dhs_issuance_characteristics(
             us=pl.col("excntry") == US_EXCNTRY,
             crsp=pl.col("source_crsp") == 1,
         )
-        .join(rules, how="cross")
+        .join(pl.LazyFrame({"us_rule": [True, False]}), how="cross")
         .filter(pl.when(us_rule).then("us").otherwise(~pl.col("crsp")))
     )
-    unit = ["id", "us_rule"]
-    june_year = pl.col("eom").dt.year().cast(pl.Int32)
-    # Compustat's fiscal year: one ending in January to May belongs to the year before
-    fyear = pl.col("datadate").dt.year() - (pl.col("datadate").dt.month() <= 5).cast(pl.Int32)
-    link_eom = (
-        pl.when(us_rule)
-        .then(pl.col("datadate").dt.month_end())
-        .otherwise(pl.date(pl.col("fy") + 1, 6, 30))
+    linked_reports = link_dhs_reports_to_securities(
+        select_dhs_reports(paths), security_months, first_year
     )
-    ns = pl.col("csho_gr1").log1p()
-    gvkeys = securities.filter(pl.col("gvkey").is_not_null()).select(
-        "us_rule", "eom", "gvkey", "id", "us", "crsp"
+    compustat_fyear = pl.col("datadate").dt.year() - (pl.col("datadate").dt.month() <= 5).cast(
+        pl.Int32
     )
-    records = reports.filter(
-        pl.when(us_rule).then(fyear >= first_year).otherwise(pl.col("fy") + 1 >= first_year)
-    )
-    at_link_eom = records.with_columns(eom=link_eom).join(gvkeys, on=["us_rule", "gvkey", "eom"])
-    # ex-US rule, as the Fama-French and HXZ factors: a security with a June row and
-    # no report through its June gvkey takes one through the gvkey on its row in the
-    # fiscal year-end month (a link that ended or moved before the June)
-    at_fiscal_end = (
-        records.filter(~us_rule)
-        .with_columns(eom=pl.col("datadate").dt.month_end())
-        .join(gvkeys, on=["us_rule", "gvkey", "eom"])
-        .join(
-            securities.filter(~us_rule & (pl.col("eom").dt.month() == 6)).select(
-                "id", fy=june_year - 1
-            ),
-            on=["id", "fy"],
-            how="semi",
-        )
-        .join(at_link_eom.filter(~us_rule), on=["id", "fy"], how="anti")
-    )
-    # the previous fiscal year's report of the same security and rule
-    previous = {"partition_by": unit, "order_by": "fy"}
-    linked = (
-        pl.concat([at_link_eom, at_fiscal_end])
-        .sort(*unit, "fy", "datadate", "gvkey")
-        .unique([*unit, "fy"], keep="last", maintain_order=True)
-        .with_columns(
-            be_security=pl.when(pl.col("fy") - pl.col("fy").shift(1).over(**previous) == 1).then(
-                pl.col("be_x").shift(1).over(**previous)
-            )
-        )
-        .join(
-            reports.filter(us_rule).select("gvkey", be_company="be_x", fy=pl.col("fy") + 1),
-            on=["gvkey", "fy"],
-            how="left",
-        )
-        .with_columns(
-            ns=pl.when(~us_rule | (fyear > first_year)).then(ns),
-            # the book equity of the previous report: under the US rule the
-            # security's, under the ex-US rule the company's
-            be_prev=pl.when(us_rule).then("be_security").otherwise("be_company"),
-        )
-    )
-    full_window = (
-        pl.col("ret").is_not_null()
-        & (pl.col("ret_lag_dif") == 1)
-        & (pl.col("eom").dt.year() >= first_year)
-    )
-    # US rule: a return in each of the DHS_IR_MONTHS calendar months up to the June
-    has_all_returns = (pl.col("n_valid") == DHS_IR_MONTHS) & (
-        pl.col("first_eom") == pl.col("eom").dt.offset_by(f"-{DHS_IR_MONTHS - 1}mo").dt.month_end()
-    )
-    window = {"partition_by": unit, "order_by": "eom"}
-    ir = (
-        securities.with_columns(
-            n_valid=full_window.cast(pl.Int32)
-            .rolling_sum(DHS_IR_MONTHS, min_samples=DHS_IR_MONTHS)
-            .over(**window),
-            first_eom=pl.col("eom").shift(DHS_IR_MONTHS - 1).over(**window),
-        )
-        .filter((pl.col("eom").dt.month() == 6) & (june_year >= first_year))
-        .select(
-            *unit,
-            "us",
-            "crsp",
-            port_year=june_year,
-            ir=pl.when(~us_rule | has_all_returns).then("ir"),
-        )
-        # the IR of June t needs only the report known by then, of fy t - 1
-        .join(linked.select(*unit, "be_x", port_year=pl.col("fy") + 1), on=[*unit, "port_year"])
-        .select(*unit, "port_year", ir=pl.when(pl.col("be_x") >= 0).then(pl.col("ir")))
-    )
-    valid_ns = (pl.col("be_prev") >= 0) & (pl.col("ns") != 0)
+    valid_ns = (pl.col("be_prev") >= 0) & (pl.col("csho_gr1").log1p() != 0)
     return (
-        linked.select(
-            *unit,
+        linked_reports.select(
+            *by_rule,
             "us",
             "crsp",
-            port_year=pl.col("fy") + 1,
-            ns=pl.when(valid_ns).then(pl.col("ns")),
+            port_year=pl.col("year") + 1,
+            ns=pl.when(valid_ns & (~us_rule | (compustat_fyear > first_year))).then(
+                pl.col("csho_gr1").log1p()
+            ),
             global_filer=pl.col("source") == "GLOBAL",
         )
-        .join(ir, on=[*unit, "port_year"], how="left")
+        .join(
+            compute_dhs_ir(security_months, linked_reports, first_year),
+            on=[*by_rule, "port_year"],
+            how="left",
+        )
         .group_by("id", "port_year")
         .agg(
             pl.col("us", "crsp").first(),
