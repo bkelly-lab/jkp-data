@@ -45,20 +45,27 @@ factor of the authors' three-factor model.
 One code path serves every country. The functions appear in build order in
 aux_functions.py:
 
-1. `announcement_dates` and `announcement_return`, pipeline steps run from
-   main.py before `gen_dhs_data`, write `interim/announcement_return.parquet`,
-   which holds JKP's `abr` characteristic. The HXZ q-factors
-   (documentation/hxz_factors.md) use the same announcement dates.
+1. `build_announcement_dates` and `compute_announcement_returns`, pipeline steps
+   run from main.py before `gen_dhs_data`, write
+   `interim/announcement_return.parquet`, which holds JKP's `abr`
+   characteristic. The HXZ q-factors (documentation/hxz_factors.md) use the same
+   announcement dates.
 2. `build_dhs_panel` builds the monthly stock panel.
-3. `compute_dhs_issuance_characteristics` builds the two FIN signals,
-   `assign_dhs_fin_portfolios` the FIN portfolios and
-   `assign_dhs_pead_portfolios` the PEAD portfolios.
-4. `compute_dhs_factor_returns` turns the 12 portfolio returns (6 per factor)
+3. `compute_dhs_issuance_characteristics` builds the two FIN signals and
+   `compute_dhs_pead_signal` the PEAD signal, the `abr` of the month before the
+   holding month.
+4. `assign_dhs_fin_portfolios` and `assign_dhs_pead_portfolios` form the FIN and
+   PEAD portfolios.
+5. `build_dhs_return_data` holds them with their returns and weights each month;
+   the shared `build_daily_return_data` gives their daily rows.
+6. `compute_dhs_factor_returns` turns the 12 portfolio returns (6 per factor)
    into the two factors, monthly and daily.
 
 The stock universe, the size median, the breakpoint and portfolio-assignment
-helpers, the value-weighted portfolio returns and the daily holdings are shared
-with the Fama-French builder (documentation/ff_factors.md).
+helpers, the value-weighted portfolio returns and the daily return data are
+shared with the Fama-French builder (documentation/ff_factors.md); the financial
+screen (`is_financial`) and the Compustat Global fallback
+(`global_filer_fallback`) with the HXZ builder.
 
 ## Rules from Daniel, Hirshleifer and Sun
 
@@ -67,7 +74,8 @@ with the Fama-French builder (documentation/ff_factors.md).
   June; PEAD is sorted at the end of every month and held the next month.
 - **Size:** a stock is big when its ME (price times shares outstanding) is above
   the size median, small otherwise. FIN uses the June ME, PEAD the ME at the end
-  of the previous month. A stock in a FIN portfolio without a June ME is small.
+  of the previous month. A stock without that ME is not sorted, as in the
+  Fama-French and HXZ builders.
 - **Size median, US:** the median ME of NYSE companies, each company's ME summed
   over its share classes, as in the Fama-French builder. Each share class is
   compared with this median by its own ME.
@@ -152,8 +160,7 @@ weekday calendar to markets with other trading weeks.
   The calendar has 766,070 country-days at 0.5; a share of 0.3 adds 7,494 and
   a share of 0.7 removes 5,965.
 
-Three rules of the authors' code are kept where we considered changing them: a
-stock in a FIN portfolio without a June ME is small, rather than dropped; the
+Two rules of the authors' code are kept where we considered changing them: the
 size median is the NYSE company-level median, while each share class is sorted
 by its own ME; and an announcement without an `abr` (too few returns, or a
 window that ends after its month) is ignored, so the stock keeps its previous
@@ -161,7 +168,7 @@ announcement's value until that value's age limit.
 
 ## Implementation choices
 
-- **Universe:** the Fama-French builder's universe (`load_ff_universe`): in the
+- **Universe:** the Fama-French builder's universe (`load_factor_universe`): in the
   US, CRSP CIZ common shares of US companies on NYSE, AMEX and NASDAQ;
   elsewhere, JKP's main sample. A stock is in the sample for a month if it was
   in the sample at the start of that month, so a stock that leaves its exchange
@@ -224,7 +231,7 @@ announcement's value until that value's age limit.
   `FACTOR_MIN_STOCKS_BP` (10) stocks in the breakpoint pool to set a breakpoint
   and `FACTOR_MIN_STOCKS_PF` (3) stocks for a portfolio return. A factor is null
   in a month in which any of the four portfolios that enter it is null.
-- **Daily factors** hold the monthly portfolios (`build_ff_daily_holdings`, as
+- **Daily factors** hold the monthly portfolios (`build_daily_return_data`, as
   in the Fama-French builder). A stock held in month t is held on every trading
   day of its country that month, at its monthly weight grown by its daily
   returns since the start of the month, and earns 0 on a day without a return.

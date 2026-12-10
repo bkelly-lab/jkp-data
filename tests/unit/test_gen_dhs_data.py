@@ -23,6 +23,7 @@ from jkp.data.aux_functions import (
     build_dhs_panel,
     compute_dhs_factor_returns,
     compute_dhs_issuance_characteristics,
+    compute_dhs_pead_signal,
 )
 from jkp.data.config import US_EXCNTRY
 from tests.unit.test_gen_hxz_data import _write_panel_inputs
@@ -414,6 +415,22 @@ class TestComputeDhsIssuanceCharacteristics:
         assert out["port_year"].unique().to_list() == [2020]
 
 
+class TestComputeDhsPeadSignal:
+    def test_the_abr_of_month_t_is_held_in_month_t_plus_one(self, test_paths):
+        """abr of January 2020 is held in February (a leap-year month-end); of June
+        in July."""
+        pl.DataFrame(
+            {"id": [1, 1], "eom": [date(2020, 1, 31), _JUN], "abr": [0.1, 0.2]}
+        ).write_parquet(test_paths.interim_dir / "announcement_return.parquet")
+
+        out = compute_dhs_pead_signal(test_paths)
+
+        assert out.rows() == [
+            (1, date(2020, 2, 29), 0.1),
+            (1, _JUL, 0.2),
+        ]
+
+
 class TestAssignDhsFinPortfolios:
     """assign_dhs_fin_portfolios: the June NS x IR sort, held July to June."""
 
@@ -458,16 +475,15 @@ class TestAssignDhsFinPortfolios:
         assert jul[9] == "SH"  # IR H and NS H
 
     def test_june_size_and_missing_june_me(self):
-        """Size by the June ME against the June median: 1 is big; 2 has no June row
-        and is small, as in the authors' code."""
+        """Size by the June ME against the June median: 1 is big; 2 has no June row,
+        so no June ME, and is not sorted."""
         panel = pl.concat([self._held([1], me=20.0), self._held([2], months=(_JUL,))])
         out = assign_dhs_fin_portfolios(
             panel, _issuance([(1, 2020, None, 0.1), (2, 2020, None, 0.2)]), self._MEDIAN,
             min_stocks_bp=1,
         )  # fmt: skip
 
-        jul = _ports(out, "fin_port", _JUL)
-        assert jul[1][0] == "B" and jul[2][0] == "S"
+        assert _ports(out, "fin_port", _JUL) == {1: "BL"}
 
     def test_breakpoints_use_the_june_pool(self):
         """Stocks 4-6 are in the pool in July but not in June: they don't set the
@@ -567,7 +583,7 @@ class TestAssignDhsPeadPortfolios:
         )
         out = assign_dhs_pead_portfolios(
             panel,
-            pl.DataFrame({"id": list(abr), "eom": [_JUN] * len(abr), "abr": list(abr.values())}),
+            pl.DataFrame({"id": list(abr), "date": [_JUL] * len(abr), "abr": list(abr.values())}),
             _size_medians([(US_EXCNTRY, _JUN, 10.0)]),
             min_stocks_bp=3,
         )
@@ -584,7 +600,7 @@ class TestAssignDhsPeadPortfolios:
         ).with_columns(bp_pool=(pl.col("id") != 4) | (pl.col("date") == _JUL))
         out = assign_dhs_pead_portfolios(
             panel,
-            pl.DataFrame({"id": [1, 2, 3, 4], "eom": [_JUN] * 4, "abr": [0.1, 0.2, 0.3, 0.9]}),
+            pl.DataFrame({"id": [1, 2, 3, 4], "date": [_JUL] * 4, "abr": [0.1, 0.2, 0.3, 0.9]}),
             _size_medians([(US_EXCNTRY, _JUN, 10.0)]),
             min_stocks_bp=3,
         )
@@ -599,7 +615,7 @@ class TestAssignDhsPeadPortfolios:
         )
         out = assign_dhs_pead_portfolios(
             panel,
-            pl.DataFrame({"id": [1, 2, 3], "eom": [_JUN] * 3, "abr": [0.1, 0.2, 0.3]}),
+            pl.DataFrame({"id": [1, 2, 3], "date": [_JUL] * 3, "abr": [0.1, 0.2, 0.3]}),
             _size_medians([(US_EXCNTRY, _JUN, 10.0)]),
             min_stocks_bp=3,
         )
@@ -615,7 +631,7 @@ class TestAssignDhsPeadPortfolios:
         )
         out = assign_dhs_pead_portfolios(
             panel,
-            pl.DataFrame({"id": [1, 2, 3, 4], "eom": [_JUN] * 4, "abr": [0.1, 0.2, 0.3, 0.9]}),
+            pl.DataFrame({"id": [1, 2, 3, 4], "date": [_JUL] * 4, "abr": [0.1, 0.2, 0.3, 0.9]}),
             _size_medians([(US_EXCNTRY, _JUN, 10.0)]),
             min_stocks_bp=3,
         )
@@ -626,7 +642,7 @@ class TestAssignDhsPeadPortfolios:
         panel = _panel([{"id": i, "date": d} for i in range(1, 4) for d in (_JUN, _JUL)])
         out = assign_dhs_pead_portfolios(
             panel,
-            pl.DataFrame({"id": [1, 2, 3], "eom": [_JUN] * 3, "abr": [0.1, 0.2, 0.3]}),
+            pl.DataFrame({"id": [1, 2, 3], "date": [_JUL] * 3, "abr": [0.1, 0.2, 0.3]}),
             _size_medians([(US_EXCNTRY, _JUL, 10.0)]),
             min_stocks_bp=3,
         )

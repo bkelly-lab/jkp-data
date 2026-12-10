@@ -3,7 +3,7 @@ Unit tests for HXZ q-factor builder helpers in aux_functions.py.
 
 One test class per build step: compute_hxz_us_quarterly_roe, _hxz_us_class_fill,
 compute_hxz_annual_characteristics, compute_hxz_roe_by_month, build_hxz_panel,
-the portfolio assignments (build_hxz_june_assignments, build_hxz_roe_assignments
+the portfolio assignments (assign_hxz_june_portfolios, assign_hxz_roe_portfolios
 and build_hxz_return_data, together) and compute_hxz_factor_returns.
 
 Does NOT call gen_hxz_data (covered by golden test) and does NOT require
@@ -20,20 +20,21 @@ import pytest
 
 from jkp.data.aux_functions import (
     _hxz_us_class_fill,
-    announcement_dates,
-    build_hxz_june_assignments,
+    assign_hxz_june_portfolios,
+    assign_hxz_roe_portfolios,
+    build_announcement_dates,
     build_hxz_panel,
     build_hxz_return_data,
-    build_hxz_roe_assignments,
     compute_hxz_annual_characteristics,
     compute_hxz_factor_returns,
     compute_hxz_roe_by_month,
     compute_hxz_us_quarterly_roe,
+    load_hxz_security_months,
     one_row_per_date,
 )
 from jkp.data.config import (
     FACTOR_MIN_STOCKS_BP,
-    HXZ_ROW_ROE_QTR_SCALE,
+    QTR_TO_ANNUAL_SCALE,
     US_EXCNTRY,
 )
 from tests.golden.generate_synthetic_wrds import write_empty_ibes_inputs
@@ -80,10 +81,11 @@ def _write_acc(path, rows, ni: str = "ni_x"):
     )
 
 
-def _firms(rows: list[tuple[int, int, int]]) -> pl.DataFrame:
-    """[id, port_year, firm] rows: each class's permco in each period."""
-    schema = {"id": pl.Int64, "port_year": pl.Int64, "firm": pl.Int64}
-    return pl.DataFrame(rows, schema=schema, orient="row")
+def _firms(rows: list[tuple]) -> pl.DataFrame:
+    """[id, port_year, firm, me] rows: each class's permco and ME in each period
+    (ME null when a row gives only three values)."""
+    schema = {"id": pl.Int64, "port_year": pl.Int64, "firm": pl.Int64, "me": pl.Float64}
+    return pl.DataFrame([(*r, None)[:4] for r in rows], schema=schema, orient="row")
 
 
 _JAN, _FEB, _APR = date(2020, 1, 31), date(2020, 2, 29), date(2020, 4, 30)
@@ -150,6 +152,7 @@ def _write_msf(test_paths, rows: list[tuple[str, int, str | None, int, int | Non
                 gvkey=pl.lit(gvkey, dtype=pl.Utf8),
                 source_crsp=pl.lit(src, dtype=pl.Int64),
                 permco=pl.lit(permco, dtype=pl.Int64),
+                me=pl.lit(1.0),
             )
         )
     pl.concat(frames).write_parquet(test_paths.interim_dir / "world_msf.parquet")
@@ -281,7 +284,10 @@ class TestComputeHxzUsQuarterlyRoe:
             test_paths.interim_dir / "acc_std_qtr.parquet"
         )
         write_empty_ibes_inputs(test_paths.raw_tables_dir)
-        announcement_dates(test_paths)
+        pl.DataFrame(schema={"gvkey": pl.Utf8, "eom": pl.Date}).write_parquet(
+            test_paths.interim_dir / "world_msf.parquet"
+        )
+        build_announcement_dates(test_paths)
 
     def test_dedup_screens_and_sort(self, test_paths):
         self._write(
@@ -393,12 +399,12 @@ class TestComputeHxzUsQuarterlyRoe:
 
 class TestHxzUsClassFill:
     """_hxz_us_class_fill: a US share class without its own record takes its
-    permco's (the permco's smallest permno with one), in the periods the class
-    has a row."""
+    permco's (the class with the largest ME that has one; the smallest permno on
+    equal or missing ME), in the periods the class has a row."""
 
     @staticmethod
     def _fill(
-        firms: list[tuple[int, int, int]],
+        firms: list[tuple],
         records: list[tuple[int, int, float, float]],
     ) -> list[tuple]:
         annual = pl.DataFrame(
@@ -415,6 +421,12 @@ class TestHxzUsClassFill:
         firms = [(1, 2020, 1), (1, 2021, 1), (2, 2021, 1)]
         out = self._fill(firms, [(1, 2020, 0.1, 5.0), (1, 2021, 0.2, 6.0)])
         assert out == [(1, 2020, 0.1, 5.0), (1, 2021, 0.2, 6.0), (2, 2021, 0.2, 6.0)]
+
+    def test_source_is_the_largest_class(self):
+        # 31 and 32 both linked, 32 larger: 33 takes 32's record
+        firms = [(31, 2020, 30, 10.0), (32, 2020, 30, 50.0), (33, 2020, 30, 1.0)]
+        out = self._fill(firms, [(31, 2020, 0.1, 5.0), (32, 2020, 0.4, 7.0)])
+        assert out[-1] == (33, 2020, 0.4, 7.0)
 
     def test_class_with_own_record_keeps_it(self):
         # 20 and 21 both linked in 2020 and keep their own records; 22 takes the
@@ -438,7 +450,7 @@ class TestComputeHxzAnnualCharacteristics:
         """Fiscal year y-1 applies to port_year y through the June-y gvkey; the
         class 31 without one takes its permco's record."""
         _write_characteristic_inputs(test_paths)
-        out = compute_hxz_annual_characteristics(test_paths)
+        out = compute_hxz_annual_characteristics(test_paths, load_hxz_security_months(test_paths))
         assert out.columns == ["id", "port_year", "inv", "be_a"]
         assert out.rows() == [
             (10, 2018, None, 1.0),
@@ -463,7 +475,7 @@ class TestComputeHxzAnnualCharacteristics:
                 "rdq": [date(2019, 8, 5)],
             }
         ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
-        out = compute_hxz_annual_characteristics(test_paths)
+        out = compute_hxz_annual_characteristics(test_paths, load_hxz_security_months(test_paths))
         assert out.select("id", "port_year").rows() == [
             (10, 2018),
             (10, 2020),
@@ -485,7 +497,7 @@ class TestComputeHxzAnnualCharacteristics:
             [("g30", d, 1.0, 0.0) for d in (d99, d00, d01)],
             [("g30", d00, 0.5), ("g30", d01, 1.0)],
         )
-        out = compute_hxz_annual_characteristics(test_paths)
+        out = compute_hxz_annual_characteristics(test_paths, load_hxz_security_months(test_paths))
         assert out.filter(pl.col("id") == 30).select("port_year", "inv").rows() == [
             (2000, None),
             (2001, None),
@@ -509,7 +521,7 @@ class TestComputeHxzAnnualCharacteristics:
             [("g30", d, 1.0, 0.0) for d in (d99, d00, d01)],
             [("g30", d00, 0.5), ("g30", d01, 1.0)],
         )
-        out = compute_hxz_annual_characteristics(test_paths)
+        out = compute_hxz_annual_characteristics(test_paths, load_hxz_security_months(test_paths))
         assert out.filter(pl.col("id") == 30).select("port_year", "inv").rows() == [
             (2000, None),
             (2001, 0.5),
@@ -533,7 +545,9 @@ class TestComputeHxzRoeByMonth:
                 "rdq": [date(2019, 3, 15), date(2019, 4, 2)],
             }
         ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
-        roe = compute_hxz_roe_by_month(test_paths, us_quarters)
+        roe = compute_hxz_roe_by_month(
+            test_paths, us_quarters, load_hxz_security_months(test_paths)
+        )
         assert roe.columns == ["id", "eom", "roe"]
 
         def at(i: int, y: int, m: int) -> list[float]:
@@ -580,7 +594,9 @@ class TestComputeHxzRoeByMonth:
         pl.DataFrame(
             schema={"source": pl.Utf8, "gvkey": pl.Utf8, "datadate": pl.Date, "rdq": pl.Date}
         ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
-        roe = compute_hxz_roe_by_month(test_paths, us_quarters).filter(pl.col("id") == 200001)
+        roe = compute_hxz_roe_by_month(
+            test_paths, us_quarters, load_hxz_security_months(test_paths)
+        ).filter(pl.col("id") == 200001)
         assert roe["eom"].to_list() == [date(2019, 11, 30), date(2019, 12, 31), date(2020, 1, 31)]
 
     def test_row_roe_held_until_stale(self, test_paths):
@@ -610,7 +626,9 @@ class TestComputeHxzRoeByMonth:
             schema={"gvkey": pl.Utf8, "datadate": pl.Date, "rdq": pl.Date, "roe": pl.Float64}
         )
 
-        roe = compute_hxz_roe_by_month(test_paths, us_quarters)
+        roe = compute_hxz_roe_by_month(
+            test_paths, us_quarters, load_hxz_security_months(test_paths)
+        )
 
         def span(i: int) -> tuple[date, date]:
             months = roe.filter(pl.col("id") == i)["eom"]
@@ -619,6 +637,33 @@ class TestComputeHxzRoeByMonth:
         assert span(11) == (date(2019, 3, 31), date(2020, 3, 31))
         assert span(13) == (date(2019, 4, 30), date(2020, 3, 31))
         assert span(12) == span(13)
+
+    def test_row_report_without_roe_keeps_the_previous(self, test_paths):
+        """g14's 2019 Roe is 0.2 / 1.0; its 2020 report divides by 2019's book equity
+        of -1.0, so it has no Roe. The 2020
+        report, announced in February 2021, is not a report: the 2019 Roe stays in
+        force to March 2021, 15 months after its fiscal year-end."""
+        lo, hi = date(2018, 12, 1), date(2021, 12, 1)
+        _write_msf(test_paths, [("GBR", 14, "g14", 0, None, lo, hi)])
+        d18, d19, d20 = date(2018, 12, 31), date(2019, 12, 31), date(2020, 12, 31)
+        _write_accounting(
+            test_paths,
+            [("g14", d18, 1.0, 0.0), ("g14", d19, -1.0, 0.2), ("g14", d20, 1.0, 0.3)],
+            [],
+        )
+        pl.DataFrame(
+            {"source": ["ibes"], "gvkey": ["g14"], "datadate": [d20], "rdq": [date(2021, 2, 10)]}
+        ).write_parquet(test_paths.interim_dir / "announcement_dates.parquet")
+        us_quarters = pl.DataFrame(
+            schema={"gvkey": pl.Utf8, "datadate": pl.Date, "rdq": pl.Date, "roe": pl.Float64}
+        )
+        roe = compute_hxz_roe_by_month(
+            test_paths, us_quarters, load_hxz_security_months(test_paths)
+        )
+        assert roe.filter(pl.col("eom") == date(2021, 3, 31))["roe"].to_list() == [
+            pytest.approx(0.2)
+        ]
+        assert roe.filter(pl.col("eom") == date(2021, 4, 30)).is_empty()
 
     @staticmethod
     def _row_roe_at_fallback_start(
@@ -647,7 +692,9 @@ class TestComputeHxzRoeByMonth:
         us_quarters = pl.DataFrame(
             schema={"gvkey": pl.Utf8, "datadate": pl.Date, "rdq": pl.Date, "roe": pl.Float64}
         )
-        roe = compute_hxz_roe_by_month(test_paths, us_quarters)
+        roe = compute_hxz_roe_by_month(
+            test_paths, us_quarters, load_hxz_security_months(test_paths)
+        )
         return [
             roe.filter(
                 (pl.col("id") == gvkeys.index(g))
@@ -701,7 +748,7 @@ class TestComputeHxzRoeByMonth:
         """g70 files in Compustat Global (annual Roe 20/100 from Apr 2020, no
         announcement date). Its GBR listing (70) takes it; its US line (71) has a US
         quarter in force Mar-Jul 2020 and keeps it, then, with no US Roe, takes the
-        Global Roe divided by HXZ_ROW_ROE_QTR_SCALE. A CRSP US line (72) never falls
+        Global Roe divided by QTR_TO_ANNUAL_SCALE. A CRSP US line (72) never falls
         back."""
         _write_msf(
             test_paths,
@@ -727,14 +774,16 @@ class TestComputeHxzRoeByMonth:
                 "roe": [0.03],
             }
         )
-        roe = compute_hxz_roe_by_month(test_paths, us_quarters)
+        roe = compute_hxz_roe_by_month(
+            test_paths, us_quarters, load_hxz_security_months(test_paths)
+        )
 
         def at(i, d):
             return roe.filter((pl.col("id") == i) & (pl.col("eom") == d))["roe"].to_list()
 
         assert at(70, date(2020, 4, 30)) == [pytest.approx(0.2)]
         assert at(71, date(2020, 4, 30)) == [pytest.approx(0.03)]
-        assert at(71, date(2020, 8, 31)) == [pytest.approx(0.2 / HXZ_ROW_ROE_QTR_SCALE)]
+        assert at(71, date(2020, 8, 31)) == [pytest.approx(0.2 / QTR_TO_ANNUAL_SCALE)]
         assert at(71, date(2020, 2, 29)) == []
         assert at(72, date(2020, 4, 30)) == [pytest.approx(0.03)]
         assert at(72, date(2020, 8, 31)) == []
@@ -778,7 +827,9 @@ class TestComputeHxzRoeByMonth:
             schema={"gvkey": pl.Utf8, "datadate": pl.Date, "rdq": pl.Date, "roe": pl.Float64}
         )
 
-        roe = compute_hxz_roe_by_month(test_paths, us_quarters)
+        roe = compute_hxz_roe_by_month(
+            test_paths, us_quarters, load_hxz_security_months(test_paths)
+        )
 
         def by_month(i: int) -> dict[date, float]:
             return dict(roe.filter(pl.col("id") == i).select("eom", "roe").iter_rows())
@@ -954,13 +1005,13 @@ def _assign_hxz(
     )
     return build_hxz_return_data(
         panel,
-        build_hxz_june_assignments(panel, annual, min_stocks_bp),
-        build_hxz_roe_assignments(panel, roe, min_stocks_bp),
+        assign_hxz_june_portfolios(panel, annual, min_stocks_bp),
+        assign_hxz_roe_portfolios(panel, roe, min_stocks_bp),
     )
 
 
 class TestAssignHxzPortfolios:
-    """build_hxz_june_assignments and build_hxz_roe_assignments, attached to the
+    """assign_hxz_june_portfolios and assign_hxz_roe_portfolios, attached to the
     monthly panel by build_hxz_return_data: June size and I/A sorts from the annual table,
     monthly Roe sorts from the Roe table, both attached to the monthly panel; then
     the sorts themselves on one June date: size 1 at or below the size median, else
@@ -979,6 +1030,7 @@ class TestAssignHxzPortfolios:
                 "me": [100.0] * n,
                 "me_lag1": [90.0] * n,
                 "is_fin": [is_fin] * n,
+                "fin_lag1": [is_fin] * n,
                 "bp_pool": [True] * n,
                 "pool_lag1": [True] * n,
                 "size_pool_any_be": [True] * n,
@@ -1026,15 +1078,27 @@ class TestAssignHxzPortfolios:
             "inv": 0.1,
             "roe": 0.1,
             "is_fin": False,
+            "fin_lag1": None,
             "bp_pool": True,
             "pool_lag1": None,
         }
         df = pl.DataFrame([{**base, **r} for r in rows]).with_columns(
             pl.col("me", "be_a", "inv", "roe").cast(pl.Float64),
             pool_lag1=pl.coalesce(pl.col("pool_lag1").cast(pl.Boolean), "bp_pool"),
+            fin_lag1=pl.coalesce(pl.col("fin_lag1").cast(pl.Boolean), "is_fin"),
             size_pool_any_be=pl.col("excntry") == US_EXCNTRY,
         )
-        cols = ["excntry", "id", "date", "me", "is_fin", "bp_pool", "pool_lag1", "size_pool_any_be"]
+        cols = [
+            "excntry",
+            "id",
+            "date",
+            "me",
+            "is_fin",
+            "fin_lag1",
+            "bp_pool",
+            "pool_lag1",
+            "size_pool_any_be",
+        ]
         panel = pl.concat(
             df.with_columns(date=pl.lit(d)).select(cols)
             for d in (date(2020, 6, 30), date(2020, 7, 31))
@@ -1095,6 +1159,17 @@ class TestAssignHxzPortfolios:
         rows += [{"id": 11, "roe": -5.0, "is_fin": True}, {"id": 12, "roe": None}]
         out = self._sort_july(rows)
         assert out["roeport"].to_list() == [1, 1, 1, 2, 2, 2, 2, 3, 3, 3, None, None]
+
+    def test_roe_sort_reads_financial_at_formation(self):
+        """The Roe sort is formed at the end of the previous month: a stock financial
+        only now (id 11) is sorted; one financial only then (id 12) is not."""
+        rows = [{"id": i, "roe": i / 10} for i in range(1, 11)]
+        rows += [
+            {"id": 11, "roe": 5.0, "is_fin": True, "fin_lag1": False},
+            {"id": 12, "roe": 5.0, "fin_lag1": True},
+        ]
+        out = self._sort_july(rows)
+        assert out["roeport"].to_list()[10:] == [3, None]
 
     def test_outside_pool_sorted_on_pool_breakpoints(self):
         """Non-pool stocks (roe -1 and 5) don't move the breakpoints but are sorted."""
