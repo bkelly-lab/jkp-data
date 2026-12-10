@@ -16,7 +16,11 @@ from pathlib import Path
 
 import pytest
 
-from jkp.data.aux_functions import announcement_return, build_announcement_dates, gen_dhs_data
+from jkp.data.aux_functions import (
+    build_announcement_dates,
+    compute_announcement_returns,
+    gen_dhs_data,
+)
 from jkp.data.paths import DataPaths
 from tests.golden._golden_helpers import regen_or_compare, stage_synthetic_slices
 
@@ -34,7 +38,7 @@ def test_gen_dhs_data_golden(
 ) -> None:
     stage_synthetic_slices(test_paths, synthetic_wrds_dir)
     build_announcement_dates(test_paths)
-    announcement_return(test_paths)
+    compute_announcement_returns(test_paths)
     gen_dhs_data(test_paths, *(test_paths.interim_dir / name for name in OUTPUTS))
 
     regen = request.config.getoption("--regen-golden")

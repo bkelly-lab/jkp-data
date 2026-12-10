@@ -45,7 +45,7 @@ factor of the authors' three-factor model.
 One code path serves every country. The functions appear in build order in
 aux_functions.py:
 
-1. `announcement_dates` and `announcement_return`, pipeline steps run from
+1. `build_announcement_dates` and `compute_announcement_returns`, pipeline steps run from
    main.py before `gen_dhs_data`, write `interim/announcement_return.parquet`,
    which holds JKP's `abr` characteristic. The HXZ q-factors
    (documentation/hxz_factors.md) use the same announcement dates.

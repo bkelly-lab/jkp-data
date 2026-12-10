@@ -11636,8 +11636,30 @@ def _abr_calendar(paths: DataPaths) -> pl.LazyFrame:
     )
 
 
+def load_announcement_dates(paths: DataPaths) -> pl.LazyFrame:
+    """
+    Description:
+        The announcement dates (build_announcement_dates) that count as dates: after
+        the month-end of their period (datadate) and in or before the month
+        ANNOUNCEMENT_MAX_LAG_MONTHS after it. Later dates are mostly recorded late,
+        so a period with only such dates counts as having no date.
+    Steps:
+        1) announcement_dates rows with rdq in that window.
+    Output:
+        Lazy announcement_dates rows, same columns.
+    """
+    period_end = pl.col("datadate").dt.month_end()
+    return pl.scan_parquet(paths.interim_dir / "announcement_dates.parquet").filter(
+        (pl.col("rdq") > period_end)
+        & (
+            pl.col("rdq").dt.month_end()
+            <= period_end.dt.offset_by(f"{ANNOUNCEMENT_MAX_LAG_MONTHS}mo").dt.month_end()
+        )
+    )
+
+
 @measure_time
-def announcement_return(paths: DataPaths) -> None:
+def compute_announcement_returns(paths: DataPaths) -> None:
     """
     Description:
         Earnings announcement return (abr) of each security-month: the security's return
@@ -11700,20 +11722,7 @@ def announcement_return(paths: DataPaths) -> None:
         .unique(["gvkey", "period_end"])
     )
     announcements = (
-        pl.scan_parquet(interim / "announcement_dates.parquet")
-        # a date in or before the period's month, or more than
-        # ANNOUNCEMENT_MAX_LAG_MONTHS after it, counts as no date, as in
-        # _report_announcements
-        .filter(
-            (pl.col("rdq") > pl.col("datadate").dt.month_end())
-            & (
-                pl.col("rdq").dt.month_end()
-                <= pl.col("datadate")
-                .dt.month_end()
-                .dt.offset_by(f"{ANNOUNCEMENT_MAX_LAG_MONTHS}mo")
-                .dt.month_end()
-            )
-        )
+        load_announcement_dates(paths)
         .select(
             "source",
             "gvkey",
@@ -11861,29 +11870,18 @@ def announcement_return(paths: DataPaths) -> None:
 def _report_announcements(paths: DataPaths) -> pl.LazyFrame:
     """
     Description:
-        When each annual or interim report was first announced, from
-        announcement_dates: the earliest date, from any source or periodicity, for
-        the gvkey's period ending in the fiscal year-end month, after that month-end
-        and at most ANNOUNCEMENT_MAX_LAG_MONTHS after it. Later dates are mostly
-        recorded late, so a report with only such dates counts as having no date.
+        When each annual or interim report was first announced: the earliest date
+        that counts (load_announcement_dates), from any source or periodicity, for
+        the gvkey's period ending in the fiscal year-end month.
     Steps:
-        1) announcement_dates rows with rdq after the period's month-end and in or
-           before the month ANNOUNCEMENT_MAX_LAG_MONTHS after it.
+        1) load_announcement_dates.
         2) Per (gvkey, fiscal year-end month) the earliest rdq, as its month-end.
     Output:
         Lazy [gvkey, fye, announced]; fye and announced are month-ends.
     """
-    fye = pl.col("datadate").dt.month_end()
     return (
-        pl.scan_parquet(paths.interim_dir / "announcement_dates.parquet")
-        .filter(
-            (pl.col("rdq") > fye)
-            & (
-                pl.col("rdq").dt.month_end()
-                <= fye.dt.offset_by(f"{ANNOUNCEMENT_MAX_LAG_MONTHS}mo").dt.month_end()
-            )
-        )
-        .group_by("gvkey", fye=fye)
+        load_announcement_dates(paths)
+        .group_by("gvkey", fye=pl.col("datadate").dt.month_end())
         .agg(announced=pl.col("rdq").dt.month_end().min())
     )
 
@@ -13150,7 +13148,7 @@ def assign_dhs_pead_portfolios(
         announcement return (L, M, H), formed each month. A stock-month is sorted
         when the stock was not financial at the end of the previous month
         (is_fin_lag1; the authors screen the holding month), has an abr at the end
-        of the previous month (announcement_return) and ME then (me_lag1).
+        of the previous month (compute_announcement_returns) and ME then (me_lag1).
         Breakpoints per (excntry, date) over the previous month's rows of the
         stocks in the breakpoint pool, not financial and with ME and an abr then,
         when the sort is formed (the authors take the stocks of the pool in the holding
