@@ -13246,8 +13246,8 @@ def gen_dhs_data(
         authors and which are our implementation choices, are in
         documentation/dhs_factors.md. first_year (DHS_FIRST_YEAR) starts the data
         in that year; the default precedes the data, 1966 reproduces the authors'.
-        Reads interim/announcement_return.parquet, so announcement_return must run
-        first (main.py does).
+        Reads interim/announcement_return.parquet, so compute_announcement_returns
+        must run first (main.py does).
     Steps:
         1) Panel: the monthly stock panel (build_dhs_panel).
         2) Signals: NS and IR (compute_dhs_issuance_characteristics); the
