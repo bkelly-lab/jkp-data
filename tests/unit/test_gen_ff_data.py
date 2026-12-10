@@ -482,10 +482,9 @@ class TestFFBreakpoints:
         not; me <= 0 and stocks outside the pool stay out."""
         june = self._june_size_pool()
         strict = af.country_breakpoints(
-            june,
+            june.filter(pl.col("bp_pool") & ff_sort_definitions()["bm"][2]),
             [("me", 0.50, "sizemedn")],
             group_keys=["excntry", "date"],
-            pool=pl.col("bp_pool") & ff_sort_definitions()["bm"][2],
             min_stocks=1,
         )
         wide = _ff_breakpoints(june, ["bm"], 1)

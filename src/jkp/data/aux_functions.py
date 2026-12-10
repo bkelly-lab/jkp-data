@@ -7306,27 +7306,26 @@ def country_breakpoints(
     specs: list[tuple[str, float, str]],
     *,
     group_keys: list[str],
-    pool: pl.Expr,
-    min_stocks: int,
+    min_stocks: int | None = None,
 ) -> pl.DataFrame | pl.LazyFrame:
     """
     Description:
-        Per-`group_keys` QUANTILE_DISC breakpoints over the rows selected by `pool`;
-        specs = [(col, quantile, alias)]. Groups with fewer than `min_stocks` pool
-        stocks are dropped.
+        Per-`group_keys` QUANTILE_DISC breakpoints over every row of df: the caller
+        keeps only its breakpoint pool. specs = [(col, quantile, alias)]. When
+        min_stocks is given, groups with fewer rows are dropped.
     Steps:
-        1) Keep the pool rows and the columns the specs read.
-        2) One Polars SQL aggregation per group, with HAVING COUNT(*) >= min_stocks.
+        1) Keep the group keys and the columns the specs read.
+        2) One Polars SQL aggregation per group, with HAVING COUNT(*) >= min_stocks
+           when min_stocks is given.
     Output:
         [*group_keys, <alias> ...], one row per group, eager or lazy as df.
     """
     breaks_sql = ", ".join(f"QUANTILE_DISC({c}, {q}) AS {a}" for c, q, a in specs)
     cols = list(dict.fromkeys(c for c, _, _ in specs))
     gk = ", ".join(group_keys)
-    return (
-        df.filter(pool)
-        .select(*group_keys, *cols)
-        .sql(f"SELECT {gk}, {breaks_sql} FROM self GROUP BY {gk} HAVING COUNT(*) >= {min_stocks}")
+    having = "" if min_stocks is None else f" HAVING COUNT(*) >= {min_stocks}"
+    return df.select(*group_keys, *cols).sql(
+        f"SELECT {gk}, {breaks_sql} FROM self GROUP BY {gk}{having}"
     )
 
 
@@ -7358,10 +7357,9 @@ def sort_ff_style(char, min_stocks_bp, min_stocks_pf, date_col, data, sf):
         .otherwise(pl.lit("low"))
     ).alias("char_pf")
     bp_stocks = country_breakpoints(
-        data,
+        data.filter(c1),
         [(f"{char}_l", 0.3, "bp_p30"), (f"{char}_l", 0.7, "bp_p70")],
         group_keys=["excntry_l", "eom"],
-        pool=c1,
         min_stocks=min_stocks_bp,
     )
     data = (
@@ -10769,14 +10767,14 @@ def size_breakpoints(frame: pl.DataFrame, size_pool: pl.Expr, min_stocks_bp: int
         its breakpoint pool, bp_pool) with ME > 0, with min_stocks_bp stocks in
         every country.
     Steps:
-        1) One country_breakpoints call over the pool.
+        1) One country_breakpoints call over the pool rows.
     Output:
         [excntry, date, sizemedn], one row per country-date with enough stocks.
     """
     keys = ["excntry", "date"]
     spec = [("me", 0.50, "sizemedn")]
-    pool = size_pool & (pl.col("me") > 0)
-    return country_breakpoints(frame, spec, group_keys=keys, pool=pool, min_stocks=min_stocks_bp)
+    pool = frame.filter(size_pool & (pl.col("me") > 0))
+    return country_breakpoints(pool, spec, group_keys=keys, min_stocks=min_stocks_bp)
 
 
 def compute_breakpoints(
@@ -10804,10 +10802,9 @@ def compute_breakpoints(
     out = size_breakpoints(frame, size_pool, min_stocks_bp)
     for sort, (signal, eligible) in sorts.items():
         bps = country_breakpoints(
-            frame,
+            frame.filter(pl.col("bp_pool") & eligible),
             [(signal, FACTOR_BP_LO_Q, f"{sort}_lo"), (signal, FACTOR_BP_HI_Q, f"{sort}_hi")],
             group_keys=keys,
-            pool=pl.col("bp_pool") & eligible,
             min_stocks=min_stocks_bp,
         )
         out = out.join(bps, on=keys, how="left")
