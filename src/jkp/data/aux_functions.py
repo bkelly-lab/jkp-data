@@ -11466,15 +11466,15 @@ def gen_ff_data(
            (assign_ff_momentum_portfolios); then the held rows
            (build_ff_return_data), each holding's exit month
            (compute_ff_june_exits) and the factor returns.
-        2) Daily: the monthly holdings on each trading day (build_daily_return_data)
-           and momentum sorts on the daily data, then the factor returns with the
+        2) Daily: momentum sorts on the daily data, the monthly holdings on each
+           trading day (build_daily_return_data), then the factor returns with the
            same June sorts and exits.
     Output:
         - <monthly_factors_path> [excntry, eom, smb_ff3, smb_ff5, hml_ff, rmw_ff, cma_ff, umd_ff]
         - <daily_factors_path> [excntry, date, smb_ff3, smb_ff5, hml_ff, rmw_ff, cma_ff, umd_ff]
     """
     # 1) Monthly: June sorts, exits, momentum, factor returns. Each frame is dropped
-    # once used, so the daily build runs with only the June sorts and exits.
+    # once used, so the daily build runs with only the June sorts, exits and holdings.
     monthly_panel = build_ff_firm_panel(paths, "monthly")
     annual_characteristics = compute_ff_annual_characteristics(paths, monthly_panel)
     june_assignments = assign_ff_june_portfolios(
@@ -11495,17 +11495,17 @@ def gen_ff_data(
         FACTOR_MIN_STOCKS_PF,
     ).rename({"date": "eom"}).write_parquet(monthly_factors_path)
     del monthly_momentum_assignments
+
+    # 2) Daily: momentum and factor returns, with the June sorts, exits and holdings.
+    daily_momentum_assignments = assign_ff_momentum_portfolios(
+        build_ff_firm_panel(paths, "daily"), "daily", FACTOR_MIN_STOCKS_BP
+    )
     daily_return_data = build_daily_return_data(
         paths,
         monthly_return_data,
         pl.col("w_month") * (1.0 + pl.col("ret")).cum_prod().shift(1).fill_null(1.0),
     )
     del monthly_return_data
-
-    # 2) Daily: momentum and factor returns, with the June sorts, exits and holdings.
-    daily_momentum_assignments = assign_ff_momentum_portfolios(
-        build_ff_firm_panel(paths, "daily"), "daily", FACTOR_MIN_STOCKS_BP
-    )
     compute_ff_factor_returns(
         daily_return_data,
         june_assignments,
