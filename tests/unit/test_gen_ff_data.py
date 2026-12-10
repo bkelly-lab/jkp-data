@@ -346,7 +346,8 @@ def _ff_breakpoints(frame: pl.DataFrame, sorts: list[str], min_stocks_bp: int) -
     """compute_breakpoints with the named FF sorts and FF's size pool, the breakpoint pool."""
     definitions = ff_sort_definitions()
     return compute_breakpoints(
-        frame.with_columns(size_pool=pl.col("bp_pool")),
+        frame,
+        pl.col("bp_pool"),
         {s: (definitions[s][0], definitions[s][2]) for s in sorts},
         min_stocks_bp,
     )
@@ -531,7 +532,7 @@ class TestSizeBreakpoints:
             schema={"excntry": pl.Utf8, "me": pl.Float64, "size_pool": pl.Boolean},
             orient="row",
         ).with_columns(date=pl.lit(date(2020, 6, 30)))
-        out = size_breakpoints(frame, min_stocks_bp)
+        out = size_breakpoints(frame, pl.col("size_pool"), min_stocks_bp)
         return dict(zip(out["excntry"], out["sizemedn"], strict=True))
 
     def test_pool_with_positive_me(self):
