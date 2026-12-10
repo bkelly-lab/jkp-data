@@ -46,6 +46,8 @@ from .config import (
     DFF_BE_FIRST_YEAR,
     DOWNLOAD_SPLIT_FIRST_YEAR,
     END_DATE,
+    FACTOR_BP_HI_Q,
+    FACTOR_BP_LO_Q,
     FACTOR_MIN_STOCKS_BP,
     FACTOR_MIN_STOCKS_PF,
     FF_CCM_BACKDATE_FROM,
@@ -9999,6 +10001,22 @@ def year_month(date: str = "date") -> pl.Expr:
     return (pl.col(date).dt.year() * 12 + pl.col(date).dt.month()).cast(pl.Int64)
 
 
+def previous_month_value(col: str | pl.Expr, by: str | list[str], date: str = "date") -> pl.Expr:
+    """
+    Description:
+        The value of `col` on the previous row in `by`, when that row is in the
+        previous calendar month; null otherwise.
+    Steps:
+        1) In date order within `by`: the previous row's value where its month index
+           (year_month) is one less than the row's.
+    Output:
+        An expression of col's dtype.
+    """
+    value = pl.col(col) if isinstance(col, str) else col
+    previous = year_month(date) - year_month(date).shift(1).over(by, order_by=date) == 1
+    return pl.when(previous).then(value.shift(1).over(by, order_by=date))
+
+
 def _add_ff_contiguous(
     lf: pl.LazyFrame, freq: Literal["monthly", "daily"], by: list[str]
 ) -> pl.LazyFrame:
@@ -10048,8 +10066,7 @@ def in_sample_at_period_start_or_end(
     listed = listed.fill_null(False)
     if freq == "daily":
         return listed
-    prev_month = year_month() - year_month().shift(1).over(by, order_by="date") == 1
-    return listed | (listed.shift(1).over(by, order_by="date") & prev_month).fill_null(False)
+    return listed | previous_month_value(listed, by).fill_null(False)
 
 
 def _add_ff_us_bp_screen(raw: pl.LazyFrame, paths: DataPaths) -> pl.LazyFrame:
@@ -10124,20 +10141,20 @@ def load_factor_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) ->
         Returns are JKP's: in the US, CIZ's return plus CRSP's delisting return, and
         -30% where a bad delisting has none (prepare_crsp_sf).
     Steps:
-        1) World rows from CRSP (is_us) or outside the US, in the sample (US: common;
+        1) World rows from CRSP or outside the US, in the sample (US: common;
            elsewhere: common, main observation and main exchange), each flag the
            row's or, monthly, the previous month's (in_sample_at_period_start_or_end);
            outside the US also the primary security.
         2) w_cls on the US rows; raw CIZ rows with usincflg Y joined on, and US rows
            kept when they have one and are on N, A or Q (the row's or, monthly, the
            previous month's).
-        3) Each rule column set per row from is_us; id = permco in the US.
+        3) Each rule column set per row by whether it is a CRSP row; id = permco in the US.
     Output:
         Lazy [excntry, id, sec, date, ret, me, me_company, prc, ret_lag_dif, w_cls,
         bp_pool, bp_screen, last_day_prc], one row per US class or other security.
     """
     monthly = freq == "monthly"
-    is_us = pl.col("source_crsp") == 1
+    crsp = pl.col("source_crsp") == 1
     permno = pl.col("permno").cast(pl.Int64)
     if monthly:
         world = pl.scan_parquet(paths.interim_dir / "world_msf.parquet").with_columns(
@@ -10177,16 +10194,16 @@ def load_factor_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) ->
             last_day_prc=pl.lit(True),
         )
     main_sample = (pl.col("common") == 1) & (pl.col("obs_main") == 1) & (pl.col("exch_main") == 1)
-    listed = pl.when(is_us).then(pl.col("common") == 1).otherwise(main_sample)
+    listed = pl.when(crsp).then(pl.col("common") == 1).otherwise(main_sample)
     return (
         world.with_columns(pl.col("id").cast(pl.Int64))
-        .filter(is_us | (pl.col("excntry") != US_EXCNTRY))
+        .filter(crsp | (pl.col("excntry") != US_EXCNTRY))
         .filter(in_sample_at_period_start_or_end(listed, freq, "id"))
-        .filter(is_us | (pl.col("primary_sec") == 1))
+        .filter(crsp | (pl.col("primary_sec") == 1))
         .sort("id", "date")
         .pipe(_add_ff_contiguous, freq, ["id"])
         .with_columns(
-            w_cls=pl.when(is_us & pl.col("contiguous")).then(
+            w_cls=pl.when(crsp & pl.col("contiguous")).then(
                 pl.col("me").shift(1).over("id", order_by="date")
             )
         )
@@ -10198,28 +10215,25 @@ def load_factor_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) ->
             right_on=["permno", "date"],
             how="left",
         )
-        .filter(~is_us | pl.col("in_raw").fill_null(False))
+        .filter(~crsp | pl.col("in_raw").fill_null(False))
         .filter(
             in_sample_at_period_start_or_end(
-                ~is_us | pl.col("primaryexch").is_in(["N", "A", "Q"]), freq, "id"
+                ~crsp | pl.col("primaryexch").is_in(["N", "A", "Q"]), freq, "id"
             )
         )
         .select(
             pl.col("excntry"),
-            pl.when(is_us)
-            .then(pl.col("permco").cast(pl.Int64))
-            .otherwise(pl.col("id"))
-            .alias("id"),
+            pl.when(crsp).then(pl.col("permco").cast(pl.Int64)).otherwise(pl.col("id")).alias("id"),
             pl.col("date", "ret", "me"),
-            pl.when(is_us).then(pl.col("me_company")).alias("me_company"),
+            pl.when(crsp).then(pl.col("me_company")).alias("me_company"),
             pl.col("prc", "ret_lag_dif", "w_cls"),
             pl.col("id").alias("sec"),
-            pl.when(is_us)
+            pl.when(crsp)
             .then(pl.col("primaryexch") == "N")
             .otherwise(pl.col("size_grp").is_in(["small", "large", "mega"]))
             .alias("bp_pool"),
-            pl.when(is_us).then(pl.col("bp_screen")).otherwise(True).alias("bp_screen"),
-            pl.when(is_us).then(pl.col("last_day_prc")).otherwise(True).alias("last_day_prc"),
+            pl.when(crsp).then(pl.col("bp_screen")).otherwise(True).alias("bp_screen"),
+            pl.when(crsp).then(pl.col("last_day_prc")).otherwise(True).alias("last_day_prc"),
         )
     )
 
@@ -10404,11 +10418,12 @@ def load_security_gvkeys(paths: DataPaths) -> pl.LazyFrame:
         1) world_msf, one row per security-month; gvkey null where the security has
            none that month; us = excntry USA; crsp = a CRSP row.
     Output:
-        Lazy [id, eom, gvkey, us, crsp].
+        Lazy [id, eom, excntry, gvkey, us, crsp].
     """
     return pl.scan_parquet(paths.interim_dir / "world_msf.parquet").select(
         pl.col("id").cast(pl.Int64),
         "eom",
+        "excntry",
         gvkey=pl.col("gvkey").cast(pl.Utf8),
         us=pl.col("excntry") == US_EXCNTRY,
         crsp=pl.col("source_crsp") == 1,
@@ -10638,10 +10653,10 @@ def compute_ff_annual_characteristics(paths: DataPaths, panel: pl.DataFrame) -> 
         Eager [id, port_year, be, op, inv, dec_me, dec_universe, beme].
     """
     acc_cols = ["be", "op", "inv"]
-    is_us = pl.col("source_crsp") == 1
+    crsp = pl.col("source_crsp") == 1
     world_msf = pl.scan_parquet(paths.interim_dir / "world_msf.parquet").with_columns(
         security=pl.col("id").cast(pl.Int64),
-        id=pl.when(is_us).then(pl.col("permco")).otherwise(pl.col("id")).cast(pl.Int64),
+        id=pl.when(crsp).then(pl.col("permco")).otherwise(pl.col("id")).cast(pl.Int64),
     )
     unit = world_msf.select("security", "id").drop_nulls().unique()
     june_me = world_msf.filter(pl.col("eom").dt.month() == 6).select(
@@ -10685,7 +10700,7 @@ def compute_ff_annual_characteristics(paths: DataPaths, panel: pl.DataFrame) -> 
         .group_by("id", port_year=pl.col("eom").dt.year() + 1)
         .agg(
             world_me=pl.coalesce(
-                pl.col("me_company").filter(is_us).max(),
+                pl.col("me_company").filter(crsp).max(),
                 pl.when(me.is_not_null().any()).then(me.sum()),
             )
         )
@@ -10784,7 +10799,7 @@ def compute_breakpoints(
     for sort, (signal, eligible) in sorts.items():
         bps = country_breakpoints(
             frame,
-            [(signal, 0.30, f"{sort}_lo"), (signal, 0.70, f"{sort}_hi")],
+            [(signal, FACTOR_BP_LO_Q, f"{sort}_lo"), (signal, FACTOR_BP_HI_Q, f"{sort}_hi")],
             group_keys=keys,
             pool=pl.col("bp_pool") & eligible,
             min_stocks=min_stocks_bp,
@@ -10848,7 +10863,7 @@ def assign_ff_portfolios(
 
 
 def assign_ff_june_portfolios(
-    monthly_panel: pl.DataFrame, annual_characteristics: pl.DataFrame
+    monthly_panel: pl.DataFrame, annual_characteristics: pl.DataFrame, min_stocks_bp: int
 ) -> pl.DataFrame:
     """
     Description:
@@ -10872,7 +10887,7 @@ def assign_ff_june_portfolios(
         .with_columns(size_pool=pl.col("bp_pool"))
     )
     sorts = {s: (ff_sort_definitions()[s][0], ff_sort_definitions()[s][2]) for s in FF_JUNE_SORTS}
-    june_breakpoints = compute_breakpoints(june_characteristics, sorts, FACTOR_MIN_STOCKS_BP)
+    june_breakpoints = compute_breakpoints(june_characteristics, sorts, min_stocks_bp)
     return assign_ff_portfolios(june_characteristics, june_breakpoints, FF_JUNE_SORTS)
 
 
@@ -11023,7 +11038,7 @@ def compute_ff_momentum_signal(
 
 
 def assign_ff_momentum_portfolios(
-    panel: pl.DataFrame, freq: Literal["monthly", "daily"]
+    panel: pl.DataFrame, freq: Literal["monthly", "daily"], min_stocks_bp: int
 ) -> pl.DataFrame:
     """
     Description:
@@ -11049,7 +11064,7 @@ def assign_ff_momentum_portfolios(
     )
     signal, _, eligible = ff_sort_definitions()["mom"]
     momentum_breakpoints = compute_breakpoints(
-        momentum_data, {"mom": (signal, eligible)}, FACTOR_MIN_STOCKS_BP
+        momentum_data, {"mom": (signal, eligible)}, min_stocks_bp
     )
     return assign_ff_portfolios(momentum_data, momentum_breakpoints, ["mom"])
 
@@ -11078,29 +11093,32 @@ def build_ff_return_data(paths: DataPaths) -> pl.DataFrame:
     Output:
         Eager [excntry, id, sec, date, ret, w].
     """
-    k = ["excntry", "id", "sec"]
-    yp = [*k, "period"]
+    holding = ["excntry", "id", "sec"]
+    holding_year = [*holding, "period"]
     return (
         load_factor_universe(paths, "monthly")
         .with_columns(
             ret=pl.when(pl.col("ret_lag_dif") <= _max_return_gap("monthly")).then(pl.col("ret"))
         )
-        .sort([*k, "date"])
-        .pipe(_add_ff_contiguous, "monthly", k)
+        .sort([*holding, "date"])
+        .pipe(_add_ff_contiguous, "monthly", holding)
         .with_columns(
             period=july_june_year(),
-            lag_me=pl.col("me").shift(1).over(k, order_by="date"),
+            me_lag1=pl.col("me").shift(1).over(holding, order_by="date"),
         )
         .with_columns(
-            me_base=pl.col("lag_me").first().over(yp, order_by="date"),
-            cum=(1.0 + pl.col("ret").fill_null(0.0)).cum_prod().over(yp, order_by="date"),
+            me_base=pl.col("me_lag1").first().over(holding_year, order_by="date"),
+            growth=(1.0 + pl.col("ret").fill_null(0.0))
+            .cum_prod()
+            .over(holding_year, order_by="date"),
         )
         .select(
-            *k,
+            *holding,
             "date",
             "ret",
-            w=pl.when(pl.col("contiguous") & (pl.col("lag_me") > 0)).then(
-                pl.col("me_base") * pl.col("cum").shift(1).over(yp, order_by="date").fill_null(1.0)
+            w=pl.when(pl.col("contiguous") & (pl.col("me_lag1") > 0)).then(
+                pl.col("me_base")
+                * pl.col("growth").shift(1).over(holding_year, order_by="date").fill_null(1.0)
             ),
         )
         .collect()
@@ -11152,7 +11170,7 @@ def build_daily_return_data(
     Output:
         Eager [excntry, id, sec, date, ret, w, *label_cols].
     """
-    k = ["excntry", "id", "sec"]
+    holding = ["excntry", "id", "sec"]
     month = pl.col("date").dt.month_end()
     days = pl.scan_parquet(paths.interim_dir / "market_returns_daily.parquet").select(
         "excntry", "date", eom=month
@@ -11160,7 +11178,7 @@ def build_daily_return_data(
     held = (
         monthly_return_data.lazy()
         .filter(pl.col("ret").is_not_null() & (pl.col("w") > 0))
-        .select(*k, *label_cols, eom="date", w_month="w")
+        .select(*holding, *label_cols, eom="date", w_month="w")
     )
     daily = (
         pl.scan_parquet(paths.interim_dir / "world_dsf.parquet")
@@ -11199,10 +11217,10 @@ def build_daily_return_data(
         .join(rets, on=["excntry", "sec", "date"], how="left")
         .with_columns(ret=pl.col("ret").fill_null(0.0))
         .select(
-            *k,
+            *holding,
             "date",
             "ret",
-            weight.over([*k, "eom"], order_by="date").alias("w"),
+            weight.over([*holding, "eom"], order_by="date").alias("w"),
             *label_cols,
         )
         .collect()
@@ -11227,21 +11245,25 @@ def compute_ff_june_exits(monthly_return_data: pl.DataFrame) -> pl.DataFrame:
     Output:
         Eager [excntry, id, sec, port_year, exit_eom].
     """
-    k = ["excntry", "id", "sec"]
+    holding = ["excntry", "id", "sec"]
     missed = ~pl.col("contiguous").fill_null(True)
     return (
         monthly_return_data.lazy()
-        .sort([*k, "date"])
-        .pipe(_add_ff_contiguous, "monthly", k)
+        .sort([*holding, "date"])
+        .pipe(_add_ff_contiguous, "monthly", holding)
         .with_columns(
             exit_eom=pl.when(missed)
             .then(
-                pl.col("date").shift(1).over(k, order_by="date").dt.offset_by("1mo").dt.month_end()
+                pl.col("date")
+                .shift(1)
+                .over(holding, order_by="date")
+                .dt.offset_by("1mo")
+                .dt.month_end()
             )
             .otherwise(pl.col("date"))
         )
         .filter(missed | pl.col("ret").is_null() | pl.col("w").is_null())
-        .group_by(*k, port_year=july_june_year("exit_eom"))
+        .group_by(*holding, port_year=july_june_year("exit_eom"))
         .agg(pl.col("exit_eom").min())
         .collect()
     )
@@ -11396,9 +11418,13 @@ def gen_ff_data(
     # once used, so the daily build runs with only the June sorts and exits.
     monthly_panel = build_ff_firm_panel(paths, "monthly")
     annual_characteristics = compute_ff_annual_characteristics(paths, monthly_panel)
-    june_assignments = assign_ff_june_portfolios(monthly_panel, annual_characteristics)
+    june_assignments = assign_ff_june_portfolios(
+        monthly_panel, annual_characteristics, FACTOR_MIN_STOCKS_BP
+    )
     del annual_characteristics
-    monthly_momentum_assignments = assign_ff_momentum_portfolios(monthly_panel, "monthly")
+    monthly_momentum_assignments = assign_ff_momentum_portfolios(
+        monthly_panel, "monthly", FACTOR_MIN_STOCKS_BP
+    )
     del monthly_panel
     monthly_return_data = build_ff_return_data(paths)
     june_exits = compute_ff_june_exits(monthly_return_data)
@@ -11419,7 +11445,7 @@ def gen_ff_data(
 
     # 2) Daily: momentum and factor returns, with the June sorts, exits and holdings.
     daily_momentum_assignments = assign_ff_momentum_portfolios(
-        build_ff_firm_panel(paths, "daily"), "daily"
+        build_ff_firm_panel(paths, "daily"), "daily", FACTOR_MIN_STOCKS_BP
     )
     compute_ff_factor_returns(
         daily_return_data,
