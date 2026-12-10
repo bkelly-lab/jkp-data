@@ -11676,7 +11676,7 @@ def _abr_calendar(paths: DataPaths) -> pl.LazyFrame:
     regular = (
         pl.col("traded")
         .mean()
-        .over("excntry", pl.col("date").dt.year(), pl.col("date").dt.weekday())
+        .over("excntry", pl.col("date").dt.truncate("1y"), pl.col("date").dt.weekday())
     )
     return (
         traded.group_by("excntry")
@@ -11823,8 +11823,8 @@ def compute_announcement_returns(paths: DataPaths) -> None:
     )
     # Each month's announcement of the latest fiscal period so far carries forward to
     # the months without one
-    month = pl.col("eom").dt.year() * 12 + pl.col("eom").dt.month()
-    period = pl.col("datadate").dt.year() * 12 + pl.col("datadate").dt.month()
+    next_month = pl.col("eom").dt.offset_by("1mo").dt.month_end()
+    age_limit = pl.col("datadate").dt.offset_by(pl.format("{}mo", "max_age")).dt.month_end()
     (
         pl.scan_parquet(interim / "world_msf.parquet")
         .select("id", "eom")
@@ -11845,7 +11845,7 @@ def compute_announcement_returns(paths: DataPaths) -> None:
         .sort("id", "eom")
         .with_columns(pl.col("datadate", "max_age", "abr").forward_fill().over("id"))
         # none once the next month is too long after the period end
-        .filter(month + 1 - period <= pl.col("max_age"))
+        .filter(next_month <= age_limit)
         .select("id", "eom", "abr")
         .sink_parquet(interim / "announcement_return.parquet")
     )
