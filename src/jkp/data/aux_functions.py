@@ -7287,10 +7287,9 @@ def _distress_decayed_average(value: str, lags: list[int], scale: float) -> pl.E
     total = pl.lit(0.0)
     for j, lag in enumerate(lags):
         lagged = pl.col(value).shift(lag).over("gvkey", "us_rule", order_by="eom")
-        months_back = year_month("eom") - year_month("eom").shift(lag).over(
-            "gvkey", "us_rule", order_by="eom"
-        )
-        complete = complete & lagged.is_not_null() & (months_back == lag)
+        lagged_eom = pl.col("eom").shift(lag).over("gvkey", "us_rule", order_by="eom")
+        exact = lagged_eom == pl.col("eom").dt.offset_by(f"-{lag}mo").dt.month_end()
+        complete = complete & lagged.is_not_null() & exact
         total = total + lagged * DISTRESS_DECAY**j
     return pl.when(complete).then(scale * total)
 
@@ -7319,7 +7318,10 @@ def _distress_inputs(panel: pl.DataFrame, sigma: pl.DataFrame) -> pl.DataFrame:
     )
     nimta_avg_scale = (1 - DISTRESS_DECAY**3) / (1 - DISTRESS_DECAY**12)
     exret_avg_scale = (1 - DISTRESS_DECAY) / (1 - DISTRESS_DECAY**12)
-    gap = year_month("eom") - year_month("eom").shift(1).over("gvkey", "us_rule", order_by="eom")
+    previous_eom = pl.col("eom").shift(1).over("gvkey", "us_rule", order_by="eom")
+    recent = (
+        pl.col("eom") < previous_eom.dt.offset_by(f"{DISTRESS_LAG_MAX_GAP_MONTHS}mo").dt.month_end()
+    )
     return (
         panel.join(_distress_cross_section_mean(panel, "SIGMA"), on=["excntry", "eom"], how="left")
         .sort("gvkey", "us_rule", "eom")
@@ -7328,9 +7330,7 @@ def _distress_inputs(panel: pl.DataFrame, sigma: pl.DataFrame) -> pl.DataFrame:
             EXRETAVG=_distress_decayed_average("EXRET", list(range(12)), exret_avg_scale),
             SIGMA=pl.when(pl.col("has_daily")).then(pl.coalesce("SIGMA", "SIGMA_cs_mean")),
             **{
-                c: pl.when(gap < DISTRESS_LAG_MAX_GAP_MONTHS).then(
-                    pl.col(c).shift(1).over("gvkey", "us_rule", order_by="eom")
-                )
+                c: pl.when(recent).then(pl.col(c).shift(1).over("gvkey", "us_rule", order_by="eom"))
                 for c in ["MB", "TLMTA", "CASHMTA"]
             },
         )
@@ -15443,8 +15443,8 @@ def compute_sy_market_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
             source_eom="eom",
             full_momentum_window=(
                 (
-                    year_month("eom").shift(SY_MOM_RETURNS).over("id", order_by="eom")
-                    == year_month("eom") - SY_MOM_RETURNS
+                    pl.col("eom").shift(SY_MOM_RETURNS).over("id", order_by="eom")
+                    == pl.col("eom").dt.offset_by(f"-{SY_MOM_RETURNS}mo").dt.month_end()
                 )
                 & (
                     has_ret.rolling_sum(SY_MOM_RETURNS).shift(1).over("id", order_by="eom")
@@ -15520,17 +15520,17 @@ def compute_sy_announced_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> 
         .otherwise("main_sample")
         .fill_null(False),
     ).collect()
-    gap = year_month("eom") - year_month("eom").shift(1)
+    new_run = pl.col("eom").shift(1) != pl.col("eom").dt.offset_by("-1mo").dt.month_end()
     in_sample = ["id", "in_history_sample"]
     history_months = (
         security_months.lazy()
         .select("id", "eom", "in_history_sample")
         .with_columns(
-            run=(gap.over("id", order_by="eom") != 1)
+            run=new_run.over("id", order_by="eom")
             .fill_null(True)
             .cum_sum()
             .over("id", order_by="eom"),
-            run_in_sample=(gap.over(in_sample, order_by="eom") != 1)
+            run_in_sample=new_run.over(in_sample, order_by="eom")
             .fill_null(True)
             .cum_sum()
             .over(in_sample, order_by="eom"),
@@ -15649,8 +15649,12 @@ def compute_sy_us_quarterly_roa(paths: DataPaths) -> pl.LazyFrame:
         )
         .sort("id", "datadate")
         .filter(
-            year_month("datadate") - year_month("datadate").shift(1).over("id", order_by="datadate")
-            < SY_ROA_MAX_QTR_GAP_M
+            pl.col("datadate").dt.month_end()
+            < pl.col("datadate")
+            .shift(1)
+            .over("id", order_by="datadate")
+            .dt.offset_by(f"{SY_ROA_MAX_QTR_GAP_M}mo")
+            .dt.month_end()
         )
         .join(niq_at_reports.drop("public_date"), on=["gvkey", "datadate"])
         .join(
