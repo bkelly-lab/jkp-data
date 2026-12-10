@@ -2600,3 +2600,23 @@ class TestComputeFFMomentumSignalDaily:
         )
         last = self._last_id1(_run_daily(self._with_full_peer(panel)))
         assert (last["mom_2_12"] is not None) is eligible
+
+
+def test_previous_month_value_only_from_the_previous_calendar_month():
+    # Security 1 skips April, so May has no previous-month value; rows arrive out
+    # of date order, and security 2's rows never feed security 1's.
+    frame = pl.DataFrame(
+        {
+            "id": [1, 1, 1, 2, 1],
+            "date": [
+                date(2020, 3, 31),
+                date(2020, 5, 31),
+                date(2020, 2, 29),
+                date(2020, 4, 30),
+                date(2020, 6, 30),
+            ],
+            "me": [3.0, 5.0, 2.0, 40.0, 6.0],
+        }
+    )
+    out = frame.with_columns(prev=af.previous_month_value("me", "id")).sort("id", "date")
+    assert out["prev"].to_list() == [None, 2.0, None, 5.0, None]
