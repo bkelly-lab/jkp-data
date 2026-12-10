@@ -60,7 +60,7 @@ aux_functions.py:
    for the seven that come from annual reports, `compute_sy_market_anomalies`
    for momentum and composite issuance, and `compute_sy_announced_anomalies`
    (with JKP's `distress` characteristic from `compute_distress`, and
-   `compute_sy_roa`) for distress and ROA. `compute_sy_percentiles` ranks each
+   `compute_sy_us_quarterly_roa` and `compute_sy_roa`) for distress and ROA. `compute_sy_percentiles` ranks each
    anomaly within its country and month, and `compute_sy_scores` averages the
    percentiles of each leg.
 3. `assign_sy_portfolios` forms the 2x3 portfolios.

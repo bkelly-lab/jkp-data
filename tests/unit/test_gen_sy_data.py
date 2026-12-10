@@ -29,6 +29,7 @@ from jkp.data.aux_functions import (
     compute_sy_percentiles,
     compute_sy_roa,
     compute_sy_scores,
+    compute_sy_us_quarterly_roa,
 )
 from jkp.data.config import (
     QTR_TO_ANNUAL_SCALE,
@@ -57,7 +58,7 @@ def _anomalies(rows: list[dict]) -> pl.DataFrame:
 
 
 def _panel(ids: list[int], eom: date, sample: bool = True) -> pl.DataFrame:
-    return pl.DataFrame({"id": ids, "eom": [eom] * len(ids), "sample": [sample] * len(ids)})
+    return pl.DataFrame({"id": ids, "eom": [eom] * len(ids), "ranked": [sample] * len(ids)})
 
 
 def _pct(
@@ -73,7 +74,7 @@ def _pct(
             for i, v in zip(ids, values, strict=True)
         ]
     )
-    panel = pl.DataFrame({"id": ids, "eom": [EOM] * n, "sample": sample})
+    panel = pl.DataFrame({"id": ids, "eom": [EOM] * n, "ranked": sample})
     out = compute_sy_percentiles(panel, anomalies)
     return dict(zip(out["id"], out["pct"], strict=True))
 
@@ -114,7 +115,7 @@ class TestPercentiles:
             {"id": 13, "excntry": XX, "eom": EOM, "NOA": 99.0},  # not in panel
         ]
         panel = pl.DataFrame(
-            {"id": list(range(1, 12)), "eom": [EOM] * 11, "sample": [True] * 10 + [False]}
+            {"id": list(range(1, 12)), "eom": [EOM] * 11, "ranked": [True] * 10 + [False]}
         )
         out = compute_sy_percentiles(panel, _anomalies(sample_rows + extra))
         pct = dict(zip(out["id"], out["pct"], strict=True))
@@ -187,9 +188,7 @@ class TestScores:
             | {"NOA": 5.0, "INVASSET": 5.0, "DISTRESS": 5.0, "OSCORE": 5.0}
         )
         # Anomalies sort EOM's returns, so they are ranked among the rank sample of PREV.
-        panel = pl.DataFrame(
-            {"id": list(range(1, 11)), "eom": [PREV] * 10, "rank_sample": [True] * 10}
-        )
+        panel = pl.DataFrame({"id": list(range(1, 11)), "eom": [PREV] * 10, "ranked": [True] * 10})
         return panel, _anomalies(rows)
 
     def test_leg_means_and_minimum_anomalies(self) -> None:
@@ -217,7 +216,7 @@ class TestScores:
 
 
 def _scores(rows: list[tuple]) -> tuple[pl.DataFrame, pl.DataFrame]:
-    """Rows (id, excntry, mgmt, perf, mktcap, nyse, sample): scores dated PREV and the
+    """Rows (id, excntry, mgmt, perf, me_lag1, nyse, sample): scores dated PREV and the
     panel of EOM, whose portfolios sort on them."""
     scores = pl.DataFrame(
         {
@@ -232,10 +231,10 @@ def _scores(rows: list[tuple]) -> tuple[pl.DataFrame, pl.DataFrame]:
         {
             "id": [r[0] for r in rows],
             "eom": [EOM] * len(rows),
-            "sample": [r[6] for r in rows],
-            "mktcap": [float(r[4]) for r in rows],
-            "lag_nyse": [r[5] for r in rows],
-            "lag_size_grp": ["small"] * len(rows),
+            "held": [r[6] for r in rows],
+            "me_lag1": [float(r[4]) for r in rows],
+            "nyse_lag1": [r[5] for r in rows],
+            "size_grp_lag1": ["small"] * len(rows),
         }
     )
     return scores, panel
@@ -243,7 +242,7 @@ def _scores(rows: list[tuple]) -> tuple[pl.DataFrame, pl.DataFrame]:
 
 class TestAssignPortfolios:
     def test_exus_splits_and_smb(self) -> None:
-        # Ten stocks: mgmt score = id, perf score = 11 - id, mktcap = 10 * id. Breakpoints are
+        # Ten stocks: mgmt score = id, perf score = 11 - id, me_lag1 = 10 * id. Breakpoints are
         # discrete quantiles: size median = 5th smallest = 50; score p20 = 2nd smallest,
         # p80 = 8th smallest. The nyse flag is ignored outside the US.
         rows = [(i, XX, i, 11 - i, 10 * i, False, True) for i in range(1, 11)]
@@ -261,11 +260,13 @@ class TestAssignPortfolios:
         assert out.columns == ["id", "excntry", "eom", "leg", "port_size", "port_var"]
 
     def test_exus_size_median_uses_small_large_and_mega_caps(self) -> None:
-        # mktcap 10 * id; ids 1-4 were micro caps, so the pool is mktcap 50..100 and its
+        # me_lag1 10 * id; ids 1-4 were micro caps, so the pool is me_lag1 50..100 and its
         # median the 3rd smallest, 70: ids 1-6 are small, 7-10 big.
         scores, panel = _scores([(i, XX, i, i, 10 * i, False, True) for i in range(1, 11)])
         panel = panel.with_columns(
-            lag_size_grp=pl.when(pl.col("id") <= 4).then(pl.lit("micro")).otherwise(pl.lit("small"))
+            size_grp_lag1=pl.when(pl.col("id") <= 4)
+            .then(pl.lit("micro"))
+            .otherwise(pl.lit("small"))
         )
         mgmt = assign_sy_portfolios(scores, panel).filter(pl.col("leg") == "mgmt").sort("id")
         assert mgmt["port_size"].to_list() == [1] * 6 + [2] * 4
@@ -302,7 +303,7 @@ def _legs(
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Assignments and returns with n stocks in every portfolio of the three legs.
 
-    Every stock has mktcap 1 and the return of its portfolio, so the VW return of a portfolio
+    Every stock has me_lag1 1 and the return of its portfolio, so the VW return of a portfolio
     is that return: mgmt 0.01 * port_var + 0.001 * port_size, perf twice that, smb 0.05 for the
     small and 0.02 for the big group. n may map (leg, port_size, port_var) to a stock count.
     """
@@ -323,15 +324,15 @@ def _legs(
             next_id += 1
     df = pl.DataFrame(
         rows,
-        schema=["id", "excntry", "eom", "mktcap", "leg", "port_size", "port_var", "ret"],
+        schema=["id", "excntry", "eom", "me_lag1", "leg", "port_size", "port_var", "ret"],
         orient="row",
     )
-    return df.drop("ret", "mktcap"), df.select("id", "eom", "ret", w="mktcap")
+    return df.drop("ret", "me_lag1"), df.select("id", "eom", "ret", w="me_lag1")
 
 
 def _return_data(assignments: pl.DataFrame, returns: pl.DataFrame) -> pl.DataFrame:
     """build_sy_return_data on a panel whose sample rows are the returns rows."""
-    panel = returns.select("id", "eom", "ret", mktcap="w", sample=pl.lit(True))
+    panel = returns.select("id", "eom", "ret", me_lag1="w", held=pl.lit(True))
     return build_sy_return_data(assignments, panel)
 
 
@@ -461,9 +462,9 @@ class TestBuildPanel:
         out = build_sy_panel(u).sort("eom")
         # Jan has no earlier universe month; Feb lags Jan (price 10 > 5); Mar is outside the
         # universe; Apr's previous universe month is Feb, not March, so it has no lags.
-        assert out["mktcap"].to_list() == [None, 100.0, None, None]
-        assert out["lag_prc"].to_list() == [None, 10.0, None, None]
-        assert out["sample"].to_list() == [False, True, False, False]
+        assert out["me_lag1"].to_list() == [None, 100.0, None, None]
+        assert out["prc_lag1"].to_list() == [None, 10.0, None, None]
+        assert out["held"].to_list() == [False, True, False, False]
 
     def test_us_price_screen_is_strictly_above_five(self) -> None:
         jan, feb = date(2000, 1, 31), date(2000, 2, 29)
@@ -476,7 +477,7 @@ class TestBuildPanel:
             ]
         )
         out = build_sy_panel(u).filter(pl.col("eom") == feb).sort("id")
-        assert out["sample"].to_list() == [False, True]
+        assert out["held"].to_list() == [False, True]
 
     def test_exus_screens_nano_caps_and_needs_positive_return_and_cap(self) -> None:
         jan, feb = date(2000, 1, 31), date(2000, 2, 29)
@@ -493,8 +494,8 @@ class TestBuildPanel:
             ]
         )
         out = build_sy_panel(u).filter(pl.col("eom") == feb).sort("id")
-        assert out["sample"].to_list() == [False, True, False, False]
-        assert out["lag_size_grp"].to_list() == ["nano", "small", "small", "small"]
+        assert out["held"].to_list() == [False, True, False, False]
+        assert out["size_grp_lag1"].to_list() == ["nano", "small", "small", "small"]
 
 
 # ---------------------------------------------------------------------------
@@ -740,7 +741,7 @@ def _roa_inputs(
 def _roa(paths: DataPaths, rows: pl.DataFrame) -> dict[tuple[int, date], float]:
     if "source_crsp" not in rows.columns:
         rows = rows.with_columns(source_crsp=pl.lit(0))
-    out = compute_sy_roa(paths, rows).collect()
+    out = compute_sy_roa(paths, rows, compute_sy_us_quarterly_roa(paths, rows)).collect()
     assert out.select("id", "eom").is_unique().all(), "duplicate (id, eom)"
     return {(i, e): r for i, e, r in out.iter_rows()}
 
@@ -911,7 +912,7 @@ def _msf_universe(paths: DataPaths) -> pl.LazyFrame:
         "gvkey",
         "eom",
         ret=pl.when(pl.col("ret_lag_dif") == 1).then("ret"),
-        sy_crsp=(pl.col("excntry") == USA) & (pl.col("source_crsp") == 1),
+        us_crsp=(pl.col("excntry") == USA) & (pl.col("source_crsp") == 1),
     )
 
 
@@ -1026,8 +1027,11 @@ class TestComputeSyAnnouncedAnomalies:
         monkeypatch.setattr(
             af,
             "compute_sy_roa",
-            lambda paths, rows: pl.LazyFrame(schema={"id": pl.Int64, "eom": T, "ROA": pl.Float64}),
+            lambda paths, security_months, us_quarterly_roa: pl.LazyFrame(
+                schema={"id": pl.Int64, "eom": T, "ROA": pl.Float64}
+            ),
         )
+        monkeypatch.setattr(af, "compute_sy_us_quarterly_roa", lambda paths, security_months: None)
         # Both securities carry G1 in June, each with 12 months of history; only id 1
         # carried it in the period-end month (id 2 carried G2 before June).
         months = (
@@ -1044,7 +1048,7 @@ class TestComputeSyAnnouncedAnomalies:
                 "source_crsp": pl.Int64,
                 "scored": pl.Boolean,
                 "sy_univ": pl.Boolean,
-                "in_main": pl.Boolean,
+                "main_sample": pl.Boolean,
             },
             orient="row",
         ).lazy()
