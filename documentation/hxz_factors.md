@@ -130,6 +130,9 @@ Fama-French builder (documentation/ff_factors.md).
 - **Financial firms:** US: SIC 6000-6999. Elsewhere, the first classification
   present: NAICS sectors 52 and 53, else SIC 6000-6999, else GICS sectors 40
   and 60. A stock with no code counts as non-financial.
+  The monthly Roe sort reads the classification at the end of the previous
+  month, when it is formed; a stock without a row then is not sorted that
+  month.
 - **Breakpoints outside the US:** each country's own, set by JKP's small, large
   and mega stocks (`size_grp`). Micro and nano caps are assigned to portfolios
   but do not enter the breakpoint calculation. Financial firms never enter it.
