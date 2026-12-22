@@ -285,6 +285,9 @@ class TestComputeHxzUsQuarterlyRoe:
             test_paths.interim_dir / "acc_std_qtr.parquet"
         )
         write_empty_ibes_inputs(test_paths.raw_tables_dir)
+        pl.DataFrame(schema={"gvkey": pl.Utf8, "eom": pl.Date}).write_parquet(
+            test_paths.interim_dir / "world_msf.parquet"
+        )
         build_announcement_dates(test_paths)
 
     def test_dedup_screens_and_sort(self, test_paths):

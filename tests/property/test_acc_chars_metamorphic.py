@@ -39,7 +39,8 @@ REL_TOL, ABS_TOL = 1e-9, 1e-12
 MIN_FILLED = 0.75
 
 SCALE = 2  # a power of two, so the scaled inputs and every product and ratio of them are exact
-NOT_MONEY = ["emp"]  # employees, in thousands
+# employees, in thousands; shares outstanding and their split adjustment factors (csho_gr1)
+NOT_MONEY = ["emp", "csho", "ajex", "cshoi", "ajexi"]
 # Characteristics in currency units, which scale with the inputs.
 LEVELS = [
     "assets", "sales", "book_equity", "net_income", "enterprise_value", "intrinsic_value",

@@ -12,6 +12,7 @@ from .aux_functions import (
     combine_crsp_comp_sf,
     comp_industry,
     compound_overnight_intraday,
+    compute_announcement_returns,
     create_acc_chars,
     create_world_data_prelim,
     crsp_industry,
@@ -150,6 +151,7 @@ def run_pipeline(
         interim / "ff_factors_monthly.parquet",
         interim / "ff_factors_daily.parquet",
     )
+    compute_announcement_returns(paths)
     gen_hxz_data(
         paths,
         interim / "hxz_factors_monthly.parquet",
