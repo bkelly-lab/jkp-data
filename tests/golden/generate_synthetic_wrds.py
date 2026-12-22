@@ -35,7 +35,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
-from jkp.data.aux_functions import drop_non_trading_days
+from jkp.data.aux_functions import drop_non_trading_days, safe_div
 from jkp.data.config import BE_DEFERRED_TAX_END_YEAR
 
 SEED = 42
@@ -971,6 +971,15 @@ def gen_acc_std_ann(funda: pl.DataFrame, g_funda: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+def gen_world_data_prelim(world_msf: pl.DataFrame, rng: np.random.Generator) -> pl.DataFrame:
+    """Synthesize the slice of jkp's ``world_data_prelim`` the DHS builder reads:
+    world_msf's identifiers and returns, with ``eqnpo_60m`` (the 60-month net equity
+    payout, minus the composite issuance IR) drawn on every row."""
+    return world_msf.select(
+        "id", "eom", "excntry", "source_crsp", "gvkey", "ret", "ret_lag_dif"
+    ).with_columns(eqnpo_60m=pl.Series(rng.normal(0.0, 0.3, world_msf.height)))
+
+
 def gen_achars_world(acc_std_ann: pl.DataFrame) -> pl.DataFrame:
     """Synthesize the slice of jkp's annual characteristics (``achars_world``) the FF
     loaders read: at_gr1 at each fiscal report, on its first public_date (4 months after
@@ -996,10 +1005,11 @@ def gen_achars_world(acc_std_ann: pl.DataFrame) -> pl.DataFrame:
 
 def gen_market_returns_daily(world_dsf: pl.DataFrame) -> pl.DataFrame:
     """Synthesize the slice of jkp's daily market returns (``market_returns_daily``) the
-    FF daily holdings read: its country trading days. As in market_returns, a day's stock
-    count is the main-sample stocks with a return over at most 14 days and a lagged ME,
-    and drop_non_trading_days keeps the days with at least 25% of the month's highest
-    count.
+    FF daily holdings and the earnings announcement return read: its country trading
+    days and value-weighted return. As in market_returns, a day's stocks are the
+    main-sample stocks with a return over at most 14 days and a lagged ME, mkt_vw their
+    return weighted by lagged ME, and drop_non_trading_days keeps the days with at least
+    25% of the month's highest count.
     """
     counted = (
         world_dsf.sort("id", "date")
@@ -1014,11 +1024,16 @@ def gen_market_returns_daily(world_dsf: pl.DataFrame) -> pl.DataFrame:
             & pl.col("ret").is_not_null()
         )
         .group_by("excntry", "date", "eom")
-        .agg(stocks=pl.len())
+        .agg(
+            stocks=pl.len(),
+            mkt_vw=safe_div(
+                (pl.col("ret") * pl.col("me_lag1")).sum(), pl.col("me_lag1").sum(), "mkt_vw"
+            ),
+        )
     )
     return (
         drop_non_trading_days(counted, "stocks", "date", ["excntry", "eom"], 0.25)
-        .select("excntry", "date", "stocks")
+        .select("excntry", "date", "stocks", "mkt_vw")
         .sort("excntry", "date")
     )
 
@@ -1210,6 +1225,16 @@ def write_synthetic_wrds(out_dir: Path, seed: int = SEED) -> None:
     _write(gen_acc_std_qtr(fundq), out_dir, "acc_std_qtr")
     # No IBES rows: the synthetic firms are North American, dated by Compustat's rdq.
     write_empty_ibes_inputs(out_dir)
+
+    # DHS inputs, from their own stream so the FF and HXZ inputs do not depend on them:
+    # csho_gr1 on the report rows of acc_std_ann, and world_data_prelim.
+    drng = np.random.default_rng(seed + 3)
+    csho_gr1 = pl.Series(drng.normal(0.02, 0.15, acc_std_ann.height))
+    acc_std_ann = acc_std_ann.with_columns(
+        csho_gr1=pl.when(pl.col("source").is_not_null()).then(csho_gr1)
+    )
+    _write(acc_std_ann, out_dir, "acc_std_ann")
+    _write(gen_world_data_prelim(world_msf, drng), out_dir, "world_data_prelim")
 
 
 def write_empty_ibes_inputs(out_dir: Path) -> None:
