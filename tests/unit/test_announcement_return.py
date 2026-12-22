@@ -292,6 +292,25 @@ class TestAnnouncementReturn:
             (4 + 5 + 6 + 7) / 1000 - 4 * MKT, abs=1e-12
         )
 
+    def test_outside_the_us_the_earliest_of_compustat_and_ibes(self, test_paths):
+        """Outside the US a period's date is the earliest of IBES and Compustat North
+        America (which covers Canada), as for the HXZ Roe. GBR's gvkey 002: the
+        2018-12-31 quarter has Compustat Wednesday 2019-02-06 before IBES 2019-02-13,
+        the 2019-03-31 quarter IBES Wednesday 2019-05-08 before Compustat 2019-05-15."""
+        _write_inputs(
+            test_paths,
+            [
+                ("ibes", "002", date(2018, 12, 31), date(2019, 2, 13), "QTR"),
+                ("comp_na", "002", date(2018, 12, 31), date(2019, 2, 6), "Q"),
+                ("ibes", "002", date(2019, 3, 31), date(2019, 5, 8), "QTR"),
+                ("comp_na", "002", date(2019, 3, 31), date(2019, 5, 15), "Q"),
+            ],
+        )
+        compute_announcement_returns(test_paths)
+        abr = _abr(test_paths, 2)
+        assert abr[date(2019, 2, 28)] == pytest.approx((4 + 5 + 6 + 7) / 1000 - 4 * MKT, abs=1e-12)
+        assert abr[date(2019, 5, 31)] == pytest.approx((6 + 7 + 8 + 9) / 1000 - 4 * MKT, abs=1e-12)
+
 
 class TestAnnouncementDates:
     def test_a_tied_ticker_takes_the_gvkey_trading_in_the_announcement_month(self, test_paths):
