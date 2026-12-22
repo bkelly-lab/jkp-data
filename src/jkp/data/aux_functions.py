@@ -12890,7 +12890,9 @@ def build_dhs_panel(paths: DataPaths, first_year: int = DHS_FIRST_YEAR) -> pl.Da
         keeps a month in which the stock was in the sample at its start, so a stock
         that leaves its exchange that month earns the month's return; their code
         checks the exchange at month end, which would drop it with information from
-        after the portfolio is formed. A US row whose CRSP price is from before the
+        after the portfolio is formed. For the same reason a month's return is held
+        only when the stock was in the sample at its start (in_sample_at_start,
+        build_dhs_return_data). A US row whose CRSP price is from before the
         month's last trading day (last_day_prc false) keeps its return but has no ME,
         as in the FF and HXZ factors: it can't be sized, set breakpoints or give the
         next month's weight. From first_year (DHS_FIRST_YEAR).
@@ -12906,7 +12908,7 @@ def build_dhs_panel(paths: DataPaths, first_year: int = DHS_FIRST_YEAR) -> pl.Da
            the previous calendar month, else null.
     Output:
         Eager [excntry, id, date, ret, me, me_lag1, bp_pool, is_fin, fin_lag1,
-        fin_june].
+        fin_june, in_sample_at_start].
     """
     financial = pl.scan_parquet(paths.interim_dir / "world_msf.parquet").select(
         pl.col("id").cast(pl.Int64), "eom", is_fin=is_financial()
@@ -12919,6 +12921,7 @@ def build_dhs_panel(paths: DataPaths, first_year: int = DHS_FIRST_YEAR) -> pl.Da
             "me",
             "bp_pool",
             "last_day_prc",
+            "in_sample_at_start",
             id="sec",
             ret=pl.when(pl.col("ret_lag_dif") <= _max_return_gap("monthly")).then(pl.col("ret")),
         )
@@ -12954,6 +12957,7 @@ def build_dhs_panel(paths: DataPaths, first_year: int = DHS_FIRST_YEAR) -> pl.Da
             "is_fin",
             "fin_lag1",
             "fin_june",
+            "in_sample_at_start",
         )
         .collect()
     )
@@ -13379,7 +13383,8 @@ def build_dhs_return_data(
     Description:
         The monthly holdings of the DHS factors: each panel stock-month held in a
         FIN or a PEAD portfolio, with its return and its weight, the ME at the end
-        of the previous month.
+        of the previous month, null unless the stock was in the sample then
+        (in_sample_at_start).
     Steps:
         1) The FIN and PEAD portfolios on the panel rows; keep rows in either.
     Output:
@@ -13395,7 +13400,7 @@ def build_dhs_return_data(
             "id",
             "date",
             "ret",
-            w="me_lag1",
+            w=pl.when("in_sample_at_start").then(pl.col("me_lag1")),
             fin_port="fin_port",
             pead_port="pead_port",
             sec="id",
