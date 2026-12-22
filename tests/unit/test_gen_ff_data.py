@@ -1042,6 +1042,49 @@ class TestLoadFFUniverse:
         assert r["ret"] == -0.4
         assert r["bp_pool"] is False  # the month-end exchange
 
+    def test_in_sample_at_start(self, test_paths):
+        """A month's return may be held only when every start-or-end condition held
+        at the end of the previous month. US: class 1 is off N/A/Q in May and class 2
+        not US-incorporated in May, both in the sample in April, so their May rows stay
+        (held) and their June rows, back in the sample, are not held; class 3 is in
+        the sample in May; class 4 has no May row. Elsewhere: 11 is off the main
+        exchange in May; 12 is in the sample in May; 13 is not the primary security
+        in May, which is the month's own and does not count."""
+        apr, may, jun = date(2020, 4, 30), date(2020, 5, 31), date(2020, 6, 30)
+        _write_raw_msf(
+            test_paths,
+            [(1, d, "Y") for d in (apr, may, jun)]
+            + [(2, apr, "Y"), (2, may, "N"), (2, jun, "Y"), (3, may, "Y"), (3, jun, "Y")]
+            + [(4, jun, "Y")],
+        )
+        gbr = {"excntry": "GBR", "source_crsp": 0}
+        _write_world_msf(
+            test_paths,
+            [
+                {"id": 1, "eom": d, "primaryexch": x}
+                for d, x in zip((apr, may, jun), "NXN", strict=True)
+            ]
+            + [{"id": 2, "eom": d, "primaryexch": "Q"} for d in (apr, may, jun)]
+            + [{"id": 3, "eom": d, "primaryexch": "A"} for d in (may, jun)]
+            + [{"id": 4, "eom": jun, "primaryexch": "N"}]
+            + [{"id": 11, "eom": apr, **gbr}, {"id": 11, "eom": may, "exch_main": 0, **gbr}]
+            + [{"id": 11, "eom": jun, **gbr}, {"id": 12, "eom": may, **gbr}]
+            + [{"id": 12, "eom": jun, **gbr}, {"id": 13, "eom": may, "primary_sec": 0, **gbr}]
+            + [{"id": 13, "eom": jun, **gbr}],
+        )
+        out = load_factor_universe(test_paths, "monthly").collect()
+        start = {(r["sec"], r["date"]): r["in_sample_at_start"] for r in out.iter_rows(named=True)}
+        assert (start[(1, may)], start[(2, may)], start[(11, may)]) == (True, True, True)
+        assert {s: start[(s, jun)] for s in (1, 2, 3, 4, 11, 12, 13)} == {
+            1: False,
+            2: False,
+            3: True,
+            4: False,
+            11: False,
+            12: True,
+            13: True,
+        }
+
     def test_us_bp_pool_is_nyse_only(self, test_paths):
         out = self._monthly(test_paths)
         assert [out[i]["bp_pool"] for i in (1, 2, 3)] == [True, False, True]
@@ -1097,6 +1140,7 @@ class TestLoadFFUniverse:
         assert [r[i]["bp_pool"] for i in (1, 2, 101, 102)] == [True, False, True, False]
         assert [r[i]["ret_lag_dif"] for i in (1, 2, 101)] == [9, 1, 4]
         assert r[1]["me_company"] is None
+        assert all(x["in_sample_at_start"] for x in r.values())  # daily: the row's own flags
 
 
 # =============================================================================
@@ -1252,6 +1296,7 @@ class TestBuildFFFirmPanel:
             "id",
             "date",
             "ret",
+            "ret_held",
             "me",
             "prc",
             "ret_lag_dif",
@@ -1269,6 +1314,7 @@ class TestBuildFFFirmPanel:
         class is; prc is the largest |price|."""
         r = self._run_monthly(test_paths).row(0, named=True)
         np.testing.assert_allclose(r["ret"], (0.02 * 30 + 0.10 * 10) / 40, **tolerance.STANDARD)
+        assert r["ret_held"] == r["ret"]  # both classes in the sample in May
         assert (r["excntry"], r["me"], r["bp_pool"], r["prc"]) == (US_EXCNTRY, 44.0, True, 12.0)
         assert r["ret_lag_dif"] == 1
 
@@ -1278,6 +1324,31 @@ class TestBuildFFFirmPanel:
         r = self._run_monthly(test_paths).row(1, named=True)
         assert r["me"] == 100.0
         assert r["ret"] is None
+
+    def test_held_return_only_from_classes_in_sample_at_start(self, test_paths, tolerance):
+        """Class 2 is off N/A/Q in May (kept that month on its April flags) and back
+        in June: the firm's June return weights both classes, which the momentum
+        signal compounds; the return UMD holds (ret_held) is class 1's alone."""
+        apr, may, jun = date(2020, 4, 30), date(2020, 5, 31), date(2020, 6, 30)
+        _write_raw_msf(test_paths, [(i, d, "Y") for i in (1, 2) for d in (apr, may, jun)])
+        _write_world_msf(
+            test_paths,
+            [
+                {"id": 1, "eom": d, "primaryexch": "Q", "me": 30.0, "ret": 0.02, "permco": 1}
+                for d in (apr, may, jun)
+            ]
+            + [
+                {"id": 2, "eom": d, "primaryexch": x, "me": 10.0, "ret": 0.10, "permco": 1}
+                for d, x in zip((apr, may, jun), "NXN", strict=True)
+            ],
+        )
+        r = (
+            build_ff_firm_panel(test_paths, "monthly")
+            .filter(pl.col("date") == jun)
+            .row(0, named=True)
+        )
+        np.testing.assert_allclose(r["ret"], (0.02 * 30 + 0.10 * 10) / 40, **tolerance.STANDARD)
+        assert r["ret_held"] == 0.02
 
     def test_daily_from_world_dsf(self, test_paths):
         day = date(2020, 6, 30)
@@ -1318,6 +1389,7 @@ class TestBuildFFFirmPanel:
                 "id": 100,
                 "date": date(2020, 6, 30),
                 "ret": 0.04,
+                "ret_held": None,  # no row in May: not in the sample at the start
                 "me": 120.0,
                 "prc": 9.0,
                 "ret_lag_dif": 2,
@@ -1364,7 +1436,7 @@ def _factor_panel(rows: list[tuple]) -> pl.DataFrame:
             "me": pl.Float64,
         },
         orient="row",
-    ).with_columns(sec=pl.col("id"), ret_lag_dif=pl.lit(0))
+    ).with_columns(sec=pl.col("id"), ret_lag_dif=pl.lit(0), in_sample_at_start=pl.lit(True))
 
 
 def _return_data(universe: pl.DataFrame) -> pl.DataFrame:
@@ -1445,6 +1517,19 @@ class TestAddFFBuyAndHoldWeights:
         )
         assert w[(1, date(2020, 9, 30))] is None
         assert w[(1, date(2020, 10, 31))] == pytest.approx(110.0)
+
+    def test_not_in_sample_at_start_nulls_weight(self):
+        """A month whose security was out of the sample at the previous month end has
+        no weight, though its row is the previous month's successor."""
+        panel = _factor_panel(
+            [
+                ("GBR", 1, date(2020, 6, 30), 0.0, 100.0),
+                ("GBR", 1, date(2020, 7, 31), 0.1, 110.0),
+                ("GBR", 1, date(2020, 8, 31), 0.0, 110.0),
+            ]
+        ).with_columns(in_sample_at_start=pl.Series([True, True, False]))
+        out = _return_data(panel)
+        assert out["w"].to_list()[1:] == [100.0, None]
 
     def test_market_closure_is_not_a_gap(self):
         """Daily: a row whose previous row is the market's previous trading date is
