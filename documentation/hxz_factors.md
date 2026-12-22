@@ -113,7 +113,10 @@ Fama-French builder (documentation/ff_factors.md).
 
 - **Universe:** the Fama-French builder's universe (`load_factor_universe`): in the
   US, CRSP CIZ common shares of US companies on NYSE, AMEX and NASDAQ;
-  elsewhere, JKP's main sample.
+  elsewhere, JKP's main sample. As in the Fama-French factors, a stock-month is
+  in the universe when the stock was in the sample at the end of that month or
+  of the previous month, but its return is held only when the stock was in the
+  sample at the end of the previous month (`in_sample_at_start`).
 - **Unit, US:** the share class (CRSP permno), sorted and weighted by its own
   ME. A share class without its own Compustat link takes the I/A and Roe of its
   company (CRSP permco): those of the company's class with the largest ME that
