@@ -875,6 +875,7 @@ class TestBuildHxzPanel:
         assert out["id"].to_list() == [1, 1, 1, 2]
         assert out["me_lag1"].to_list() == [None, 10.0, None, None]
         assert out["pool_lag1"].to_list() == [None, True, None, None]
+        assert out["in_sample_at_start"].to_list() == [False, True, False, False]
 
     def test_monthly_us_me_needs_a_last_trading_day_price(self, test_paths):
         """Security 1's February price is from an earlier day and security 2 has no
@@ -1006,13 +1007,45 @@ def _assign_hxz(
     """The June and Roe assignments attached to the monthly panel
     (build_hxz_return_data), from a hxz_start before every test date."""
     panel = panel.with_columns(
-        hxz_start=pl.lit(date(1900, 1, 1)), me_lag1=pl.lit(1.0), ret=pl.lit(0.0)
+        hxz_start=pl.lit(date(1900, 1, 1)),
+        me_lag1=pl.lit(1.0),
+        ret=pl.lit(0.0),
+        in_sample_at_start=pl.lit(True),
     )
     return build_hxz_return_data(
         panel,
         assign_hxz_june_portfolios(panel, annual, min_stocks_bp),
         assign_hxz_roe_portfolios(panel, roe, min_stocks_bp),
     )
+
+
+def test_return_not_held_without_sample_at_start():
+    """build_hxz_return_data: a month whose stock was out of the sample at the
+    previous month end has no weight; the row stays."""
+    panel = pl.DataFrame(
+        {
+            "excntry": ["USA", "USA"],
+            "id": [1, 1],
+            "date": [date(2020, 7, 31), date(2020, 8, 31)],
+            "ret": [0.01, 0.02],
+            "me_lag1": [90.0, 95.0],
+            "hxz_start": [date(1900, 1, 1)] * 2,
+            "in_sample_at_start": [True, False],
+        }
+    )
+    june = pl.DataFrame(
+        schema={
+            "excntry": pl.Utf8,
+            "id": pl.Int64,
+            "formation_eom": pl.Date,
+            "size_port": pl.Int64,
+            "inv_port": pl.Int64,
+        }
+    )
+    roe = pl.DataFrame(
+        schema={"excntry": pl.Utf8, "id": pl.Int64, "date": pl.Date, "roe_port": pl.Int64}
+    )
+    assert build_hxz_return_data(panel, june, roe)["w"].to_list() == [90.0, None]
 
 
 class TestAssignHxzPortfolios:

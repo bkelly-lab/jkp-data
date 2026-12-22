@@ -11899,8 +11899,9 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
         small, large or mega elsewhere. The universe carries HXZ's rule columns:
         active_rw, CIZ's trading status active (A) and regular-way trading (RW) at
         the row's own month end (monthly; true outside the US), HXZ's listing
-        condition at formation; and hxz_start, the first month: HXZ_US_START in
-        the US, HXZ_ROW_START elsewhere.
+        condition at formation; hxz_start, the first month: HXZ_US_START in
+        the US, HXZ_ROW_START elsewhere; and in_sample_at_start, whether the row's
+        return may be held (the stock in the sample at the previous month end).
     Steps:
         1) load_factor_universe; id = the security (sec).
         2) A return spanning a gap (ret_lag_dif over one month) is null. US: ME is
@@ -11921,7 +11922,7 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
            in the DHS builder; null when the security has no row there.
     Output:
         Eager [excntry, id, date, ret, me, me_lag1, bp_pool, pool_lag1, is_fin,
-        fin_lag1, hxz_start].
+        fin_lag1, hxz_start, in_sample_at_start].
     """
     panel = (
         load_factor_universe(paths, "monthly")
@@ -11936,6 +11937,7 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
             "me",
             "bp_pool",
             "hxz_start",
+            "in_sample_at_start",
             id="sec",
             ret=pl.when(pl.col("ret_lag_dif") <= _max_return_gap("monthly")).then(pl.col("ret")),
             me_lag1=previous_month_value("me", "sec"),
@@ -11960,6 +11962,7 @@ def build_hxz_panel(paths: DataPaths) -> pl.DataFrame:
         "bp_pool",
         "pool_lag1",
         "hxz_start",
+        "in_sample_at_start",
         is_fin=is_fin,
         fin_lag1=previous_month_value(is_fin, "id"),
     ).collect()
@@ -12397,7 +12400,7 @@ def build_hxz_return_data(
         1) The June assignments on (excntry, id, formation_eom), the Roe
            assignments on (excntry, id, month).
         2) Rows from hxz_start on; w = me_lag1, the ME at the end of the previous
-           month.
+           month, null unless the stock was in the sample then (in_sample_at_start).
     Output:
         Eager [excntry, id, sec, date, ret, w, size_port, inv_port, roe_port]; sec,
         the holding, is the security, as id.
@@ -12416,7 +12419,7 @@ def build_hxz_return_data(
             "inv_port",
             "roe_port",
             sec="id",
-            w=pl.col("me_lag1"),
+            w=pl.when("in_sample_at_start").then(pl.col("me_lag1")),
         )
     )
 
