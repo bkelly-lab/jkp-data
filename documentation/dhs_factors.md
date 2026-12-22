@@ -223,8 +223,10 @@ announcement's value until that value's age limit.
   the stock has neither signal that year. A report without an announcement date counts as known, as the June t /
   fiscal year t-1 convention assumes. In the US the convention is kept as the
   authors apply it: 0.1% of sorted US stock-years have a report announced after
-  June 30, against 2.4% outside the US. `abr` uses IBES announcement dates (`anndats`) of quarterly,
-  semiannual and annual reports; a semiannual report's value lasts until 9
+  June 30, against 2.4% outside the US. `abr` uses, for each fiscal period, the
+  earliest of the IBES announcement date (`anndats`) of quarterly, semiannual and
+  annual reports and the Compustat North America `rdq` (which covers Canada), the
+  same dates as the HXZ Roe outside the US; a semiannual report's value lasts until 9
   months after its period end and an annual one's until 15
   (`ABR_MAX_AGE_MONTHS`), so that the value stays available until the next
   report is due.

@@ -12314,18 +12314,21 @@ def link_announcements_to_securities(paths: DataPaths) -> pl.LazyFrame:
         Earnings announcements (load_announcement_dates) linked to securities, per
         rule. US rule: Compustat rdq, for every US security; a report goes to the
         securities that carried its gvkey at the end of its fiscal period, as the
-        authors' CCM link. Ex-US rule: IBES anndats, for every security without
-        CRSP data, linked through the gvkey in the announcement month. A security
-        keeps one announcement per fiscal period end and rule, the earliest (on the
-        same day, the shortest periodicity).
+        authors' CCM link. Ex-US rule: IBES anndats and Compustat North America rdq
+        (Canada's quarterly reports among them), for every security without CRSP
+        data, linked through the gvkey in the announcement month. A security keeps
+        one announcement per fiscal period end month and rule, the earliest (on the
+        same day, the shortest periodicity), so outside the US a period's date is
+        the earliest of the two sources, as for the HXZ Roe (_report_announcements).
     Steps:
-        1) Announcements with their age limit (ABR_MAX_AGE_MONTHS by periodicity)
-           and link month.
+        1) Announcements with their age limit (ABR_MAX_AGE_MONTHS by periodicity),
+           one row per rule they feed (Compustat both, IBES the ex-US rule) and its
+           link month.
         2) Joined to the securities that carried the gvkey in the link month
            (load_security_gvkeys), each rule on its securities (_expand_to_rules).
         3) global_filer: the fiscal period has a Compustat Global report
            (acc_std_ann or acc_std_qtr).
-        4) The earliest announcement per (id, us_rule, datadate).
+        4) The earliest announcement per (id, us_rule, month of datadate).
     Output:
         Lazy [id, excntry, us, us_rule, eom, datadate, rdq, max_age, global_filer],
         eom the announcement month.
@@ -12358,11 +12361,14 @@ def link_announcements_to_securities(paths: DataPaths) -> pl.LazyFrame:
             "rdq",
             eom=pl.col("rdq").dt.month_end(),
             max_age=report_periodicity.replace_strict(ABR_MAX_AGE_MONTHS, return_dtype=pl.Int64),
-            us_rule=pl.col("source") == "comp_na",
-            link_eom=pl.when(pl.col("source") == "comp_na")
+        )
+        .join(pl.LazyFrame({"us_rule": [True, False]}), how="cross")
+        .filter(~pl.col("us_rule") | (pl.col("source") == "comp_na"))
+        .with_columns(
+            link_eom=pl.when("us_rule")
             .then(pl.col("datadate"))
             .otherwise(pl.col("rdq"))
-            .dt.month_end(),
+            .dt.month_end()
         )
         .join(
             _expand_to_rules(load_security_gvkeys(paths)).select(
@@ -12376,8 +12382,9 @@ def link_announcements_to_securities(paths: DataPaths) -> pl.LazyFrame:
             right_on=["gvkey", "period_end"],
             how="left",
         )
-        .sort("id", "us_rule", "datadate", "rdq", "max_age")
-        .unique(["id", "us_rule", "datadate"], keep="first", maintain_order=True)
+        .with_columns(period_end=pl.col("datadate").dt.month_end())
+        .sort("id", "us_rule", "period_end", "rdq", "max_age")
+        .unique(["id", "us_rule", "period_end"], keep="first", maintain_order=True)
         .select(
             "id",
             "excntry",
