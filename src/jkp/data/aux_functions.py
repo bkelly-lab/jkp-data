@@ -12892,27 +12892,30 @@ def build_dhs_panel(paths: DataPaths, first_year: int = DHS_FIRST_YEAR) -> pl.Da
     """
     Description:
         The monthly stock panel of the DHS factors: the FF universe (load_factor_universe),
-        each security its own stock, restricted to the stock-months Daniel, Hirshleifer
-        and Sun keep: a return and a positive ME (price and shares). The universe
-        keeps a month in which the stock was in the sample at its start, so a stock
-        that leaves its exchange that month earns the month's return; their code
-        checks the exchange at month end, which would drop it with information from
-        after the portfolio is formed. For the same reason a month's return is held
-        only when the stock was in the sample at its start (in_sample_at_start,
+        each security its own stock. Daniel, Hirshleifer and Sun keep the
+        stock-months with a return and a positive ME (price and shares); here the
+        ME screen is judged when the portfolio is formed: a stock is sized, sets
+        breakpoints and gives the next month's weight (me_lag1) only from a month
+        with a positive ME, and a stock held in month t keeps its month-t return,
+        a delisting return included, whatever its ME or exchange at the end of t.
+        Judged at t, the screens would drop a stock that delists or loses its price
+        in t with information from after the portfolio is formed, and a null return
+        at t-1 would drop the stock at t. The universe keeps a month in which the
+        stock was in the sample at its start, and a month's return is held only
+        when the stock was in the sample at its start (in_sample_at_start,
         build_dhs_return_data). A US row whose CRSP price is from before the
-        month's last trading day (last_day_prc false) keeps its return but has no ME,
-        as in the FF and HXZ factors: it can't be sized, set breakpoints or give the
-        next month's weight. From first_year (DHS_FIRST_YEAR).
+        month's last trading day (last_day_prc false) has no ME, as in the FF and
+        HXZ factors. From first_year (DHS_FIRST_YEAR).
     Steps:
         1) load_factor_universe; id = the security (sec); a return spanning a gap
            (ret_lag_dif over one month) is null.
-        2) Keep rows with a return and ME > 0; null ME where last_day_prc is false.
+        2) ME null unless positive and last_day_prc.
         3) is_fin from JKP's world_msf (is_financial); fin_june, FIN's financial
            screen at formation: is_fin of the stock's last world_msf month up to the
            June the portfolio was formed (formation_eom), else the month's.
         4) me_lag1, the weight, and fin_lag1, PEAD's financial screen at
-           formation: ME and is_fin of the stock's previous kept row when that row is
-           the previous calendar month, else null.
+           formation: ME and is_fin of the stock's row in the previous calendar
+           month, else null.
     Output:
         Eager [excntry, id, date, ret, me, me_lag1, bp_pool, is_fin, fin_lag1,
         fin_june, in_sample_at_start].
@@ -12932,12 +12935,8 @@ def build_dhs_panel(paths: DataPaths, first_year: int = DHS_FIRST_YEAR) -> pl.Da
             id="sec",
             ret=pl.when(pl.col("ret_lag_dif") <= _max_return_gap("monthly")).then(pl.col("ret")),
         )
-        .filter(
-            pl.col("ret").is_not_null()
-            & (pl.col("me") > 0)
-            & (pl.col("date").dt.year() >= first_year)
-        )
-        .with_columns(me=pl.when("last_day_prc").then(pl.col("me")))
+        .filter(pl.col("date").dt.year() >= first_year)
+        .with_columns(me=pl.when(pl.col("last_day_prc") & (pl.col("me") > 0)).then(pl.col("me")))
         .join(financial.rename({"eom": "date"}), on=["id", "date"], how="left")
         .with_columns(formation_eom=formation_eom())
         # FIN's screen at formation: the stock's last world_msf month up to the June

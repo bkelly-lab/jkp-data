@@ -120,12 +120,12 @@ screen (`is_financial`) and the Compustat Global fallback
   June.
 - **Breakpoints, US:** NYSE stocks.
 - **Exclusions:** financial firms (US: SIC 6000-6999), and stock-months without
-  a return or a positive ME.
+  a return or a positive ME (we apply the ME screen at formation; see below).
 - **Weights:** value weights, ME at the end of month t-1, rebalanced monthly.
 
 ## Departures from the authors' code
 
-The first four rules remove information that is not known when the portfolio
+The first five rules remove information that is not known when the portfolio
 is formed. The others carry the latest fiscal period instead of the latest
 announcement, count a shared announcement window once, and extend the authors'
 weekday calendar to markets with other trading weeks.
@@ -144,6 +144,13 @@ weekday calendar to markets with other trading weeks.
   `world_msf` month up to that June (a stock whose code is missing that month
   counts as non-financial; the holding month's code is used when the stock has
   no such month); PEAD drops those that were financial at the end of the previous month.
+- **ME screen at formation, every country.** The authors keep a stock-month
+  only if it has a return and a positive ME at the end of that month, and take
+  the weight from the previous kept month. A stock that delists during month t,
+  and so has no price at the end of t, loses its month-t return, delisting
+  return included; a stock with no return in t-1 loses its weight in t. We
+  require a positive ME at the end of month t-1, which sets the weight, and keep
+  the month-t return of every stock held.
 - **US IR without the next report.** The authors also require the stock's
   Compustat report for the fiscal year ending in calendar year t, which is
   usually filed the following spring, so firms that delist before then drop out
