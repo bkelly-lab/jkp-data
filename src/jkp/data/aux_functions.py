@@ -10052,6 +10052,27 @@ def _add_ff_contiguous(
     )
 
 
+def in_sample_at_period_start(
+    listed: pl.Expr, freq: Literal["monthly", "daily"], by: str
+) -> pl.Expr:
+    """
+    Description:
+        Whether a security met a sample condition at the start of the period, the
+        last information before its return is earned: only then may a factor hold
+        the period's return. Daily, the row's own flag, as in
+        in_sample_at_period_start_or_end. Monthly, the flag of the security's
+        previous month (the month start); false when it has no row there.
+    Steps:
+        1) Monthly: the flag of the row of the previous month in `by`.
+    Output:
+        Boolean expression; a null flag counts as false.
+    """
+    listed = listed.fill_null(False)
+    if freq == "daily":
+        return listed
+    return previous_month_value(listed, by).fill_null(False)
+
+
 def in_sample_at_period_start_or_end(
     listed: pl.Expr, freq: Literal["monthly", "daily"], by: str
 ) -> pl.Expr:
@@ -10062,17 +10083,17 @@ def in_sample_at_period_start_or_end(
         security's previous month's (the month start): sample flags are set as of
         month end, so a security that delists or leaves the sample mid-month would
         otherwise lose the month's return, which it earned from the start of the
-        month.
+        month. A row in the sample only at the month end serves portfolio formation
+        and characteristics, but its return is not held: a factor holds a month's
+        return only when the security was in the sample at the month start
+        (in_sample_at_period_start), the information known when it is formed.
     Steps:
         1) Monthly: true when the row's flag is, or the row of the previous month
-           in `by` has it.
+           in `by` has it (in_sample_at_period_start).
     Output:
         Boolean expression; a null flag counts as false.
     """
-    listed = listed.fill_null(False)
-    if freq == "daily":
-        return listed
-    return listed | previous_month_value(listed, by).fill_null(False)
+    return listed.fill_null(False) | in_sample_at_period_start(listed, freq, by)
 
 
 def _add_ff_us_bp_screen(raw: pl.LazyFrame, paths: DataPaths) -> pl.LazyFrame:
@@ -10148,6 +10169,15 @@ def load_factor_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) ->
           active_rw (monthly) is true and hxz_start HXZ_ROW_START.
         Returns are JKP's: in the US, CIZ's return plus CRSP's delisting return, and
         -30% where a bad delisting has none (prepare_crsp_sf).
+        in_sample_at_start marks the rows whose return a factor may hold: the
+        security met every condition above that may hold at the start or the end
+        (the sample flags, and in the US usincflg and N/A/Q) at the end of the
+        previous month (in_sample_at_period_start). Whether a stock is in the
+        sample at the end of month t is not known when the portfolio holding it in
+        t is formed, so a row in the universe only through its month-end flags (a
+        stock entering the sample, or returning after a month out) serves
+        formation, breakpoints, signals and characteristics, but its return is not
+        held. Daily rows: true, as each daily flag is the row's own.
     Steps:
         1) World rows from CRSP or outside the US, in the sample (US: common;
            elsewhere: common, main observation and main exchange), each flag the
@@ -10156,11 +10186,13 @@ def load_factor_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) ->
         2) w_cls on the US rows; raw CIZ rows with usincflg Y joined on, and US rows
            kept when they have one and are on N, A or Q (the row's or, monthly, the
            previous month's).
-        3) Each rule column set per row by whether it is a CRSP row; id = permco in the US.
+        3) in_sample_at_start: each flag at the start (in_sample_at_period_start),
+           taken before the rows it would drop are filtered out.
+        4) Each rule column set per row by whether it is a CRSP row; id = permco in the US.
     Output:
         Lazy [excntry, id, sec, date, ret, me, me_company, prc, ret_lag_dif, w_cls,
-        bp_pool, bp_screen, last_day_prc, active_rw (monthly only), hxz_start],
-        one row per US class or other security.
+        bp_pool, bp_screen, last_day_prc, active_rw (monthly only), hxz_start,
+        in_sample_at_start], one row per US class or other security.
     """
     monthly = freq == "monthly"
     crsp = pl.col("source_crsp") == 1
@@ -10207,9 +10239,12 @@ def load_factor_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) ->
         )
     main_sample = (pl.col("common") == 1) & (pl.col("obs_main") == 1) & (pl.col("exch_main") == 1)
     listed = pl.when(crsp).then(pl.col("common") == 1).otherwise(main_sample)
+    us_incorporated = pl.col("usincflg") == "Y"
+    on_naq = ~crsp | pl.col("primaryexch").is_in(["N", "A", "Q"])
     return (
         world.with_columns(pl.col("id").cast(pl.Int64))
         .filter(crsp | (pl.col("excntry") != US_EXCNTRY))
+        .with_columns(listed_at_start=in_sample_at_period_start(listed, freq, "id"))
         .filter(in_sample_at_period_start_or_end(listed, freq, "id"))
         .filter(crsp | (pl.col("primary_sec") == 1))
         .sort("id", "date")
@@ -10220,7 +10255,10 @@ def load_factor_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) ->
             )
         )
         .join(
-            raw.filter(in_sample_at_period_start_or_end(pl.col("usincflg") == "Y", freq, "permno"))
+            raw.with_columns(
+                usinc_at_start=in_sample_at_period_start(us_incorporated, freq, "permno")
+            )
+            .filter(in_sample_at_period_start_or_end(us_incorporated, freq, "permno"))
             .pipe(_add_ff_us_bp_screen, paths)
             .with_columns(in_raw=pl.lit(True)),
             left_on=["id", "date"],
@@ -10228,11 +10266,18 @@ def load_factor_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) ->
             how="left",
         )
         .filter(~crsp | pl.col("in_raw").fill_null(False))
-        .filter(
-            in_sample_at_period_start_or_end(
-                ~crsp | pl.col("primaryexch").is_in(["N", "A", "Q"]), freq, "id"
+        # A US row's previous month is in the frame here if it met the sample and
+        # usincflg conditions at its start or end, so whenever all held at its end.
+        .with_columns(
+            in_sample_at_start=pl.col("listed_at_start")
+            & pl.when(crsp)
+            .then(
+                pl.col("usinc_at_start").fill_null(False)
+                & in_sample_at_period_start(on_naq, freq, "id")
             )
+            .otherwise(True)
         )
+        .filter(in_sample_at_period_start_or_end(on_naq, freq, "id"))
         .select(
             pl.col("excntry"),
             pl.when(crsp).then(pl.col("permco").cast(pl.Int64)).otherwise(pl.col("id")).alias("id"),
@@ -10255,6 +10300,7 @@ def load_factor_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) ->
             .then(pl.lit(HXZ_US_START))
             .otherwise(pl.lit(HXZ_ROW_START))
             .alias("hxz_start"),
+            pl.col("in_sample_at_start"),
         )
     )
 
@@ -10276,25 +10322,37 @@ def build_ff_firm_panel(paths: DataPaths, freq: Literal["monthly", "daily"]) -> 
         are missing. A class priced before the month's last trading day (last_day_prc
         false) has no ME or price in the panel, so it can't form a portfolio that
         month (the June and December sorts, UMD's t-1 ME and t-13 price); its returns
-        still count in the holdings (build_ff_return_data).
+        still count in the holdings (build_ff_return_data). ret, which the momentum
+        signal compounds, takes every row; ret_held, the return UMD holds, only the
+        rows in the sample at the start of the period (in_sample_at_start), so it is
+        null when no class was (load_factor_universe).
     Steps:
         1) load_factor_universe; null me, me_company and prc where last_day_prc is false.
         2) Aggregate to (excntry, id, date).
     Output:
-        Eager [excntry, id, date, ret, me, prc, ret_lag_dif, bp_pool]; prc
+        Eager [excntry, id, date, ret, ret_held, me, prc, ret_lag_dif, bp_pool]; prc
         is the largest |price|, used only to check that a price exists.
     """
     me = pl.col("me")
+    held = pl.col("in_sample_at_start")
     ok = pl.col("ret").is_not_null() & (pl.col("w_cls") > 0)
-    class_vw_ret = safe_div(
-        (pl.col("ret") * pl.col("w_cls")).filter(ok).sum(), pl.col("w_cls").filter(ok).sum(), "ret"
-    )
+
+    def class_vw_ret(rows: pl.Expr) -> pl.Expr:
+        return safe_div(
+            (pl.col("ret") * pl.col("w_cls")).filter(rows).sum(),
+            pl.col("w_cls").filter(rows).sum(),
+            "ret",
+        )
+
     return (
         load_factor_universe(paths, freq)
         .with_columns(pl.when("last_day_prc").then(pl.col("me", "me_company", "prc")))
         .group_by("excntry", "id", "date")
         .agg(
-            ret=pl.when(pl.len() == 1).then(pl.col("ret").first()).otherwise(class_vw_ret),
+            ret=pl.when(pl.len() == 1).then(pl.col("ret").first()).otherwise(class_vw_ret(ok)),
+            ret_held=pl.when(pl.len() == 1)
+            .then(pl.col("ret").filter(held).first())
+            .otherwise(class_vw_ret(ok & held)),
             me=pl.coalesce(
                 pl.col("me_company").max(), pl.when(me.is_not_null().any()).then(me.sum())
             ),
@@ -11099,7 +11157,9 @@ def assign_ff_momentum_portfolios(
     """
     Description:
         The UMD portfolio assignments at one frequency, re-formed every period. UMD
-        holds the panel's units, with a return spanning a gap nulled.
+        holds the panel's units, with a return spanning a gap nulled, and holds a
+        return only from the classes in the sample at the period's start (the
+        panel's ret_held); the signal compounds every universe return (ret).
     Steps:
         1) Momentum signal (compute_ff_momentum_signal) on every panel row; the
            size pool is the breakpoint pool.
@@ -11113,7 +11173,7 @@ def assign_ff_momentum_portfolios(
         "excntry",
         "id",
         "date",
-        ret=pl.when(pl.col("ret_lag_dif") <= _max_return_gap(freq)).then(pl.col("ret")),
+        ret=pl.when(pl.col("ret_lag_dif") <= _max_return_gap(freq)).then(pl.col("ret_held")),
     )
     momentum_data = compute_ff_momentum_signal(panel, rows, freq)
     signal, _, eligible = ff_sort_definitions()["mom"]
@@ -11144,7 +11204,9 @@ def build_ff_return_data(paths: DataPaths) -> pl.DataFrame:
         3) w = me_base x the year's cumulative (1 + ret) up to t-1, a null ret
            compounding as 0; null unless ME at t-1 is positive.
         4) Listing gap: w is null when the previous row is not the previous period
-           (_add_ff_contiguous).
+           (_add_ff_contiguous), or when the security was not in the sample at the
+           end of the previous month (in_sample_at_start, load_factor_universe), so
+           it leaves its portfolios until the next June (compute_ff_june_exits).
     Output:
         Eager [excntry, id, sec, date, ret, w].
     """
@@ -11171,7 +11233,9 @@ def build_ff_return_data(paths: DataPaths) -> pl.DataFrame:
             *holding,
             "date",
             "ret",
-            w=pl.when(pl.col("contiguous") & (pl.col("me_lag1") > 0)).then(
+            w=pl.when(
+                pl.col("contiguous") & pl.col("in_sample_at_start") & (pl.col("me_lag1") > 0)
+            ).then(
                 pl.col("me_base")
                 * pl.col("growth").shift(1).over(holding_year, order_by="date").fill_null(1.0)
             ),
@@ -11267,9 +11331,11 @@ def build_daily_return_data(
         days (build_trading_day_returns), whatever its daily flags: the monthly
         holdings already decide what is held, and a US class kept on its previous
         month's flags (in_sample_at_period_start_or_end) earns its returns to month
-        end. A day without a return earns 0: a stock that stops trading mid-month is
-        held at its last price to month end, as its monthly return is, and a return
-        spanning days without a row is kept whole.
+        end; a holding not in the sample at the month start has no monthly weight
+        (in_sample_at_start), so no daily rows. A day without a return earns 0: a
+        stock that stops trading mid-month is held at its last price to month end,
+        as its monthly return is, and a return spanning days without a row is kept
+        whole.
     Steps:
         1) The monthly rows with a return and a positive weight.
         2) The held rows on each trading day of their month, with the security's
