@@ -850,7 +850,9 @@ def _write_raw_msf(test_paths, rows: list[tuple]) -> None:
             "mthprcdt": pl.Date,
         },
         orient="row",
-    ).write_parquet(test_paths.raw_tables_dir / "crsp_msf_v2.parquet")
+    ).with_columns(tradingstatusflg=pl.lit("A"), conditionaltype=pl.lit("RW")).write_parquet(
+        test_paths.raw_tables_dir / "crsp_msf_v2.parquet"
+    )
     _write_security_info(test_paths, [])
 
 

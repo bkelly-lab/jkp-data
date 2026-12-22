@@ -258,9 +258,9 @@ ROLLING_DAILY_SPECS: list[tuple[str, int, list[str]]] = [
 # fiscal-record timing (link_accounting_to_securities).
 US_EXCNTRY = "USA"
 
-# Minimums of the FF factor builder: min firms per (excntry,
-# formation date) for breakpoints, and per (excntry, date, bucket) for the VW
-# legs. Applied in every country.
+# Minimums of the factor builders: min firms per (excntry, formation date) for
+# breakpoints, and per (excntry, date, bucket) for the VW legs. The FF, HXZ and DHS
+# builders apply them in every country; SY has its own SY_MIN_* rules.
 FACTOR_MIN_STOCKS_BP = 10
 FACTOR_MIN_STOCKS_PF = 3
 
@@ -321,6 +321,35 @@ FF_CCM_BACKDATE_MAX_YEARS = 5
 # their frequency stops falling, and 15% of them are dated after the firm had
 # already announced a later period, against 2-3% in months 7-12.
 ANNOUNCEMENT_MAX_LAG_MONTHS = 12
+
+# ============================================================================
+# HXZ q-factor pipeline (gen_hxz_data)
+# ============================================================================
+
+# First month of the HXZ factors. US: January 1972, the start of Hou, Xue and
+# Zhang (2015), set by the coverage of quarterly announcement dates and book equity;
+# the pre-1972 Roe rule of Hou, Mo, Xue and Zhang (2019) is not used.
+# Ex US: 1967.
+HXZ_US_START = date(1972, 1, 1)
+HXZ_ROW_START = date(1967, 1, 1)
+
+# US quarterly Roe is usable from the month after its announcement (rdq) to this
+# many months after the fiscal quarter end. HXZ require the quarter end within six
+# months before formation, which is the end of the month before the holding month,
+# so a quarter ending in month m serves holding months up to m + 7.
+HXZ_US_ROE_MAX_LAG_MONTHS = 7
+
+# Announcement timing of reports (report_windows; Stambaugh and Yuan's timing, used
+# by HXZ's ex-US Roe and the SY builder): a report without a valid announcement date
+# counts as announced at the end of this many months after its period end, so it is
+# usable from the month after.
+REPORT_FALLBACK_MONTHS = 3
+# A report is stale this many months after its period end plus the firm's reporting
+# interval (the months since its previous report, at most 12).
+REPORT_STALE_EXTRA_MONTHS = 3
+# A quarterly ratio of a flow (income) times this is on the annual scale of the annual
+# reports it is sorted with.
+QTR_TO_ANNUAL_SCALE = 4
 
 # Floor on the standard deviation of raw USD `ret` over a rolling window. At or
 # below it the window counts as constant and the return-based statistics

@@ -1,4 +1,4 @@
-"""Shared helpers for the FF golden test.
+"""Shared helpers for the FF and HXZ golden tests.
 
 Two responsibilities:
   1. Stage the synthetic WRDS-shaped inputs into a DataPaths layout.
@@ -11,11 +11,13 @@ Synthetic input layout (generated into a temp dir by ``generate_synthetic_wrds``
   market_returns_daily.parquet                     -> interim_dir
   comp_fundq.parquet, ibes_actu_epsint.parquet,
   comp_security.parquet, comp_g_security.parquet   -> raw_tables_dir
+  HXZ only: acc_std_qtr.parquet                    -> interim_dir
 """
 
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -23,7 +25,7 @@ import numpy as np
 import polars as pl
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Iterator
 
     from jkp.data.paths import DataPaths
 
@@ -42,8 +44,20 @@ INTERIM_FILES: tuple[str, ...] = (
     "world_dsf.parquet",
     "acc_std_ann.parquet",
     "achars_world.parquet",
+    "acc_std_qtr.parquet",
     "market_returns_daily.parquet",
 )
+
+
+@contextmanager
+def cwd(path: Path) -> Iterator[None]:
+    """Temporarily chdir into ``path`` (gen_hxz_data writes relative output paths)."""
+    prev = Path.cwd()
+    os.chdir(path)
+    try:
+        yield
+    finally:
+        os.chdir(prev)
 
 
 def stage_synthetic_slices(paths: DataPaths, src_dir: Path) -> None:
