@@ -58,6 +58,17 @@ as it does in main.py.
   portfolios (`compute_ff_june_exits`). A US share class leaves alone, taking its
   value out of its company's weight. A month in which the whole country has no
   data doesn't count. UMD is re-formed every period and has no such rule.
+- **Sample timing, every country:** CRSP's and JKP's sample flags are set as of
+  month end. A stock-month is in the universe when the stock was in the sample
+  at the end of that month or of the previous month, so a stock that delists or
+  leaves its exchange during a month keeps that month's return. A factor holds a
+  month's return only when the stock was in the sample at the end of the previous
+  month (`in_sample_at_start`, `load_factor_universe`), since whether it is in
+  the sample at the end of the month is not known when the portfolio is formed.
+  A month in the universe only through its month-end flags still serves
+  formation, breakpoints, the momentum signal and the characteristics. A security
+  not held for this reason leaves its B/M, OP and INV portfolios until the next
+  June, as for any missing month.
 - **Formation, every country:** June ME from the June row and Dec ME from the
   December t-1 row, with no fallback to earlier months, so a stock halted over
   June or December leaves that year's sorts. The B/M, OP and INV sorts also need

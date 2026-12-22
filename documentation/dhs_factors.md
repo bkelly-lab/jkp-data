@@ -184,8 +184,10 @@ announcement's value until that value's age limit.
 - **Universe:** the Fama-French builder's universe (`load_factor_universe`): in the
   US, CRSP CIZ common shares of US companies on NYSE, AMEX and NASDAQ;
   elsewhere, JKP's main sample. A stock is in the sample for a month if it was
-  in the sample at the start of that month, so a stock that leaves its exchange
-  during the month keeps that month's return.
+  in the sample at the start or the end of that month, so a stock that leaves its
+  exchange during the month keeps that month's return. A month's return is held
+  only when the stock was in the sample at the start of the month
+  (`in_sample_at_start`); a month in the sample only at its end serves the sorts.
 - **Unit:** the security (in the US the share class, CRSP permno), sorted and
   weighted by its own ME. In the US, a Compustat report reaches the securities
   that carry its gvkey in `world_msf` at its fiscal year end.

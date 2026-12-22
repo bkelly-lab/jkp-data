@@ -21,6 +21,7 @@ from jkp.data.aux_functions import (
     assign_dhs_fin_portfolios,
     assign_dhs_pead_portfolios,
     build_dhs_panel,
+    build_dhs_return_data,
     compute_dhs_factor_returns,
     compute_dhs_issuance_characteristics,
     compute_dhs_pead_signal,
@@ -109,6 +110,7 @@ class TestBuildDhsPanel:
 
         assert out["me_lag1"].to_list() == [None, 10.0]
         assert out["bp_pool"].to_list() == [True, False]
+        assert out["in_sample_at_start"].to_list() == [False, True]
 
     def test_us_stale_price_has_no_me(self, test_paths):
         """February's CRSP price is from before the month's last trading day: the row
@@ -653,6 +655,17 @@ class TestAssignDhsPeadPortfolios:
         )
 
         assert out.is_empty()
+
+
+def test_return_not_held_without_sample_at_start():
+    """build_dhs_return_data: a month whose stock was out of the sample at the
+    previous month end has no weight; the row stays."""
+    panel = _panel([{"id": 1, "date": _JUL}, {"id": 2, "date": _JUL}]).with_columns(
+        in_sample_at_start=pl.Series([True, False])
+    )
+    ports = pl.DataFrame({"id": [1, 2], "date": [_JUL, _JUL], "fin_port": ["SL", "SL"]})
+    out = build_dhs_return_data(panel, ports, ports.rename({"fin_port": "pead_port"}))
+    assert dict(out.select("id", "w").iter_rows()) == {1: 5.0, 2: None}
 
 
 class TestComputeDhsFactorReturns:
