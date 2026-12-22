@@ -10315,8 +10315,8 @@ def move_to_trading_days(paths: DataPaths, universe: pl.LazyFrame) -> pl.LazyFra
         trading day, or its last when none follows; rows in a month without
         trading days drop. A security's rows that land on one trading day combine
         into one: the compounded return (null when every return is null), a
-        ret_lag_dif spanning from the date before the first row to the last, the
-        latest non-null ME, and every other column from the latest row. Only the
+        ret_lag_dif spanning from the date before the first row that has one to
+        the last row (null when none has one), the latest non-null ME, and every other column from the latest row. Only the
         (security, trading day) pairs with a moved row are aggregated; the rows
         already alone on a trading day pass through unchanged.
     Steps:
@@ -10362,8 +10362,11 @@ def move_to_trading_days(paths: DataPaths, universe: pl.LazyFrame) -> pl.LazyFra
                 (1.0 + pl.col("ret").fill_null(0.0)).product() - 1.0
             ),
             me=pl.col("me").drop_nulls().last(),
-            ret_lag_dif=pl.col("ret_lag_dif").first()
-            + (pl.col("date").last() - pl.col("date").first()).dt.total_days(),
+            ret_lag_dif=pl.col("ret_lag_dif").drop_nulls().first()
+            + (
+                pl.col("date").last()
+                - pl.col("date").filter(pl.col("ret_lag_dif").is_not_null()).first()
+            ).dt.total_days(),
         )
     )
     return pl.concat(
