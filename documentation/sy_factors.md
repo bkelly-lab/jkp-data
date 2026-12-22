@@ -190,6 +190,12 @@ aux_functions.py:
   at its end are not known when the portfolio is formed; a month in the sample
   only at its end serves the rankings and breakpoints. In the US, active and
   regular-way trading is required at the month end, as CIZ reports it there.
+- **Screens at formation:** the portfolios of month t hold the stocks that were
+  in SY's universe at the end of t-1 (in the US: active and regular-way trading,
+  a price, a return and a positive ME then, and a price above $5), and keep
+  their month-t return, a delisting return included. A stock that delists or
+  loses its price during t is not dropped from t with information from after
+  the sort; a stock with no return in t is left out of that month's returns.
 
 ## Choices for countries outside the US and for this data set
 
@@ -221,8 +227,16 @@ aux_functions.py:
   was dropped: 25 countries outside the US had at least 120 months of factors.
   Taking both breakpoints from one pool gives 33, and matches the FF, HXZ and DHS
   factors, whose characteristic and size breakpoints share a pool.
+- **Annual anomaly timing, ex US:** a report sorts no earlier than the month
+  after its announcement (the announcement dates below), and otherwise from the
+  5th month after its fiscal year end, as in the US; a report without an
+  announcement date keeps the 5th month. Its last month stays the 16th, so a
+  report is not sorted on before it is public. The FF, HXZ and DHS
+  factors likewise use outside the US only the reports announced by their June
+  sort.
 - **Annual anomalies outside US CRSP:** ex US and for US securities from
-  Compustat, the link and timing are the US CRSP ones, but SY's screens on
+  Compustat, the link is the US CRSP one (and the timing too, except for the
+  announcement rule above outside the US), but SY's screens on
   report items do not apply: the values are JKP's, with its fallbacks for
   missing items. These US securities are never in SY's universe; they have
   scores, placed into the US breakpoints, but are not in the factors.

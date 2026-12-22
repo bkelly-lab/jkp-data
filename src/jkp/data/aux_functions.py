@@ -15318,20 +15318,24 @@ def build_sy_panel(universe: pl.LazyFrame) -> pl.DataFrame:
         ME (me_lag1), absolute price, size group and NYSE listing of the previous calendar
         month when the security was in the universe then (null after a gap), and two
         sample flags, keyed on date (the universe's eom). held, the stocks the portfolios
-        of month date hold: a universe month
-        with a return and a positive me_lag1 whose previous universe month had a price
-        above $5 (US) or was not a nano cap (elsewhere). ranked, the stocks the
-        percentiles of a score dated date are ranked among, known at its end: a
-        universe month with a positive ME and a price, the price above $5 (US) or the
-        stock not a nano cap (elsewhere), all in that month.
+        of month date hold, judged when they are formed: a stock in the sample at the
+        start of the month (in_sample_at_start) whose previous calendar month was in SY's
+        universe with a positive ME and a price above $5 (US) or not a nano cap
+        (elsewhere). The US universe's month-end screens (active_rw, a price, a return and
+        a positive ME) are thus applied at t-1, and a held stock keeps its month-t
+        return, a delisting return included, whatever its status at the end of t; a
+        null return at t only leaves it out of that month's portfolio returns. ranked,
+        the stocks the percentiles of a score dated date are ranked among, known at its
+        end: a universe month with a positive ME and a price, the price above $5 (US) or
+        the stock not a nano cap (elsewhere), all in that month.
     Steps:
-        1) Lags within (id, sy_univ) (previous_month_value); null outside the universe.
+        1) Lags: the previous calendar month's values when that month was in the
+           universe (previous_month_value), whether or not this month is.
         2) held and ranked.
     Output:
         Eager: the universe columns, eom renamed date, plus me_lag1, prc_lag1,
         size_grp_lag1, nyse_lag1, held and ranked.
     """
-    by = ["id", "sy_univ"]
     passes_screen_lag1 = (
         pl.when("us")
         .then(pl.col("prc_lag1") > SY_US_MIN_PRC)
@@ -15345,13 +15349,12 @@ def build_sy_panel(universe: pl.LazyFrame) -> pl.DataFrame:
     return (
         universe.rename({"eom": "date"})
         .with_columns(
-            pl.when("sy_univ").then(previous_month_value(c, by)).alias(f"{c}_lag1")
+            previous_month_value(pl.when("sy_univ").then(pl.col(c)), "id").alias(f"{c}_lag1")
             for c in ("me", "prc", "size_grp", "nyse")
         )
         .with_columns(
             held=(
-                pl.col("sy_univ")
-                & pl.col("ret").is_not_null()
+                pl.col("in_sample_at_start")
                 & (pl.col("me_lag1") > 0)
                 & pl.col("prc_lag1").is_not_null()
                 & passes_screen_lag1
@@ -15425,7 +15428,11 @@ def compute_sy_annual_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
     Description:
         SY's seven annual anomalies from JKP's annual characteristics (SY_ANNUAL_JKP_CHAR), a
         report sorting months SY_LAG_M + 1 to SY_LAG_M + 12 after its fiscal year-end and the
-        latest report winning.
+        latest report winning. Outside the US a report sorts only once it has been
+        announced, as in the FF, HXZ and DHS factors (add_known_at_june): its first month is
+        the later of SY_LAG_M + 1 months after its fiscal year-end and the month after its
+        announcement (_report_announcements); a report without an announcement date keeps
+        SY_LAG_M + 1. US securities keep SY's fixed lag.
     Steps:
         1) The reports with their values and raw-item screens (select_sy_annual_reports);
            linked_year_before, a CRSP security carrying the gvkey in the fiscal year-end
@@ -15436,7 +15443,10 @@ def compute_sy_annual_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
            us_items_reported; ASSET_GROWTH, INVASSET, NOA, STOCK_ISSUE linked_year_before;
            OSCORE act_lct_reported and linked_year_before. Other securities keep JKP's
            values.
-        4) Per security-month and anomaly, the value of the latest report with one whose
+        4) First sorting month: SY_LAG_M + 1 months after the fiscal year-end, outside the
+           US no earlier than the month after the announcement; a report announced too late
+           to sort any month drops.
+        5) Per security-month and anomaly, the value of the latest report with one whose
            window holds the month (ties: lowest gvkey): a backward as-of join from the month
            to the reports' first sorting month, the report's months running to SY_LAG_M + 12
            after its fiscal year-end.
@@ -15482,16 +15492,26 @@ def compute_sy_annual_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
         "OSCORE": pl.col("act_lct_reported") & pl.col("linked_year_before"),
         "STOCK_ISSUE": pl.col("linked_year_before"),
     }
+    lag_start = pl.col("datadate").dt.offset_by(f"{SY_LAG_M + 1}mo").dt.month_end()
+    after_announcement = pl.col("announced").dt.offset_by("1mo").dt.month_end()
     reports = (
         select_sy_annual_reports(paths)
         .join(linked_year_before, on=["gvkey", "fye"], how="left")
         .with_columns(pl.col("linked_year_before").fill_null(False))
+        .join(
+            _report_announcements(paths).with_columns(pl.col("gvkey").cast(pl.Utf8)),
+            on=["gvkey", "fye"],
+            how="left",
+        )
         .join(security_gvkeys, left_on=["gvkey", period_end], right_on=["gvkey", "eom"])
         .select(
             "id",
             "gvkey",
             "datadate",
-            pl.col("datadate").dt.offset_by(f"{SY_LAG_M + 1}mo").dt.month_end().alias("start"),
+            pl.when(pl.col("us").fill_null(False))
+            .then(lag_start)
+            .otherwise(pl.max_horizontal(lag_start, after_announcement))
+            .alias("start"),
             pl.col("datadate").dt.offset_by(f"{SY_LAG_M + 12}mo").dt.month_end().alias("end"),
             *(
                 pl.when(~(pl.col("us") & pl.col("crsp")).fill_null(False) | us_screen[a])
@@ -15500,6 +15520,7 @@ def compute_sy_annual_anomalies(paths: DataPaths, universe: pl.LazyFrame) -> pl.
                 for a in annual
             ),
         )
+        .filter(pl.col("start") <= pl.col("end"))
     )
     months = universe.select("id", "eom").sort("eom")
     for a in annual:

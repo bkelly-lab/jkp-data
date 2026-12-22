@@ -473,7 +473,9 @@ class TestBuildPanel:
                 orient="row",
             )
             .lazy()
-            .with_columns(nyse=pl.lit(False), us=pl.col("excntry") == "USA")
+            .with_columns(
+                nyse=pl.lit(False), us=pl.col("excntry") == "USA", in_sample_at_start=pl.lit(True)
+            )
         )
 
     def test_lags_need_the_previous_calendar_month(self) -> None:
@@ -493,10 +495,25 @@ class TestBuildPanel:
         )
         out = build_sy_panel(u).sort("date")
         # Jan has no earlier universe month; Feb lags Jan (price 10 > 5); Mar is outside the
-        # universe; Apr's previous universe month is Feb, not March, so it has no lags.
-        assert out["me_lag1"].to_list() == [None, 100.0, None, None]
-        assert out["prc_lag1"].to_list() == [None, 10.0, None, None]
+        # universe but lags Feb (price 4, not held); Apr's previous month, March, is outside
+        # the universe, so it has no lags.
+        assert out["me_lag1"].to_list() == [None, 100.0, 200.0, None]
+        assert out["prc_lag1"].to_list() == [None, 10.0, 4.0, None]
         assert out["held"].to_list() == [False, True, False, False]
+
+    def test_held_is_judged_at_formation(self) -> None:
+        """A US stock in the universe at the end of January is held in February with
+        its February return even though it fails the universe's month-end screens then
+        (here: it delists, with no ME or price at the end of February)."""
+        jan, feb = date(2000, 1, 31), date(2000, 2, 29)
+        u = self._universe(
+            [
+                (1, "USA", jan, 0.01, 100.0, 10.0, None, True),
+                (1, "USA", feb, -0.3, None, None, None, False),
+            ]
+        )
+        out = build_sy_panel(u).filter(pl.col("date") == feb)
+        assert out.select("held", "ret", "me_lag1").row(0) == (True, -0.3, 100.0)
 
     def test_us_price_screen_is_strictly_above_five(self) -> None:
         jan, feb = date(2000, 1, 31), date(2000, 2, 29)
@@ -522,11 +539,11 @@ class TestBuildPanel:
                 (3, XX, jan, 0.0, 0.0, 1.0, "small", True),  # zero ME at t-1
                 (3, XX, feb, 0.0, 100.0, 1.0, "small", True),
                 (4, XX, jan, 0.0, 100.0, 1.0, "small", True),
-                (4, XX, feb, None, 100.0, 1.0, "small", True),  # no return
+                (4, XX, feb, None, 100.0, 1.0, "small", True),  # no return: held, earns none
             ]
         )
         out = build_sy_panel(u).filter(pl.col("date") == feb).sort("id")
-        assert out["held"].to_list() == [False, True, False, False]
+        assert out["held"].to_list() == [False, True, False, True]
         assert out["size_grp_lag1"].to_list() == ["nano", "small", "small", "small"]
 
 
@@ -884,10 +901,11 @@ class TestComputeSyRoaExUs:
         assert not any(i == 4 for i, _ in out)
 
 
-def _annual_inputs(paths: DataPaths) -> None:
+def _annual_inputs(paths: DataPaths, ann: list[tuple] = ()) -> None:
     """Four firms with one annual report (FYE 1999-12-31, NOA 0.5, GP_ADJ 0.3) each:
     G1 US CRSP (id 1), G2 US Compustat (id 2), G3 ex US (id 3), G4 US CRSP with SY's
-    linked screen met (id 4: linked acc_std_ann reports at FYE and 12 months earlier)."""
+    linked screen met (id 4: linked acc_std_ann reports at FYE and 12 months earlier).
+    ann: (gvkey, datadate, rdq) for announcement_dates."""
     msf = []
     for i, c, src in [(1, USA, 1), (2, USA, 0), (3, XX, 0), (4, USA, 1)]:
         for e in (D(1998, 12, 31), D(1999, 12, 31), D(2000, 6, 30)):
@@ -939,6 +957,11 @@ def _annual_inputs(paths: DataPaths) -> None:
     )
     _write(
         paths,
+        "announcement_dates.parquet",
+        pl.DataFrame(list(ann), schema={"gvkey": pl.Utf8, "datadate": T, "rdq": T}, orient="row"),
+    )
+    _write(
+        paths,
         "market_chars_m.parquet",
         pl.DataFrame(
             {"id": [1], "eom": [D(2000, 6, 30)], "ret_12_1": [None], "eqnpo_12m": [None]},
@@ -985,6 +1008,20 @@ class TestComputeSyAnnualAnomalies:
         universe = _msf_universe(test_paths).filter(pl.col("id").is_in([3, 5]))
         out = compute_sy_annual_anomalies(test_paths, universe)
         assert out["id"].to_list() == [3]
+
+    @pytest.mark.parametrize(
+        ("rdq", "ex_us_sorts"), [(D(2000, 3, 15), True), (D(2000, 6, 1), False)]
+    )
+    def test_ex_us_report_sorts_from_the_month_after_its_announcement(
+        self, test_paths: DataPaths, rdq: date, ex_us_sorts: bool
+    ) -> None:
+        """The FYE 1999 reports sort from May 2000. Announced in March, the ex-US report
+        (id 3) sorts in June 2000; announced in June, it first sorts in July. The US
+        report of G2 (id 2), announced in June, keeps SY's fixed lag."""
+        fye = D(1999, 12, 31)
+        _annual_inputs(test_paths, ann=[("G2", fye, rdq), ("G3", fye, rdq)])
+        out = compute_sy_annual_anomalies(test_paths, _msf_universe(test_paths))
+        assert out["id"].sort().to_list() == ([1, 2, 3, 4] if ex_us_sorts else [1, 2, 4])
 
 
 class TestSyMarketAnomalies:
