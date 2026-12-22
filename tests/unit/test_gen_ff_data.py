@@ -1363,9 +1363,38 @@ class TestBuildFFFirmPanel:
             ],
         )
         _write_world_msf(test_paths, [{"id": 1, "eom": day}])
+        _write_market_days(test_paths, US_EXCNTRY, [day])
         out = build_ff_firm_panel(test_paths, "daily")
         # Daily primaryexch comes from raw CIZ: permno 2 trades on exchange X.
         assert out.select("id", "ret", "me").rows() == [(1, -0.29, 10.0)]
+
+    def test_daily_rows_move_to_trading_days(self, test_paths, tolerance):
+        """Outside the US, a row on a date the market factor drops moves to the
+        month's next trading day (or its last), compounding with that day's row;
+        a month without trading days drops."""
+        d1, d2, d3, d4 = (date(2020, 6, d) for d in (1, 2, 3, 30))
+        july = date(2020, 7, 1)
+        _write_raw_dsf(test_paths, d1, ["N"])
+        gbr = {"excntry": "GBR", "source_crsp": 0, "id": 100}
+        _write_world_dsf(
+            test_paths,
+            [
+                gbr | {"date": d1, "eom": d4, "me": 10.0, "ret": 0.10, "ret_lag_dif": 3},
+                gbr | {"date": d2, "eom": d4, "me": 11.0, "ret": 0.10, "ret_lag_dif": 1},
+                gbr | {"date": d3, "eom": d4, "me": None, "ret": None, "ret_lag_dif": 1},
+                gbr | {"date": july, "eom": date(2020, 7, 31), "ret": 0.5, "ret_lag_dif": 1},
+            ],
+        )
+        _write_world_msf(test_paths, [{"id": 1, "eom": d4}])
+        # June 2 is GBR's only trading day: June 1 moves forward to it, June 3 back
+        # to it as the month's last; July has none.
+        _write_market_days(test_paths, "GBR", [d2])
+        out = build_ff_firm_panel(test_paths, "daily").sort("date")
+        rows = out.select("date", "ret", "me", "ret_lag_dif").rows()
+        assert [r[0] for r in rows] == [d2]
+        np.testing.assert_allclose(rows[0][1], 1.1 * 1.1 - 1.0, **tolerance.STANDARD)
+        # ME of the latest row with one; the return spans from 3 days before June 1
+        assert rows[0][2:] == (11.0, 5)
 
     @staticmethod
     def _write_ex_us(test_paths, rows: list[dict]) -> None:
