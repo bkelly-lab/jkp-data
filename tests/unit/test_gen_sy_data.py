@@ -334,8 +334,38 @@ def _legs(
 
 def _return_data(assignments: pl.DataFrame, returns: pl.DataFrame) -> pl.DataFrame:
     """build_sy_return_data on a panel whose sample rows are the returns rows."""
-    panel = returns.select("id", "date", "ret", me_lag1="w", held=pl.lit(True))
+    panel = returns.select(
+        "id", "date", "ret", me_lag1="w", held=pl.lit(True), in_sample_at_start=pl.lit(True)
+    )
     return build_sy_return_data(assignments, panel)
+
+
+def test_return_not_held_without_sample_at_start() -> None:
+    """A held month whose stock was out of the sample at the previous month end has
+    no weight; the row stays."""
+    eom = date(2000, 1, 31)
+    assignments = pl.DataFrame(
+        {
+            "id": [1, 2],
+            "excntry": [XX, XX],
+            "date": [eom, eom],
+            "leg": ["mgmt", "mgmt"],
+            "port_size": [1, 1],
+            "port_var": [1, 1],
+        }
+    )
+    panel = pl.DataFrame(
+        {
+            "id": [1, 2],
+            "date": [eom, eom],
+            "ret": [0.01, 0.02],
+            "me_lag1": [10.0, 20.0],
+            "held": [True, True],
+            "in_sample_at_start": [True, False],
+        }
+    )
+    out = build_sy_return_data(assignments, panel)
+    assert dict(out.select("id", "w").iter_rows()) == {1: 10.0, 2: None}
 
 
 def _monthly(assignments: pl.DataFrame, returns: pl.DataFrame) -> pl.DataFrame:

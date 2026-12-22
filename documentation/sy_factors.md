@@ -185,8 +185,11 @@ aux_functions.py:
   (`load_factor_universe`): a stock-month is kept when the listing conditions (US:
   common share, US-incorporated, NYSE, AMEX or NASDAQ; ex US: JKP's main
   sample) hold at the start or the end of the month, so a stock that delists
-  mid-month keeps that month's return. In the US, active and regular-way
-  trading is required at the month end, as CIZ reports it there.
+  mid-month keeps that month's return. The return is held only when the
+  conditions held at the start of the month (`in_sample_at_start`), since those
+  at its end are not known when the portfolio is formed; a month in the sample
+  only at its end serves the rankings and breakpoints. In the US, active and
+  regular-way trading is required at the month end, as CIZ reports it there.
 
 ## Choices for countries outside the US and for this data set
 

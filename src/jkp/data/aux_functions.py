@@ -15242,7 +15242,9 @@ def load_sy_universe(paths: DataPaths) -> pl.LazyFrame:
         CRSP's with delisting returns, prepare_crsp_sf); a return spanning a gap
         (ret_lag_dif != 1) is null. The universe (sy_univ) is the Fama-French one
         (load_factor_universe): the listing conditions hold at the start or the end of the
-        month, so a stock that delists mid-month keeps its last return. A US row also
+        month, so a stock that delists mid-month keeps its last return; the return is
+        held only when they held at the start (in_sample_at_start, false outside the
+        Fama-French universe; build_sy_return_data). A US row also
         needs CIZ's active, regular-way status at the month end (active_rw), SY's
         remaining screen, and a price, a return and positive ME; elsewhere the row is
         from SY_EXUS_START.
@@ -15254,11 +15256,11 @@ def load_sy_universe(paths: DataPaths) -> pl.LazyFrame:
            price, return and positive ME; elsewhere from SY_EXUS_START, with a country).
     Output:
         Lazy [id, gvkey, excntry, eom, size_grp, source_crsp, ret, me, prc, us, crsp,
-        sy_univ, main_sample, scored, nyse].
+        sy_univ, main_sample, scored, nyse, in_sample_at_start].
     """
     us = pl.col("excntry") == US_EXCNTRY
     factor_universe = load_factor_universe(paths, "monthly").select(
-        "active_rw", id="sec", eom="date", in_ff=pl.lit(True)
+        "active_rw", "in_sample_at_start", id="sec", eom="date", in_ff=pl.lit(True)
     )
     in_ff = pl.col("in_ff").fill_null(False)
     has_price_ret_me = (
@@ -15297,6 +15299,7 @@ def load_sy_universe(paths: DataPaths) -> pl.LazyFrame:
             .otherwise((pl.col("eom") >= SY_EXUS_START) & pl.col("excntry").is_not_null())
             .fill_null(False),
             nyse=(us & (pl.col("primaryexch") == "N")).fill_null(False),
+            in_sample_at_start=pl.col("in_sample_at_start").fill_null(False),
         )
     )
 
@@ -16088,7 +16091,8 @@ def build_sy_return_data(
     Description:
         The monthly holdings of the SY factors: each held stock-month of the panel in a
         portfolio of some leg, with its return, its weight (me_lag1, the ME at the end of
-        the previous month) and its portfolio in each leg (<port_size><port_var>,
+        the previous month; null unless the stock was in the sample then,
+        in_sample_at_start) and its portfolio in each leg (<port_size><port_var>,
         e.g. "13"; null where the leg does not hold it). The daily holdings are these
         (build_daily_return_data with the monthly weight on every day, as Stambaugh and
         Yuan's daily factors).
@@ -16112,7 +16116,9 @@ def build_sy_return_data(
             for leg in ("mgmt", "perf", "smb")
         )
         .join(
-            monthly_panel.lazy().filter("held").select("id", "date", "ret", "me_lag1"),
+            monthly_panel.lazy()
+            .filter("held")
+            .select("id", "date", "ret", "me_lag1", "in_sample_at_start"),
             on=["id", "date"],
         )
         .select(
@@ -16120,7 +16126,7 @@ def build_sy_return_data(
             "id",
             "date",
             "ret",
-            pl.col("me_lag1").alias("w"),
+            pl.when("in_sample_at_start").then(pl.col("me_lag1")).alias("w"),
             "mgmt_port",
             "perf_port",
             "smb_port",
