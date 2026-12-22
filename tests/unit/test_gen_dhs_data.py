@@ -77,9 +77,11 @@ def _ports(out: pl.DataFrame, col: str, when: date) -> dict[int, str]:
 class TestBuildDhsPanel:
     """build_dhs_panel: the authors' stock-month filters on the FF universe."""
 
-    def test_months_need_a_return_and_positive_me(self, test_paths):
-        """Security 1's February (no return) and security 2's January (ME 0) drop;
-        March's weight needs February's kept row, so it is null."""
+    def test_me_screen_judged_at_formation(self, test_paths):
+        """No row drops on its own month's return or ME. Security 1's February (no
+        return) keeps its ME, so March is weighted by it; security 2's January ME of 0
+        is null, so February has no weight; security 3 delists in February with no
+        price at month end and keeps its return, weighted by January's ME."""
         _write_panel_inputs(
             test_paths,
             [
@@ -88,13 +90,23 @@ class TestBuildDhsPanel:
                 {"id": 1, "eom": _MAR, "me": 30.0, **_NYSE},
                 {"id": 2, "eom": _JAN, "me": 0.0, **_NYSE},
                 {"id": 2, "eom": _FEB, "me": 4.0, **_NYSE},
+                {"id": 3, "eom": _JAN, "me": 7.0, **_NYSE},
+                {"id": 3, "eom": _FEB, "me": None, "ret": -0.3, **_NYSE},
             ],
         )
 
         out = build_dhs_panel(test_paths).sort("id", "date")
 
-        assert out.select("id", "date").rows() == [(1, _JAN), (1, _MAR), (2, _FEB)]
-        assert out["me_lag1"].to_list() == [None, None, None]
+        assert out.select("id", "date", "me", "me_lag1").rows() == [
+            (1, _JAN, 10.0, None),
+            (1, _FEB, 20.0, 10.0),
+            (1, _MAR, 30.0, 20.0),
+            (2, _JAN, None, None),
+            (2, _FEB, 4.0, None),
+            (3, _JAN, 7.0, None),
+            (3, _FEB, None, 7.0),
+        ]
+        assert out.filter(pl.col("id") == 3)["ret"].to_list()[1] == -0.3
 
     def test_lags_are_the_previous_months(self, test_paths):
         """February's me_lag1 is January's ME."""

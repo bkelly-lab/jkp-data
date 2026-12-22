@@ -10753,6 +10753,76 @@ def load_factor_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) ->
     )
 
 
+def move_to_trading_days(paths: DataPaths, universe: pl.LazyFrame) -> pl.LazyFrame:
+    """
+    Description:
+        Daily universe rows on their country's trading days, the calendar of the
+        daily holdings (build_trading_day_returns): world_dsf also has dates on
+        which only a few stocks trade, which the market factor drops
+        (drop_non_trading_days). A row on such a date moves to the month's next
+        trading day, or its last when none follows; rows in a month without
+        trading days drop. A security's rows that land on one trading day combine
+        into one: the compounded return (null when every return is null), a
+        ret_lag_dif spanning from the date before the first row to the last, the
+        latest non-null ME, and every other column from the latest row. Only the
+        (security, trading day) pairs with a moved row are aggregated; the rows
+        already alone on a trading day pass through unchanged.
+    Steps:
+        1) Map each (excntry, date) of the universe to a trading day of its country
+           and month: the next one on or after the date (as-of join), else the
+           month's last.
+        2) Aggregate the (excntry, sec, trading day) groups holding a moved row.
+    Output:
+        Lazy, universe's columns, one row per (excntry, id, sec, date), date a
+        trading day.
+    """
+    cols = universe.collect_schema().names()
+    key = ["excntry", "id", "sec", "trading_date"]
+    eom = pl.col("date").dt.month_end()
+    days = (
+        pl.scan_parquet(paths.interim_dir / "market_returns_daily.parquet")
+        .select("excntry", "date", eom=eom)
+        .with_columns(trading_date="date")
+        .sort("date")
+    )
+    trading_date = (
+        universe.select("excntry", "date")
+        .unique()
+        .with_columns(eom=eom)
+        .sort("date")
+        .join_asof(days, on="date", by=["excntry", "eom"], strategy="forward")
+        .join(
+            days.group_by("excntry", "eom").agg(month_last=pl.col("date").max()),
+            on=["excntry", "eom"],
+            how="inner",
+        )
+        .select("excntry", "date", trading_date=pl.coalesce("trading_date", "month_last"))
+    )
+    rows = universe.join(trading_date, on=["excntry", "date"], how="inner")
+    moved = rows.filter(pl.col("date") != pl.col("trading_date")).select(key).unique()
+    combined = (
+        rows.join(moved, on=key, how="semi")
+        .sort([*key, "date"])
+        .group_by(key)
+        .agg(
+            pl.exclude("date", "ret", "me", "ret_lag_dif").last(),
+            ret=pl.when(pl.col("ret").is_not_null().any()).then(
+                (1.0 + pl.col("ret").fill_null(0.0)).product() - 1.0
+            ),
+            me=pl.col("me").drop_nulls().last(),
+            ret_lag_dif=pl.col("ret_lag_dif").first()
+            + (pl.col("date").last() - pl.col("date").first()).dt.total_days(),
+        )
+    )
+    return pl.concat(
+        [
+            frame.with_columns(date="trading_date").select(cols)
+            for frame in (rows.join(moved, on=key, how="anti"), combined)
+        ],
+        how="vertical_relaxed",
+    )
+
+
 def build_ff_firm_panel(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.DataFrame:
     """
     Description:
@@ -10773,9 +10843,12 @@ def build_ff_firm_panel(paths: DataPaths, freq: Literal["monthly", "daily"]) -> 
         still count in the holdings (build_ff_return_data). ret, which the momentum
         signal compounds, takes every row; ret_held, the return UMD holds, only the
         rows in the sample at the start of the period (in_sample_at_start), so it is
-        null when no class was (load_factor_universe).
+        null when no class was (load_factor_universe). Daily rows are on the
+        country's trading days (move_to_trading_days), so the momentum windows
+        count trading days and UMD holds on the dates the other daily factors do.
     Steps:
-        1) load_factor_universe; null me, me_company and prc where last_day_prc is false.
+        1) load_factor_universe, daily on trading days (move_to_trading_days); null
+           me, me_company and prc where last_day_prc is false.
         2) Aggregate to (excntry, id, date).
     Output:
         Eager [excntry, id, date, ret, ret_held, me, prc, ret_lag_dif, bp_pool]; prc
@@ -10792,9 +10865,11 @@ def build_ff_firm_panel(paths: DataPaths, freq: Literal["monthly", "daily"]) -> 
             "ret",
         )
 
+    universe = load_factor_universe(paths, freq)
+    if freq == "daily":
+        universe = move_to_trading_days(paths, universe)
     return (
-        load_factor_universe(paths, freq)
-        .with_columns(pl.when("last_day_prc").then(pl.col("me", "me_company", "prc")))
+        universe.with_columns(pl.when("last_day_prc").then(pl.col("me", "me_company", "prc")))
         .group_by("excntry", "id", "date")
         .agg(
             ret=pl.when(pl.len() == 1).then(pl.col("ret").first()).otherwise(class_vw_ret(ok)),
@@ -13327,27 +13402,30 @@ def build_dhs_panel(paths: DataPaths, first_year: int = DHS_FIRST_YEAR) -> pl.Da
     """
     Description:
         The monthly stock panel of the DHS factors: the FF universe (load_factor_universe),
-        each security its own stock, restricted to the stock-months Daniel, Hirshleifer
-        and Sun keep: a return and a positive ME (price and shares). The universe
-        keeps a month in which the stock was in the sample at its start, so a stock
-        that leaves its exchange that month earns the month's return; their code
-        checks the exchange at month end, which would drop it with information from
-        after the portfolio is formed. For the same reason a month's return is held
-        only when the stock was in the sample at its start (in_sample_at_start,
+        each security its own stock. Daniel, Hirshleifer and Sun keep the
+        stock-months with a return and a positive ME (price and shares); here the
+        ME screen is judged when the portfolio is formed: a stock is sized, sets
+        breakpoints and gives the next month's weight (me_lag1) only from a month
+        with a positive ME, and a stock held in month t keeps its month-t return,
+        a delisting return included, whatever its ME or exchange at the end of t.
+        Judged at t, the screens would drop a stock that delists or loses its price
+        in t with information from after the portfolio is formed, and a null return
+        at t-1 would drop the stock at t. The universe keeps a month in which the
+        stock was in the sample at its start, and a month's return is held only
+        when the stock was in the sample at its start (in_sample_at_start,
         build_dhs_return_data). A US row whose CRSP price is from before the
-        month's last trading day (last_day_prc false) keeps its return but has no ME,
-        as in the FF and HXZ factors: it can't be sized, set breakpoints or give the
-        next month's weight. From first_year (DHS_FIRST_YEAR).
+        month's last trading day (last_day_prc false) has no ME, as in the FF and
+        HXZ factors. From first_year (DHS_FIRST_YEAR).
     Steps:
         1) load_factor_universe; id = the security (sec); a return spanning a gap
            (ret_lag_dif over one month) is null.
-        2) Keep rows with a return and ME > 0; null ME where last_day_prc is false.
+        2) ME null unless positive and last_day_prc.
         3) is_fin from JKP's world_msf (is_financial); fin_june, FIN's financial
            screen at formation: is_fin of the stock's last world_msf month up to the
            June the portfolio was formed (formation_eom), else the month's.
         4) me_lag1, the weight, and fin_lag1, PEAD's financial screen at
-           formation: ME and is_fin of the stock's previous kept row when that row is
-           the previous calendar month, else null.
+           formation: ME and is_fin of the stock's row in the previous calendar
+           month, else null.
     Output:
         Eager [excntry, id, date, ret, me, me_lag1, bp_pool, is_fin, fin_lag1,
         fin_june, in_sample_at_start].
@@ -13367,12 +13445,8 @@ def build_dhs_panel(paths: DataPaths, first_year: int = DHS_FIRST_YEAR) -> pl.Da
             id="sec",
             ret=pl.when(pl.col("ret_lag_dif") <= _max_return_gap("monthly")).then(pl.col("ret")),
         )
-        .filter(
-            pl.col("ret").is_not_null()
-            & (pl.col("me") > 0)
-            & (pl.col("date").dt.year() >= first_year)
-        )
-        .with_columns(me=pl.when("last_day_prc").then(pl.col("me")))
+        .filter(pl.col("date").dt.year() >= first_year)
+        .with_columns(me=pl.when(pl.col("last_day_prc") & (pl.col("me") > 0)).then(pl.col("me")))
         .join(financial.rename({"eom": "date"}), on=["id", "date"], how="left")
         .with_columns(formation_eom=formation_eom())
         # FIN's screen at formation: the stock's last world_msf month up to the June
