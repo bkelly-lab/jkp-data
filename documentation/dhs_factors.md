@@ -236,7 +236,9 @@ announcement's value until that value's age limit.
   same dates as the HXZ Roe outside the US; a semiannual report's value lasts until 9
   months after its period end and an annual one's until 15
   (`ABR_MAX_AGE_MONTHS`), so that the value stays available until the next
-  report is due.
+  report is due. A Compustat report's periodicity is its `rp` (Q quarterly, SA
+  semiannual), and when both sources give the same date the longer limit
+  applies.
 - **US securities without CRSP data:** not in the DHS panel, so never sorted,
   but they get signals under the US rules. Where a US rule gives a signal no
   value and the firm's report under the rules outside the US is from Compustat

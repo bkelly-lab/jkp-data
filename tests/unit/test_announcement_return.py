@@ -214,6 +214,26 @@ class TestAnnouncementReturn:
         expected = (12 + 13 + 14 + 15) / 1000 - 4 * MKT
         assert all(v == pytest.approx(expected, abs=1e-12) for v in abr.values())
 
+    @pytest.mark.parametrize(
+        "rows",
+        [
+            # Compustat's rp SA is semiannual, as IBES's SAN
+            [("comp_na", "002", date(2019, 6, 30), date(2019, 8, 14), "SA")],
+            # a same-day tie of the sources keeps the longer age limit
+            [
+                ("comp_na", "002", date(2019, 6, 30), date(2019, 8, 14), "Q"),
+                ("ibes", "002", date(2019, 6, 30), date(2019, 8, 14), "SAN"),
+            ],
+        ],
+    )
+    def test_compustat_semiannual_and_same_day_ties_last_nine_months(self, test_paths, rows):
+        """GBR's half-year to 2019-06-30, announced 2019-08-14: abr from August 2019 to
+        February 2020, as in the IBES-only case above."""
+        _write_inputs(test_paths, rows)
+        compute_announcement_returns(test_paths)
+        abr = _abr(test_paths, 2)
+        assert (min(abr), max(abr)) == (date(2019, 8, 31), date(2020, 2, 29))
+
     def test_a_date_over_twelve_months_after_the_period_end_is_no_date(self, test_paths):
         """Annual IBES reports: GBR's year to 2018-03-31 announced 13 months later
         (Wednesday 2019-04-17) counts as undated, so it gives no abr; KOR's year to
