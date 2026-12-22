@@ -372,6 +372,9 @@ ABR_REGULAR_DAY_SHARE = 0.5
 # semiannual and 15 for annual reports, our choice, so that the value lasts until the
 # next report is announced (Compustat quarterly reports count as QTR).
 ABR_MAX_AGE_MONTHS = {"QTR": 6, "SAN": 9, "ANN": 15}
+# Compustat's reporting periodicity (comp_fundq rp) as the IBES pdicity code that sets
+# ABR_MAX_AGE_MONTHS; comp_fundq has Q and SA, A is mapped should it appear.
+COMPUSTAT_RP_PERIODICITY = {"Q": "QTR", "SA": "SAN", "A": "ANN"}
 
 # Daniel, Hirshleifer and Sun (2020) factors. First year of the panel in every country;
 # in the US also of Compustat fiscal years (that year's report has no previous year, so

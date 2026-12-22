@@ -45,6 +45,7 @@ from .config import (
     CALENDAR_RUN_MAX_GAP_DAYS,
     CMP_MIN_STD,
     CMP_SIZE_GROUPS,
+    COMPUSTAT_RP_PERIODICITY,
     CORRECTION_SPILL_COMPRESSION,
     CRSP_V_PRICE_CHANGE_TOL,
     DAILY_TURNOVER_FIXED_POINT_SCALE,
@@ -12511,12 +12512,15 @@ def link_announcements_to_securities(paths: DataPaths) -> pl.LazyFrame:
         (Canada's quarterly reports among them), for every security without CRSP
         data, linked through the gvkey in the announcement month. A security keeps
         one announcement per fiscal period end month and rule, the earliest (on the
-        same day, the shortest periodicity), so outside the US a period's date is
-        the earliest of the two sources, as for the HXZ Roe (_report_announcements).
+        same day, the one with the longest age limit), so outside the US a period's
+        date is the earliest of the two sources, as for the HXZ Roe
+        (_report_announcements), and a same-day tie between the sources does not
+        shorten the age limit.
     Steps:
-        1) Announcements with their age limit (ABR_MAX_AGE_MONTHS by periodicity),
-           one row per rule they feed (Compustat both, IBES the ex-US rule) and its
-           link month.
+        1) Announcements with their age limit (ABR_MAX_AGE_MONTHS by periodicity: IBES
+           pdicity, or Compustat's rp mapped to it by COMPUSTAT_RP_PERIODICITY, an
+           unknown rp counting as quarterly), one row per rule they feed (Compustat
+           both, IBES the ex-US rule) and its link month.
         2) Joined to the securities that carried the gvkey in the link month
            (load_security_gvkeys), each rule on its securities (_expand_to_rules).
         3) global_filer: the fiscal period has a Compustat Global report
@@ -12528,7 +12532,9 @@ def link_announcements_to_securities(paths: DataPaths) -> pl.LazyFrame:
     """
     interim = paths.interim_dir
     report_periodicity = (
-        pl.when(pl.col("source") == "comp_na").then(pl.lit("QTR")).otherwise("periodicity")
+        pl.when(pl.col("source") == "comp_na")
+        .then(pl.col("periodicity").replace_strict(COMPUSTAT_RP_PERIODICITY, default="QTR"))
+        .otherwise("periodicity")
     )
     global_periods = (
         pl.concat(
@@ -12576,7 +12582,7 @@ def link_announcements_to_securities(paths: DataPaths) -> pl.LazyFrame:
             how="left",
         )
         .with_columns(period_end=pl.col("datadate").dt.month_end())
-        .sort("id", "us_rule", "period_end", "rdq", "max_age")
+        .sort("id", "us_rule", "period_end", "rdq", "max_age", descending=[*[False] * 4, True])
         .unique(["id", "us_rule", "period_end"], keep="first", maintain_order=True)
         .select(
             "id",
