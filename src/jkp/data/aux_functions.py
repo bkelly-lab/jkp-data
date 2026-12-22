@@ -15334,9 +15334,13 @@ def load_sy_universe(paths: DataPaths) -> pl.LazyFrame:
         Fama-French universe; build_sy_return_data). A US row also
         needs CIZ's active, regular-way status at the month end (active_rw), SY's
         remaining screen, and a price, a return and positive ME; elsewhere the row is
-        from SY_EXUS_START.
+        from SY_EXUS_START. As in the FF, HXZ and DHS builders, a US CRSP row priced
+        before the month's last trading day (last_day_prc false) has no ME and no price,
+        so it is not in the universe, is not ranked or sorted and gets no weight that
+        month. Outside the US nothing changes.
     Steps:
-        1) World rows, the load_factor_universe rows of the month joined on (sec, eom).
+        1) World rows, the load_factor_universe rows of the month joined on (sec, eom);
+           ME and price null on a US CRSP row with last_day_prc false.
         2) sy_univ per row from us (excntry USA); crsp, a CRSP row (with us, the
            securities SY's US screens apply to); nyse, a US NYSE listing; main_sample,
            JKP's main sample; scored, a row that can carry anomaly values and scores (US:
@@ -15347,9 +15351,12 @@ def load_sy_universe(paths: DataPaths) -> pl.LazyFrame:
     """
     us = pl.col("excntry") == US_EXCNTRY
     factor_universe = load_factor_universe(paths, "monthly").select(
-        "active_rw", "in_sample_at_start", id="sec", eom="date", in_ff=pl.lit(True)
+        "active_rw", "in_sample_at_start", "last_day_prc", id="sec", eom="date", in_ff=pl.lit(True)
     )
     in_ff = pl.col("in_ff").fill_null(False)
+    stale_price = (
+        us & (pl.col("source_crsp") == 1) & ~pl.col("last_day_prc").fill_null(True)
+    ).fill_null(False)
     has_price_ret_me = (
         pl.col("prc").is_not_null() & (pl.col("me") > 0) & pl.col("ret").is_not_null()
     )
@@ -15357,6 +15364,7 @@ def load_sy_universe(paths: DataPaths) -> pl.LazyFrame:
         pl.scan_parquet(paths.interim_dir / "world_msf.parquet")
         .with_columns(pl.col("id").cast(pl.Int64))
         .join(factor_universe, on=["id", "eom"], how="left")
+        .with_columns(pl.when(~stale_price).then(pl.col("me", "prc")))
         .select(
             "id",
             pl.col("gvkey").cast(pl.Utf8),

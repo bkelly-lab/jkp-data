@@ -190,6 +190,10 @@ aux_functions.py:
   at its end are not known when the portfolio is formed; a month in the sample
   only at its end serves the rankings and breakpoints. In the US, active and
   regular-way trading is required at the month end, as CIZ reports it there.
+- **Stale prices (US):** as in the FF, HXZ and DHS factors, a CRSP row priced
+  before the month's last trading day (`last_day_prc` false) has no ME and no
+  price. It is not in SY's universe that month, so it is not ranked or sorted
+  and gets no weight. Outside the US nothing changes.
 - **Screens at formation:** the portfolios of month t hold the stocks that were
   in SY's universe at the end of t-1 (in the US: active and regular-way trading,
   a price, a return and a positive ME then, and a price above $5), and keep
