@@ -1394,6 +1394,58 @@ class TestBuildFFFirmPanel:
         # ME of the latest row with one; the return spans from 3 days before June 1
         assert rows[0][2:] == (11.0, 5)
 
+    def _moved_rows(self, test_paths, rows: list[dict]) -> list[tuple]:
+        """Build the daily panel for GBR rows on June 1-3 2020 where June 2 is the
+        only trading day, so every row combines onto June 2."""
+        d1, d2, d3 = (date(2020, 6, d) for d in (1, 2, 3))
+        _write_raw_dsf(test_paths, d1, ["N"])
+        gbr = {"excntry": "GBR", "source_crsp": 0, "id": 100, "eom": date(2020, 6, 30)}
+        _write_world_dsf(test_paths, [gbr | r for r in rows])
+        _write_world_msf(test_paths, [{"id": 1, "eom": date(2020, 6, 30)}])
+        _write_market_days(test_paths, "GBR", [d2])
+        out = build_ff_firm_panel(test_paths, "daily").sort("date")
+        return out.select("date", "ret", "ret_lag_dif").rows()
+
+    def test_moved_row_with_null_ret_and_lag_keeps_the_span(self, test_paths):
+        """A non-US thin-date row with null ret and ret_lag_dif does not null the
+        combined ret_lag_dif: the span runs from the first row that has one."""
+        d1, d2, d3 = (date(2020, 6, d) for d in (1, 2, 3))
+        rows = self._moved_rows(
+            test_paths,
+            [
+                {"date": d1, "ret": None, "ret_lag_dif": None},
+                {"date": d2, "ret": 0.1, "ret_lag_dif": 3},
+                {"date": d3, "ret": None, "ret_lag_dif": 1},
+            ],
+        )
+        assert rows == [(d2, pytest.approx(0.1), 4)]
+
+    def test_moved_row_with_real_return_and_null_lag(self, test_paths):
+        """A moved row with a return but no ret_lag_dif still spans from the first
+        row that has one."""
+        d1, d2 = (date(2020, 6, d) for d in (1, 2))
+        rows = self._moved_rows(
+            test_paths,
+            [
+                {"date": d1, "ret": 0.2, "ret_lag_dif": None},
+                {"date": d2, "ret": 0.1, "ret_lag_dif": 1},
+            ],
+        )
+        assert rows == [(d2, pytest.approx(1.2 * 1.1 - 1.0), 1)]
+
+    def test_moved_group_with_all_null_ret_and_lag_stays_null(self, test_paths):
+        """When every return and every ret_lag_dif of a combined group is null, both
+        stay null."""
+        d1, d2 = (date(2020, 6, d) for d in (1, 2))
+        rows = self._moved_rows(
+            test_paths,
+            [
+                {"date": d1, "ret": None, "ret_lag_dif": None},
+                {"date": d2, "ret": None, "ret_lag_dif": None},
+            ],
+        )
+        assert rows == [(d2, None, None)]
+
     @staticmethod
     def _write_ex_us(test_paths, rows: list[dict]) -> None:
         jun = date(2020, 6, 30)
