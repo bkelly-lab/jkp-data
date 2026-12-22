@@ -10305,6 +10305,76 @@ def load_factor_universe(paths: DataPaths, freq: Literal["monthly", "daily"]) ->
     )
 
 
+def move_to_trading_days(paths: DataPaths, universe: pl.LazyFrame) -> pl.LazyFrame:
+    """
+    Description:
+        Daily universe rows on their country's trading days, the calendar of the
+        daily holdings (build_trading_day_returns): world_dsf also has dates on
+        which only a few stocks trade, which the market factor drops
+        (drop_non_trading_days). A row on such a date moves to the month's next
+        trading day, or its last when none follows; rows in a month without
+        trading days drop. A security's rows that land on one trading day combine
+        into one: the compounded return (null when every return is null), a
+        ret_lag_dif spanning from the date before the first row to the last, the
+        latest non-null ME, and every other column from the latest row. Only the
+        (security, trading day) pairs with a moved row are aggregated; the rows
+        already alone on a trading day pass through unchanged.
+    Steps:
+        1) Map each (excntry, date) of the universe to a trading day of its country
+           and month: the next one on or after the date (as-of join), else the
+           month's last.
+        2) Aggregate the (excntry, sec, trading day) groups holding a moved row.
+    Output:
+        Lazy, universe's columns, one row per (excntry, id, sec, date), date a
+        trading day.
+    """
+    cols = universe.collect_schema().names()
+    key = ["excntry", "id", "sec", "trading_date"]
+    eom = pl.col("date").dt.month_end()
+    days = (
+        pl.scan_parquet(paths.interim_dir / "market_returns_daily.parquet")
+        .select("excntry", "date", eom=eom)
+        .with_columns(trading_date="date")
+        .sort("date")
+    )
+    trading_date = (
+        universe.select("excntry", "date")
+        .unique()
+        .with_columns(eom=eom)
+        .sort("date")
+        .join_asof(days, on="date", by=["excntry", "eom"], strategy="forward")
+        .join(
+            days.group_by("excntry", "eom").agg(month_last=pl.col("date").max()),
+            on=["excntry", "eom"],
+            how="inner",
+        )
+        .select("excntry", "date", trading_date=pl.coalesce("trading_date", "month_last"))
+    )
+    rows = universe.join(trading_date, on=["excntry", "date"], how="inner")
+    moved = rows.filter(pl.col("date") != pl.col("trading_date")).select(key).unique()
+    combined = (
+        rows.join(moved, on=key, how="semi")
+        .sort([*key, "date"])
+        .group_by(key)
+        .agg(
+            pl.exclude("date", "ret", "me", "ret_lag_dif").last(),
+            ret=pl.when(pl.col("ret").is_not_null().any()).then(
+                (1.0 + pl.col("ret").fill_null(0.0)).product() - 1.0
+            ),
+            me=pl.col("me").drop_nulls().last(),
+            ret_lag_dif=pl.col("ret_lag_dif").first()
+            + (pl.col("date").last() - pl.col("date").first()).dt.total_days(),
+        )
+    )
+    return pl.concat(
+        [
+            frame.with_columns(date="trading_date").select(cols)
+            for frame in (rows.join(moved, on=key, how="anti"), combined)
+        ],
+        how="vertical_relaxed",
+    )
+
+
 def build_ff_firm_panel(paths: DataPaths, freq: Literal["monthly", "daily"]) -> pl.DataFrame:
     """
     Description:
@@ -10325,9 +10395,12 @@ def build_ff_firm_panel(paths: DataPaths, freq: Literal["monthly", "daily"]) -> 
         still count in the holdings (build_ff_return_data). ret, which the momentum
         signal compounds, takes every row; ret_held, the return UMD holds, only the
         rows in the sample at the start of the period (in_sample_at_start), so it is
-        null when no class was (load_factor_universe).
+        null when no class was (load_factor_universe). Daily rows are on the
+        country's trading days (move_to_trading_days), so the momentum windows
+        count trading days and UMD holds on the dates the other daily factors do.
     Steps:
-        1) load_factor_universe; null me, me_company and prc where last_day_prc is false.
+        1) load_factor_universe, daily on trading days (move_to_trading_days); null
+           me, me_company and prc where last_day_prc is false.
         2) Aggregate to (excntry, id, date).
     Output:
         Eager [excntry, id, date, ret, ret_held, me, prc, ret_lag_dif, bp_pool]; prc
@@ -10344,9 +10417,11 @@ def build_ff_firm_panel(paths: DataPaths, freq: Literal["monthly", "daily"]) -> 
             "ret",
         )
 
+    universe = load_factor_universe(paths, freq)
+    if freq == "daily":
+        universe = move_to_trading_days(paths, universe)
     return (
-        load_factor_universe(paths, freq)
-        .with_columns(pl.when("last_day_prc").then(pl.col("me", "me_company", "prc")))
+        universe.with_columns(pl.when("last_day_prc").then(pl.col("me", "me_company", "prc")))
         .group_by("excntry", "id", "date")
         .agg(
             ret=pl.when(pl.len() == 1).then(pl.col("ret").first()).otherwise(class_vw_ret(ok)),
