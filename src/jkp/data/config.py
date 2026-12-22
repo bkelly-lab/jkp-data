@@ -249,6 +249,79 @@ ROLLING_DAILY_SPECS: list[tuple[str, int, list[str]]] = [
     ("_1260d", 750, ["mktcorr"]),
 ]
 
+# ============================================================================
+# FF factor pipeline (gen_ff_data)
+# ============================================================================
+
+# ISO-3 code for the United States. The factor builders keep only the CRSP rows of US
+# securities (load_factor_universe) and give a US security, from CRSP or not, French's
+# fiscal-record timing (link_accounting_to_securities).
+US_EXCNTRY = "USA"
+
+# Minimums of the FF factor builder: min firms per (excntry,
+# formation date) for breakpoints, and per (excntry, date, bucket) for the VW
+# legs. Applied in every country.
+FACTOR_MIN_STOCKS_BP = 10
+FACTOR_MIN_STOCKS_PF = 3
+
+# Breakpoint quantiles of the factor builders' 2x3 sorts on a signal: the 30th and
+# 70th percentiles split low, middle and high.
+FACTOR_BP_LO_Q = 0.30
+FACTOR_BP_HI_Q = 0.70
+
+# DuckDB memory cap for build_trading_day_returns. Without it DuckDB sizes itself to
+# the node's RAM rather than the Slurm job's, and is killed instead of spilling.
+TRADING_DAYS_DUCKDB_MEMORY_LIMIT = "200GB"
+
+# The June sorts of the FF builder (ff_sort_definitions keys): B/M, OP, INV.
+FF_JUNE_SORTS = ["bm", "op", "inv"]
+
+# UMD signal window, in periods before the holding period t: the signal compounds the
+# returns from t-250 to t-21 (daily, trading days) and t-12 to t-2 (monthly). Each
+# constant is the offset of the opening price (LOOKBACK) or of the last return (SKIP).
+FF_UMD_DAILY_SKIP = 21
+FF_UMD_DAILY_LOOKBACK = 251
+FF_UMD_MONTHLY_LOOKBACK = 13
+FF_UMD_MONTHLY_SKIP = 2
+
+# UMD minimum rows a stock needs in its momentum window (monthly t-12..t-2, daily
+# t-250..t-21), instead of a row in every period; a trading halt shows up as missing rows.
+FF_UMD_MIN_MONTHS = 6
+FF_UMD_MIN_DAYS = 115
+
+# US NYSE breakpoint-pool screens of the FF builder (load_factor_universe), chosen to match
+# French's NYSE ME breakpoints (ME_Breakpoints.csv); French documents none of them. A class
+# leaves the pool on a date when its NAICS starts with one of FF_US_BP_EXCLUDE_NAICS (5259
+# pooled funds and trusts; 523910 miscellaneous intermediation, most SPACs) or its SIC is in
+# FF_US_BP_EXCLUDE_SIC (6799 investors n.e.c., CRSP's usual SPAC code), and, monthly, when it
+# has no price on the month's last trading day.
+FF_US_BP_EXCLUDE_NAICS = ("5259", "523910")
+FF_US_BP_EXCLUDE_SIC = (6799,)
+
+# Longest gap a daily FF return may span (ret_lag_dif, calendar days); a longer
+# return is nulled. A monthly return may span one month.
+FF_RET_MAX_GAP_DAYS = 5
+# First year of book equity in the Davis-Fama-French Moody's file (load_dff_be).
+DFF_BE_FIRST_YEAR = 1926
+
+# Early-link rule (link_accounting_to_securities): for June formations in
+# [FROM, THROUGH], a US CRSP security whose June row has no gvkey takes the permno's
+# first gvkey when it starts after the formation and within FF_CCM_BACKDATE_MAX_YEARS
+# of it (the cap stops a recycled permno from claiming an old record). Reason:
+# Compustat backfilled the statements of firms added in the mid-1960s for years
+# before their CCM link begins.
+FF_CCM_BACKDATE_FROM = 1963
+FF_CCM_BACKDATE_THROUGH = 1966
+FF_CCM_BACKDATE_MAX_YEARS = 5
+
+# An earnings announcement dated more than this many months after the fiscal
+# year-end counts as no date (_report_announcements), so the report counts as
+# known. Our choice: of the Compustat Global annual reports with a date, 92% are
+# announced within 6 months; dates later than 12 months come almost all from IBES,
+# their frequency stops falling, and 15% of them are dated after the firm had
+# already announced a later period, against 2-3% in months 7-12.
+ANNOUNCEMENT_MAX_LAG_MONTHS = 12
+
 # Floor on the standard deviation of raw USD `ret` over a rolling window. At or
 # below it the window counts as constant and the return-based statistics
 # (betas, residual vols and skews, correlations, residual momentum) are null.
