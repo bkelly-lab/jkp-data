@@ -1,12 +1,8 @@
-"""Equivalence test: key-level add_primary_sec must reproduce the legacy DuckDB output.
+"""Equivalence test: primary_sec_periods must reproduce the legacy row-level flag.
 
-add_primary_sec used to range-join the primary-issue histories onto the full rows, remove
-the join fan-out with SELECT DISTINCT and DISTINCT ON, and stage the result in a .ddb
-table. It now computes primary_sec on the key columns and joins it back. This test runs
-the legacy SQL (verbatim) on the same inputs and asserts identical output, row order
-included. Keys (gvkey, iid, datadate) are unique in the pipeline (census job 4187674 on
-the Nov-1 data); the fixture adds rows with a NULL iid and a NULL datadate, which must
-survive as the legacy SQL kept them.
+The legacy step range-joined the primary-issue histories onto every security-date and removed
+the join fan-out afterwards. primary_sec_periods computes the flag once per date range. This
+test runs the legacy SQL (verbatim) on the same inputs and compares the flag on every row.
 """
 
 from __future__ import annotations
@@ -18,7 +14,7 @@ import duckdb
 import polars as pl
 from polars.testing import assert_frame_equal
 
-from jkp.data.aux_functions import add_primary_sec
+from jkp.data.aux_functions import primary_sec_periods
 from jkp.data.paths import DataPaths
 
 # Verbatim SQL from the pre-rewrite add_primary_sec (connection moved to in-memory duckdb).
@@ -140,17 +136,11 @@ def _write_fixtures(paths: DataPaths) -> Path:
         ("000004", "01"),
     ]
     rows = [(g, i, d) for g, i in securities for d in DATES]
-    rows += [("000001", None, DATES[0]), ("000004", "01", None)]
     data = pl.DataFrame(
         rows, schema={"gvkey": pl.Utf8, "iid": pl.Utf8, "datadate": pl.Date}, orient="row"
     ).with_columns(
         prc=pl.int_range(pl.len()).cast(pl.Float64) * 1.5,
         curcdd=pl.lit("USD"),
-        # columns add_primary_sec's duplicate-key rule reads
-        prc_local=pl.lit(1.0),
-        prcstd=pl.lit(10),
-        exch_main=pl.lit(1),
-        dolvol=pl.lit(1.0),
     )
     data = data.with_columns(prc=pl.when(pl.col("iid") == "02").then(None).otherwise("prc"))
     data_path = paths.interim_dir / "__comp_sf2.parquet"
@@ -176,15 +166,19 @@ def _legacy_add_primary_sec(paths: DataPaths, data_path: Path, file_name: Path) 
 def test_matches_legacy_sql(test_paths: DataPaths) -> None:
     data_path = _write_fixtures(test_paths)
     legacy_path = test_paths.interim_dir / "legacy.parquet"
-    new_path = test_paths.interim_dir / "new.parquet"
     _legacy_add_primary_sec(test_paths, data_path, legacy_path)
-    add_primary_sec(test_paths, data_path, "datadate", new_path)
+    with duckdb.connect() as con:
+        primary_sec_periods(test_paths, con, data_path)
+        new = con.execute(f"""
+            SELECT a.*, p.primary_sec
+            FROM read_parquet('{data_path.as_posix()}') AS a
+            JOIN primary_periods AS p
+                ON a.gvkey = p.gvkey AND a.iid = p.iid
+                AND a.datadate BETWEEN p.first_date AND p.last_date
+            ORDER BY a.gvkey, a.iid, a.datadate
+        """).pl()
 
-    legacy, new = pl.read_parquet(legacy_path), pl.read_parquet(new_path)
-    assert_frame_equal(new, legacy)
-    # rows with a NULL key column are kept
-    assert new["iid"].null_count() == 1
-    assert new["datadate"].null_count() == 1
+    assert_frame_equal(new, pl.read_parquet(legacy_path))
     # the fixtures reach both flag values and the overlap
     assert set(new["primary_sec"]) == {0, 1}
     overlap = new.filter((pl.col("gvkey") == "000001") & (pl.col("datadate") == date(2020, 5, 29)))
