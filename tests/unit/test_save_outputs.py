@@ -236,8 +236,8 @@ OTHER_OUTPUT_FILES = [
     "nyse_cutoffs.parquet",
     "return_cutoffs.parquet",
     "return_cutoffs_daily.parquet",
-    "ap_factors_monthly.parquet",
-    "ap_factors_daily.parquet",
+    "factor_models_monthly.parquet",
+    "factor_models_daily.parquet",
 ]
 
 MONTHLY_RET_COLS = [

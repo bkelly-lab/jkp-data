@@ -937,16 +937,16 @@ mkt\_vw\_cap\_exc & Capped-value-weighted excess market return in USD. \\[1ex]
 
 \end{longtable}}
 
-%--- ap_factors ---
-\subsubsection{\texttt{ap\_factors\_monthly.parquet} / \texttt{ap\_factors\_daily.parquet}}\label{sec:ap-factors}
+%--- factor_models ---
+\subsubsection{\texttt{factor\_models\_monthly.parquet} / \texttt{factor\_models\_daily.parquet}}\label{sec:factor-models}
 \begin{itemize}
-  \item Fama--French three-factor and Hou--Xue--Zhang four-factor asset-pricing factors, one row per country--period.
-  \item Key: \texttt{(excntry, eom)} (monthly) or \texttt{(excntry, date)} (daily).
+  \item The factors of five asset-pricing models, one row per country--period: the market, Fama--French (FF3, FF5 and UMD), Hou--Xue--Zhang (q-factors), Daniel--Hirshleifer--Sun (behavioral) and Stambaugh--Yuan (mispricing). Each model's rules, and our choices outside the US, are in \texttt{documentation/\{ff,hxz,dhs,sy\}\_factors.md}.
+  \item Key: \texttt{(excntry, eom)} (monthly) or \texttt{(excntry, date)} (daily). The rows are those of the market return file; a factor is missing where its model has no return.
 \end{itemize}
 
 {\scriptsize
 \begin{longtable}{@{\extracolsep{\fill}}|l|m{14.2cm}|@{}}
-\caption{\texttt{ap\_factors*.parquet} Data Columns \label{ap-factors-cols}}\\
+\caption{\texttt{factor\_models*.parquet} Data Columns \label{factor-models-cols}}\\
 \hline
 Name & Description \\
 \hline
@@ -962,12 +962,13 @@ Name & Description \\
 
 excntry\rule{0pt}{10pt} & ISO country code. \\[1ex]
 eom / date & End-of-month date or trading date. \\[1ex]
-mktrf & Value-weighted excess market return (same as \texttt{mkt\_vw\_exc}). \\[1ex]
-hml & Fama--French HML (high minus low book-to-market). \\[1ex]
-smb\_ff & Fama--French SMB (small minus big). \\[1ex]
-inv & Hou--Xue--Zhang investment factor. \\[1ex]
-roe & Hou--Xue--Zhang profitability (ROE) factor. \\[1ex]
-smb\_hxz & Hou--Xue--Zhang SMB. \\[1ex]
+mktrf & Value-weighted excess market return (same as \texttt{mkt\_vw\_exc}), in every model. \\[1ex]
+smb\_ff3, smb\_ff5 & Fama--French SMB of the three- and five-factor models. \\[1ex]
+hml\_ff, rmw\_ff, cma\_ff & Fama--French value, profitability and investment factors. \\[1ex]
+umd\_ff & Fama--French momentum (up minus down). \\[1ex]
+me\_hxz, ia\_hxz, roe\_hxz & Hou--Xue--Zhang size, investment and profitability factors. \\[1ex]
+fin\_dhs, pead\_dhs & Daniel--Hirshleifer--Sun financing and post-earnings-announcement-drift factors. \\[1ex]
+smb\_sy, mgmt\_sy, perf\_sy & Stambaugh--Yuan size, management and performance mispricing factors. \\[1ex]
 
 \end{longtable}}
 
@@ -2659,15 +2660,15 @@ These stock-level columns are also used as the daily return leg when constructin
 	
 	Excess Market Return & mktrf\mbox{*} & Country specific market return \\
 		
-	High Minus Low & hml\mbox{*} & Country specific factor following Fama and French (1993) and using breakpoints from non-micro cap stocks within the country \\
+	High Minus Low & hml\_ff\mbox{*} & Country specific Fama and French (1993) value factor, from \texttt{gen\_ff\_data} (\texttt{documentation/ff\_factors.md}) \\
 		
-	Small Minus Big ala Fama-French & smb\_ff\mbox{*} & Average of small portfolios minus average of large portfolios from  hml\mbox{*} \\
+	Small Minus Big ala Fama-French & smb\_ff3\mbox{*} & Fama and French (1993) size factor of the three-factor model, from \texttt{gen\_ff\_data} \\
 		
-	Return on Equity & roe\mbox{*} & Country specific factor following Hou, Xue and Zhang (2015) and using breakpoints from non-micro cap stocks within the country. We use double sorts on return on equity and size rather than triple sorts with investment, due to the limited number of stocks in some international markets. \\
+	Return on Equity & roe\_hxz\mbox{*} & Country specific Hou, Xue and Zhang (2015) profitability factor, from \texttt{gen\_hxz\_data} (\texttt{documentation/hxz\_factors.md}) \\
 		
-	Investment & inv\mbox{*} & Country specific factor following Hou, Xue and Zhang (2015) and using breakpoints from non-micro cap stocks within the country. We use double sorts on investment and size rather than triple sorts with return on equity, due to the limited number of stocks in some international markets\\
+	Investment & ia\_hxz\mbox{*} & Country specific Hou, Xue and Zhang (2015) investment factor, from \texttt{gen\_hxz\_data} \\
 	
-	Small Minus Big ala Hou et al & smb\_hxz\mbox{*} & Average of small portfolios minus average of large portfolios from roe\mbox{*} and inv\mbox{*}\\
+	Small Minus Big ala Hou et al & me\_hxz\mbox{*} & Hou, Xue and Zhang (2015) size factor, from \texttt{gen\_hxz\_data} \\
 		
 	Market Volatility for Each Stock & \_mktvol\_zd\mbox{*} & 
 	    $\sigma_{zD}(MKTRF\mbox{*}_t)$ \footnote{Must have enough non-missing values of stock to be estimated} \\

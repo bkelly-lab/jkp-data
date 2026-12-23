@@ -38,8 +38,8 @@ def _factor_df(rows: list[tuple[str, int, float | None]]) -> pl.DataFrame:
             "excntry": [r[0] for r in rows],
             "eom": [_eom(r[1]) for r in rows],
             "mktrf": [r[2] for r in rows],
-            "hml": [0.01] * len(rows),
-            "smb_ff": [0.01] * len(rows),
+            "hml_ff": [0.01] * len(rows),
+            "smb_ff3": [0.01] * len(rows),
         },
         schema=AP_FACTORS_MONTHLY_INPUT_SCHEMA,
     )
@@ -73,7 +73,7 @@ def _run(
 ) -> pl.DataFrame:
     """Write inputs, run market_beta, return the output frame."""
     data_path = paths.interim_dir / "world_msf.parquet"
-    fcts_path = paths.interim_dir / "ap_factors_monthly.parquet"
+    fcts_path = paths.interim_dir / "factor_models_monthly.parquet"
     out_path = paths.interim_dir / f"beta_{n}m.parquet"
     msf.write_parquet(data_path)
     fac.write_parquet(fcts_path)

@@ -378,10 +378,10 @@ COMPUSTAT_RP_PERIODICITY = {"Q": "QTR", "SA": "SAN", "A": "ANN"}
 
 # Daniel, Hirshleifer and Sun (2020) factors. First year of the panel in every country;
 # in the US also of Compustat fiscal years (that year's report has no previous year, so
-# no NS) and of the 60-month IR window. The default, 1925, precedes CRSP's first month
-# (December 1925), so it keeps JKP's full history; 1966 reproduces the authors' data,
-# whose CRSP download starts then (the first US IR is June 1971).
-DHS_FIRST_YEAR = 1925
+# no NS) and of the 60-month IR window. The default, None, sets no first year and keeps
+# JKP's full history; 1966 reproduces the authors' data, whose CRSP download starts then
+# (the first US IR is June 1971).
+DHS_FIRST_YEAR: int | None = None
 # Their IR window in the US: a return in each of the 60 calendar months up to the June.
 DHS_IR_MONTHS = 60
 # Their NS breakpoints: the negative issuers split at their median (low issuance at

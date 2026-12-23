@@ -3,13 +3,13 @@ from pathlib import Path
 from .aux_functions import (
     acc_chars_list,
     add_ret_exc_wins,
-    ap_factors,
     bidask_hl,
     build_announcement_dates,
     build_trading_day_returns,
     classify_stocks_size_groups,
     combine_ann_qtr_chars,
     combine_crsp_comp_sf,
+    combine_factor_models,
     comp_industry,
     compound_overnight_intraday,
     compute_announcement_returns,
@@ -172,32 +172,23 @@ def run_pipeline(
         interim / "sy_factors_daily.parquet",
         interim / "sy_scores.parquet",
     )
-    ap_factors(
-        paths,
-        interim / "ap_factors_daily.parquet",
-        "d",
-        interim / "world_dsf.parquet",
-        interim / "world_data_prelim.parquet",
-        interim / "market_returns_daily.parquet",
-        10,
-        3,
-    )
-    ap_factors(
-        paths,
-        interim / "ap_factors_monthly.parquet",
-        "m",
-        interim / "world_msf.parquet",
-        interim / "world_data_prelim.parquet",
-        interim / "market_returns.parquet",
-        10,
-        3,
-    )
+    for freq, date_col, market in [
+        ("monthly", "eom", "market_returns.parquet"),
+        ("daily", "date", "market_returns_daily.parquet"),
+    ]:
+        combine_factor_models(
+            paths,
+            interim / f"factor_models_{freq}.parquet",
+            interim / market,
+            [interim / f"{m}_factors_{freq}.parquet" for m in ("ff", "hxz", "dhs", "sy")],
+            date_col,
+        )
     firm_age(paths, interim / "world_msf.parquet")
     market_beta(
         paths,
         interim / "beta_60m.parquet",
         interim / "world_msf.parquet",
-        interim / "ap_factors_monthly.parquet",
+        interim / "factor_models_monthly.parquet",
         60,
         36,
     )
@@ -205,7 +196,7 @@ def run_pipeline(
         paths,
         "resmom_ff3",
         interim / "world_msf.parquet",
-        interim / "ap_factors_monthly.parquet",
+        interim / "factor_models_monthly.parquet",
         36,
         24,
         12,
@@ -215,7 +206,7 @@ def run_pipeline(
         paths,
         "resmom_ff3",
         interim / "world_msf.parquet",
-        interim / "ap_factors_monthly.parquet",
+        interim / "factor_models_monthly.parquet",
         36,
         24,
         6,
@@ -228,7 +219,7 @@ def run_pipeline(
         interim / "market_returns_daily.parquet",
         10,
     )
-    prepare_daily(paths, interim / "world_dsf.parquet", interim / "ap_factors_daily.parquet")
+    prepare_daily(paths, interim / "world_dsf.parquet", interim / "factor_models_daily.parquet")
     for sfx, min_obs, vars_ in ROLLING_DAILY_SPECS:
         for var in vars_:
             roll_apply_daily(paths, var, sfx, min_obs)

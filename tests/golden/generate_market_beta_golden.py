@@ -17,7 +17,7 @@ import polars as pl
 from jkp.data.aux_functions import market_beta
 from jkp.data.paths import DataPaths
 from tests.golden.market_beta_inputs import (
-    build_ap_factors_monthly_input,
+    build_factor_models_monthly_input,
     build_world_msf_input,
 )
 
@@ -30,9 +30,9 @@ def main() -> None:
         paths = DataPaths(base_dir=Path(td))
         paths.interim_dir.mkdir(parents=True, exist_ok=True)
         data_path = paths.interim_dir / "world_msf.parquet"
-        fcts_path = paths.interim_dir / "ap_factors_monthly.parquet"
+        fcts_path = paths.interim_dir / "factor_models_monthly.parquet"
         build_world_msf_input(seed=42).write_parquet(data_path)
-        build_ap_factors_monthly_input(seed=42).write_parquet(fcts_path)
+        build_factor_models_monthly_input(seed=42).write_parquet(fcts_path)
 
         out_path = paths.interim_dir / "beta_60m.parquet"
         market_beta(paths, out_path, data_path, fcts_path, 60, 36)

@@ -13,7 +13,7 @@ from pathlib import Path
 from jkp.data.aux_functions import residual_momentum
 from jkp.data.paths import DataPaths
 from tests.golden.residual_momentum_inputs import (
-    build_ap_factors_monthly_input,
+    build_factor_models_monthly_input,
     build_world_msf_input,
 )
 
@@ -30,9 +30,9 @@ def _run(paths: DataPaths) -> None:
     """Write inputs then run both residual_momentum variants into ``interim_dir``."""
     paths.interim_dir.mkdir(parents=True, exist_ok=True)
     world_path = paths.interim_dir / "world_msf.parquet"
-    fcts_path = paths.interim_dir / "ap_factors_monthly.parquet"
+    fcts_path = paths.interim_dir / "factor_models_monthly.parquet"
     build_world_msf_input(seed=42, bulk=True).write_parquet(world_path)
-    build_ap_factors_monthly_input(seed=42, bulk=True).write_parquet(fcts_path)
+    build_factor_models_monthly_input(seed=42, bulk=True).write_parquet(fcts_path)
     for incl, skip in _VARIANTS:
         residual_momentum(paths, _OUTPUT_STEM, world_path, fcts_path, _N, _MIN, incl, skip)
 
