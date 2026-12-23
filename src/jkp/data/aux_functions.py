@@ -1302,17 +1302,28 @@ def build_mcti(paths: DataPaths):
 
 
 @measure_time
-def prepare_comp_sf(paths: DataPaths, freq):
+def prepare_comp_sf(paths: DataPaths, freq: str, apply_correction: bool = True) -> None:
     """
     Description:
-        Prepare Compustat security-file derivatives (Comp DSF/SSF equivalents) for daily/monthly runs.
+        Build the Compustat security files: comp_dsf (daily) and comp_msf (monthly), in USD,
+        with returns, exchange information and the primary-security flag.
 
     Steps:
-        1) Ensure firm-shares table is populated (populate_own), then create Comp DSF (gen_comp_dsf).
-        2) Run process_comp_sf1 for requested frequency: 'd', 'm', or 'both'.
+        1) Spread firm shares to daily rows (populate_own).
+        2) Repair decimal errors in the raw daily files (correct_comp_daily).
+        3) Merge North America and Global into one daily USD file (merge_comp_daily).
+        4) Take the daily file's month-end rows (gen_secd_data), build comp_secm's months
+           (gen_secm_data) and merge the two (merge_comp_monthly).
+        5) Screen stock-months in both files (screen_comp_sf).
+        6) Add returns to each requested file (add_comp_returns).
+
+    Args:
+        freq: 'd', 'm' or 'both'.
+        apply_correction: False skips steps 2 and 5, the Compustat correction
+            (Bessembinder et al. 2023).
 
     Output:
-        Intermediate Comp security files written by downstream helpers (no direct return).
+        Parquet: comp_dsf.parquet and/or comp_msf.parquet.
     """
     populate_own(
         paths,
@@ -1321,12 +1332,15 @@ def prepare_comp_sf(paths: DataPaths, freq):
         "datadate",
         "ddate",
     )
-    gen_comp_dsf(paths)
-    if freq == "both":
-        process_comp_sf1(paths, "d")
-        process_comp_sf1(paths, "m")
-    else:
-        process_comp_sf1(paths, freq)
+    source_dir = correct_comp_daily(paths) if apply_correction else paths.raw_tables_dir
+    merge_comp_daily(paths, source_dir)
+    gen_secd_data(paths)
+    gen_secm_data(paths)
+    merge_comp_monthly(paths)
+    if apply_correction:
+        screen_comp_sf(paths)
+    for f in ("d", "m") if freq == "both" else (freq,):
+        add_comp_returns(paths, f)
 
 
 def populate_own(paths: DataPaths, inset_path, idvar, datevar, datename):
@@ -1454,104 +1468,65 @@ def adj_trd_vol_NASDAQ(datevar, col_to_adjust, is_nasdaq_expr):
     return adj_trd_vol
 
 
-def gen_comp_dsf(
-    paths: DataPaths,
-    apply_correction: bool = True,
-    correction_method: str = "multiplier",
-    variation_threshold: float = 1.3,
-):
+def correct_comp_daily(paths: DataPaths) -> Path:
     """
     Description:
-        Build daily Compustat security data (SECD + G_SECD), convert to USD, and compute
-        prices/returns/volumes/dividends; store as __comp_dsf.parquet.
+        Repair decimal errors in the raw daily Compustat files (local currency).
+
+    Steps:
+        1) Run correct_decimal_errors on G_SECD and SECD; only SECD has ADRRC (ADR ratios).
+
+    Output:
+        Directory interim/__correction holding comp_g_secd.parquet and comp_secd.parquet;
+        screen_comp_sf deletes it.
+    """
+    correction_dir = paths.interim_dir / "__correction"
+    correction_dir.mkdir(exist_ok=True)
+    for table, has_adrrc in (("comp_g_secd", False), ("comp_secd", True)):
+        correct_decimal_errors(
+            pl.scan_parquet(paths.raw_tables_dir / f"{table}.parquet"),
+            has_adrrc=has_adrrc,
+            spill_dir=correction_dir,
+        ).sink_parquet(
+            correction_dir / f"{table}.parquet", compression=CORRECTION_SPILL_COMPRESSION
+        )
+    return correction_dir
+
+
+def merge_comp_daily(paths: DataPaths, source_dir: Path) -> None:
+    """
+    Description:
+        Merge the North America (SECD) and Global (G_SECD) daily files of source_dir (raw or
+        corrected) and convert to USD.
 
     Steps:
         1) Build daily FX in Polars; DuckDB reads the frame directly.
-        2) If apply_correction, repair decimal-shift errors in the raw data.
-        3) Register SECD, G_SECD, firm-shares, and FX in DuckDB.
-        4) Create __comp_dsf_global from G_SECD: local prices, highs/lows (if prcstd≠5),
+        2) Create __comp_dsf_global from G_SECD: local prices, highs/lows (if prcstd≠5),
         shares traded, shares outstanding, local return index (ri_local), dividend currencies.
         The total-return factor trfd is null for securities that never pay a dividend;
         substitute trfd=1 for those (price return = total return) so their returns survive.
-        5) Create __comp_dsf_na from SECD with same fields; infer cshoc from firm-shares when missing.
-        6) Adjust NASDAQ (exchg=14) cshtrd by historical factors (2001 windows).
-        7) FULL OUTER JOIN NA and Global records; LEFT JOIN daily FX for trading and dividend currencies.
-        8) Compute USD variables: prc, prc_high, prc_low, market cap (me), USD turnover (dolvol),
+        3) Create __comp_dsf_na from SECD with same fields; infer cshoc from firm-shares when missing.
+        4) Adjust NASDAQ (exchg=14) cshtrd by historical factors (2001 windows).
+        5) FULL OUTER JOIN NA and Global records; LEFT JOIN daily FX for trading and dividend currencies.
+        6) Compute USD variables: prc, prc_high, prc_low, market cap (me), USD turnover (dolvol),
         USD return index (ri), dividends (split into total/cash/special); derive month-end eom.
-        Keep one row per security-date (drop_duplicate_security_dates).
-        9) Build SECM monthly records (gen_secm_data).
-        10) If apply_correction, screen stock-months (_screen_panel,
-        screen_stock_months): drop unreliable months and rescale shares and market value
-        at jumps, in the daily data and in secm_data.parquet alike.
-        11) Drop intermediates and write __comp_dsf.parquet.
-
-    Args:
-        apply_correction: Whether to apply the Compustat return corrections
-            (Bessembinder et al. 2023). Default True. Set False to reproduce
-            original behavior.
-        correction_method: decimal-correction method ('multiplier' fixed multipliers
-            or 'interpolation' geometric mean of clean endpoints).
+        7) Keep one row per security-date (drop_duplicate_security_dates).
 
     Output:
-        Parquet: __comp_dsf.parquet (daily Compustat security observations in USD) and
-        secm_data.parquet.
+        Parquet: __comp_dsf.parquet (daily security observations in USD; qunit is kept for
+        the stock-month screen).
     """
-    # Repair decimal-shift errors in the raw data (local currency)
-    if apply_correction:
-        # Load and correct Global data (no ADRRC). spill_dir selects the
-        # memory-bounded array path; spill files are removed after each sink.
-        df_global = pl.scan_parquet(paths.raw_tables_dir / "comp_g_secd.parquet").pipe(
-            correct_decimal_errors,
-            group_cols=["gvkey", "iid"],
-            sort_col="datadate",
-            has_adrrc=False,
-            correction_method=correction_method,
-            spill_dir=paths.interim_dir,
-            variation_threshold=variation_threshold,
-        )
-        df_global.sink_parquet(
-            paths.interim_dir / "__comp_g_secd_corrected.parquet",
-            compression=CORRECTION_SPILL_COMPRESSION,
-        )
-        for spill in paths.interim_dir.glob("__corr_*.parquet"):
-            spill.unlink()
-
-        # Load and correct NA data (has ADRRC for ADRs)
-        df_na = pl.scan_parquet(paths.raw_tables_dir / "comp_secd.parquet").pipe(
-            correct_decimal_errors,
-            group_cols=["gvkey", "iid"],
-            sort_col="datadate",
-            has_adrrc=True,
-            correction_method=correction_method,
-            spill_dir=paths.interim_dir,
-            variation_threshold=variation_threshold,
-        )
-        df_na.sink_parquet(
-            paths.interim_dir / "__comp_secd_corrected.parquet",
-            compression=CORRECTION_SPILL_COMPRESSION,
-        )
-        for spill in paths.interim_dir.glob("__corr_*.parquet"):
-            spill.unlink()
-
-        # Use corrected files
-        g_secd_path = paths.interim_dir / "__comp_g_secd_corrected.parquet"
-        secd_path = paths.interim_dir / "__comp_secd_corrected.parquet"
-    else:
-        # Use original files
-        g_secd_path = paths.raw_tables_dir / "comp_g_secd.parquet"
-        secd_path = paths.raw_tables_dir / "comp_secd.parquet"
-
-    # Original SQL processing
     # Views, not tables: the whole merge/FX/USD pipeline streams in a single
     # pass at the final COPY instead of materializing five intermediate
     # tables. The NASDAQ cshtrd UPDATE is folded into the
     # __comp_dsf_na view as an equivalent CASE expression.
+    out_path = paths.interim_dir / "__comp_dsf.parquet"
     fx_daily = compustat_fx(paths)
     with _duckdb_connect(paths) as con:
         con.register("fx", fx_daily)
         con.execute(f"""
-    CREATE VIEW comp_g_secd AS SELECT * FROM read_parquet('{g_secd_path.as_posix()}');
-    CREATE VIEW comp_secd AS SELECT * FROM read_parquet('{secd_path.as_posix()}');
+    CREATE VIEW comp_g_secd AS SELECT * FROM read_parquet('{(source_dir / "comp_g_secd.parquet").as_posix()}');
+    CREATE VIEW comp_secd AS SELECT * FROM read_parquet('{(source_dir / "comp_secd.parquet").as_posix()}');
     CREATE VIEW __firm_shares2 AS
         SELECT * FROM read_parquet('{(paths.interim_dir / "__firm_shares2.parquet").as_posix()}');
         """)
@@ -1655,48 +1630,11 @@ def gen_comp_dsf(
 
         """)
 
-        # row order is not needed: the filter step sorts the columns it uses, and every
-        # other reader of __comp_dsf sorts or groups by key itself (gen_secd_data's float
-        # sums then vary at about 1e-15, within the 1e-10 tolerance)
+        # row order is not needed: every reader of __comp_dsf sorts or groups by key itself
+        # (gen_secd_data's float sums then vary at about 1e-15, within the 1e-10 tolerance)
         con.execute("SET preserve_insertion_order = false")
-        if apply_correction:
-            unfiltered_path = paths.interim_dir / "__corr_filter_input.parquet"
-            con.execute(f"""
-        COPY (SELECT * FROM __comp_dsf3) TO '{unfiltered_path.as_posix()}' (FORMAT PARQUET);
-            """)
-            merged_path = unfiltered_path
-        else:
-            merged_path = paths.interim_dir / "__comp_dsf.parquet"
-            con.execute(f"""
-        COPY (SELECT * EXCLUDE (qunit) FROM __comp_dsf3) TO '{merged_path.as_posix()}' (FORMAT PARQUET);
-            """)
-
-    drop_duplicate_security_dates(paths, merged_path)
-    gen_secm_data(paths)
-
-    # Screen stock-months; daily rows and SECM rows follow their month's decision
-    if apply_correction:
-        decisions_path = paths.interim_dir / "__corr_screen.parquet"
-        screen_stock_months(
-            pl.scan_parquet(unfiltered_path), _screen_panel(paths, unfiltered_path)
-        ).write_parquet(decisions_path)
-        decisions = pl.scan_parquet(decisions_path)
-        apply_screen(pl.scan_parquet(unfiltered_path), decisions).drop("qunit").sink_parquet(
-            paths.interim_dir / "__comp_dsf.parquet"
-        )
-        secm_path = paths.interim_dir / "secm_data.parquet"
-        screened_secm = paths.interim_dir / "__corr_secm_screened.parquet"
-        apply_screen(pl.scan_parquet(secm_path), decisions).sink_parquet(screened_secm)
-        screened_secm.replace(secm_path)
-
-        # Clean up temp files
-        for f in paths.interim_dir.glob("__corr_*.parquet"):
-            f.unlink()
-
-    # Clean up corrected temp files if they exist
-    if apply_correction:
-        for f in ["__comp_g_secd_corrected.parquet", "__comp_secd_corrected.parquet"]:
-            (paths.interim_dir / f).unlink(missing_ok=True)
+        con.execute(f"COPY (SELECT * FROM __comp_dsf3) TO '{out_path.as_posix()}' (FORMAT PARQUET)")
+    drop_duplicate_security_dates(paths, out_path)
 
 
 def drop_duplicate_security_dates(paths: DataPaths, file_path: Path) -> None:
@@ -1733,7 +1671,7 @@ def drop_duplicate_security_dates(paths: DataPaths, file_path: Path) -> None:
         if con.execute("SELECT count(*) FROM dup_keys").fetchone()[0] == 0:
             return
         con.register("exchanges", comp_exchanges(paths).select(["exchg", "exch_main"]))
-        # row order is not needed (see gen_comp_dsf)
+        # row order is not needed (see merge_comp_daily)
         con.execute("SET preserve_insertion_order = false")
         deduped = file_path.with_name(f"{file_path.stem}_deduped.parquet")
         con.execute(f"""
@@ -1750,7 +1688,7 @@ def drop_duplicate_security_dates(paths: DataPaths, file_path: Path) -> None:
                     -- a row gen_secd_data keeps
                     COALESCE(prc_local IS NOT NULL AND curcdd IS NOT NULL
                              AND prcstd IN (3, 4, 10), FALSE) DESC,
-                    -- gen_returns_df's rule, so prices and the return come from one row
+                    -- best Compustat price quality
                     prcstd DESC NULLS LAST,
                     _exch_main DESC NULLS LAST,
                     dolvol DESC NULLS LAST,
@@ -1766,16 +1704,14 @@ def drop_duplicate_security_dates(paths: DataPaths, file_path: Path) -> None:
     deduped.replace(file_path)
 
 
-def gen_secd_data(
-    paths: DataPaths, dsf_path: Path | None = None, out_path: Path | None = None
-) -> None:
+def gen_secd_data(paths: DataPaths) -> None:
     """
     Description:
         Aggregate daily Compustat (__comp_dsf) to month-end security data (SECD-like monthly),
         resolving multiple daily rows and computing monthly highs/lows/divs/volume.
 
     Steps:
-        1) Read dsf_path (default __comp_dsf.parquet) in place with DuckDB.
+        1) Read __comp_dsf.parquet in place with DuckDB.
         2) Compute monthly aggregates per {gvkey, iid, eom} over all daily rows, at adjusted units:
         - prc_highm/prc_lowm: month max/min using pre-adjusted local price with ajexdi.
         - div_*m: sum of monthly dividends (by type) adjusted.
@@ -1783,13 +1719,13 @@ def gen_secd_data(
         3) Keep valid rows (local price/currency present, prcstd in {3,4,10}) on the last valid
         datadate in the month; scale the aggregates by each row's ajexdi.
         - source=1 to mark SECD pipeline.
-        4) Write to out_path (default secd_data.parquet), sorted by gvkey, iid, eom.
+        4) Write to secd_data.parquet, sorted by gvkey, iid, eom.
 
     Output:
         Parquet: secd_data.parquet (monthly aggregates from daily Compustat pipeline).
     """
-    dsf = (dsf_path or paths.interim_dir / "__comp_dsf.parquet").as_posix()
-    out = (out_path or paths.interim_dir / "secd_data.parquet").as_posix()
+    dsf = (paths.interim_dir / "__comp_dsf.parquet").as_posix()
+    out = (paths.interim_dir / "secd_data.parquet").as_posix()
     valid = "prc_local IS NOT NULL AND curcdd IS NOT NULL AND prcstd IN (3, 4, 10)"
     with _duckdb_connect(paths) as con:
         con.execute(f"""
@@ -1899,49 +1835,27 @@ def gen_secm_data(paths: DataPaths):
         ri_local       * fx                AS ri,
         dvpsxm         * fx_div            AS div_tot,
         NULL::DOUBLE                       AS div_cash,
-        NULL::DOUBLE                       AS div_spc
+        NULL::DOUBLE                       AS div_spc,
+        NULL::DOUBLE                       AS qunit
         FROM base
         ) TO '{out}' (FORMAT PARQUET)
         """)
 
 
-def gen_comp_msf(paths: DataPaths):
+def merge_comp_monthly(paths: DataPaths) -> None:
     """
     Description:
-        Merge SECD-based and SECM-based monthly datasets into a single Compustat MSF-like file.
-        Prefer SECD (source=1) when both sources exist for the same {gvkey,iid,eom}.
+        Merge the month-end rows of the daily file (secd_data) with comp_secm's months
+        (secm_data), one row per {gvkey, iid, eom}.
 
     Steps:
-        1) Build secd_data.parquet from the daily data (gen_secd_data); secm_data.parquet
-           comes from gen_comp_dsf.
-        2) Merge the two (_merge_secd_secm).
+        1) UNION the two sources with common columns and types; qunit is null for comp_secm.
+        2) Prefer the daily file (source=1) in a month both sources hold.
+        3) Deduplicate on {gvkey, iid, eom}, keeping the row with the latest datadate
+           (closest to month-end), then the highest prcstd.
 
     Output:
-        Parquet: __comp_msf.parquet (monthly Compustat security master in USD).
-    """
-    gen_secd_data(paths)
-    _merge_secd_secm(
-        paths,
-        paths.interim_dir / "secd_data.parquet",
-        paths.interim_dir / "secm_data.parquet",
-        paths.interim_dir / "__comp_msf.parquet",
-    )
-
-
-def _merge_secd_secm(paths: DataPaths, secd_path: Path, secm_path: Path, out_path: Path) -> None:
-    """
-    Description:
-        Merge SECD-based and SECM-based monthly records, one row per {gvkey, iid, eom}.
-
-    Steps:
-        1) Read both in place; select a common column set and cast types consistently.
-        2) UNION the two sources; for each {gvkey,iid,eom} window count n rows.
-        3) Keep either the single row (n=1) or, if n=2, prefer source=1 (SECD).
-        4) Drop helper columns and deduplicate on {gvkey, iid, eom}, keeping the
-           row with the latest datadate (closest to month-end), then the highest prcstd.
-
-    Output:
-        Parquet at out_path.
+        Parquet: __comp_msf.parquet (monthly security observations in USD).
     """
     common_vars = [
         "gvkey",
@@ -1967,16 +1881,19 @@ def _merge_secd_secm(paths: DataPaths, secd_path: Path, secm_path: Path, out_pat
         "div_cash",
         "div_spc",
         "prcstd",
+        "qunit",
         "source",
     ]
     cols = ", ".join(
-        f"CAST({c} AS DOUBLE) AS {c}" if c in ("ajexdi", "prc_local") else c for c in common_vars
+        f"CAST({c} AS DOUBLE) AS {c}" if c in ("ajexdi", "prc_local", "qunit") else c
+        for c in common_vars
     )
-    secd = secd_path.as_posix()
-    secm = secm_path.as_posix()
-    out = out_path.as_posix()
+    secd, secm, out = (
+        (paths.interim_dir / f"{name}.parquet").as_posix()
+        for name in ("secd_data", "secm_data", "__comp_msf")
+    )
     # Deterministic dedup (issue #69): keep the latest datadate per {gvkey, iid, eom},
-    # then the highest prcstd, the prepare_comp_sf rule.
+    # then the highest prcstd, the drop_duplicate_security_dates rule.
     with _duckdb_connect(paths) as con:
         con.execute(f"""
         COPY (
@@ -1998,36 +1915,36 @@ def _merge_secd_secm(paths: DataPaths, secd_path: Path, secm_path: Path, out_pat
         """)
 
 
-def _screen_panel(paths: DataPaths, daily_path: Path) -> pl.LazyFrame:
+def screen_comp_sf(paths: DataPaths) -> None:
     """
     Description:
-        The stock-months the Compustat correction screens: the month-end rows comp_msf would
-        hold if daily_path were the daily data, with QUNIT and the exchange country.
+        Screen stock-months (Compustat correction): drop unreliable months and rescale shares
+        and market value at jumps, with the same decisions in the daily and monthly files.
 
     Steps:
-        1) Month-end rows of daily_path (gen_secd_data), merged with secm_data.parquet
-           (_merge_secd_secm).
-        2) Attach QUNIT from the daily month-end row (null for SECM rows and North
-           America) and excntry from the exchange.
+        1) Attach the exchange country to the monthly file; the price thresholds depend on it.
+        2) Decide on every stock-month (screen_stock_months).
+        3) Apply the decisions to __comp_dsf.parquet and __comp_msf.parquet in place.
+        4) Delete the correction's scratch directory.
 
     Output:
-        LazyFrame over interim scratch files (removed with the __corr_* spill files).
+        __comp_dsf.parquet and __comp_msf.parquet, screened.
     """
-    secd = paths.interim_dir / "__corr_monthly_secd.parquet"
-    merged = paths.interim_dir / "__corr_monthly_panel.parquet"
-    gen_secd_data(paths, daily_path, secd)
-    _merge_secd_secm(paths, secd, paths.interim_dir / "secm_data.parquet", merged)
-    keys = ["gvkey", "iid", "datadate"]
-    return (
-        pl.scan_parquet(merged)
-        .join(pl.scan_parquet(secd).select(*keys, "qunit"), on=keys, how="left", nulls_equal=True)
+    daily, monthly = (paths.interim_dir / f"__comp_{f}sf.parquet" for f in ("d", "m"))
+    countries = comp_exchanges(paths).lazy().select("exchg", "excntry")
+    panel = (
+        pl.scan_parquet(monthly)
         .with_columns(pl.col("exchg").cast(pl.Int64))
-        .join(
-            comp_exchanges(paths).lazy().select(pl.col("exchg").cast(pl.Int64), "excntry"),
-            on="exchg",
-            how="left",
-        )
+        .join(countries, on="exchg", how="left")
     )
+    correction_dir = paths.interim_dir / "__correction"
+    decisions = correction_dir / "decisions.parquet"
+    screen_stock_months(pl.scan_parquet(daily), panel).write_parquet(decisions)
+    for path in (daily, monthly):
+        screened = correction_dir / path.name
+        apply_screen(pl.scan_parquet(path), pl.scan_parquet(decisions)).sink_parquet(screened)
+        screened.replace(path)
+    shutil.rmtree(correction_dir)
 
 
 def comp_exchanges(paths: DataPaths):
@@ -2117,363 +2034,192 @@ def comp_exchanges(paths: DataPaths):
     return __ex_country
 
 
-def add_primary_sec(paths: DataPaths, data_path, datevar, file_name):
+def primary_sec_periods(paths: DataPaths, con: duckdb.DuckDBPyConnection, data_path: Path) -> None:
     """
     Description:
-        Flag primary securities: iid equals the primary iid that Compustat's primary-issue
-        history (ROW/USA/CAN) records for the date, or the company header's when no history
-        record covers the date.
+        Flag primary securities by date range: iid equals the primary iid that Compustat's
+        primary-issue history (ROW/USA/CAN) records for the date, or the company header's when
+        no history record covers the date.
 
     Steps:
-        1) Per (gvkey, iid, datevar), range-join the three histories and the header on the
-           key columns only; primary_sec = 1 if iid matches any region.
-        2) Join primary_sec back onto the full rows, keep one row per (gvkey, iid, datevar)
-           and write file_name sorted by (gvkey, iid, datevar). The daily input is already
-           unique (drop_duplicate_security_dates); this catches a key repeated by a later
-           join or on the monthly path. Of rows sharing a key, keep the one with a valid
-           price (prc_local and curcdd present, prcstd in {3, 4, 10}), then the highest
-           prcstd, then a main exchange (exch_main), then the highest dolvol; any remaining
-           tie goes to the first row in the order of all columns, as in
-           drop_duplicate_security_dates.
+        1) The flag can only change where a history record of the company starts or the day
+           after one ends; list those dates for every security in data_path.
+        2) Compute the flag on each of them. Where records overlap, primary wins (issue #69).
+        3) Each range ends the day before the next one starts.
 
     Output:
-        Parquet at file_name: one row per (gvkey, iid, datevar) of the input, plus an
-        integer column primary_sec ∈ {0,1}.
+        Table primary_periods in con: {gvkey, iid, first_date, last_date, primary_sec}; the
+        ranges of a security cover all dates and do not overlap.
     """
-    raw_data_dfs = paths.interim_dir / "raw_data_dfs"
-    data = Path(data_path).as_posix()
     prihistrow, prihistusa, prihistcan, header = (
-        (raw_data_dfs / f"{name}.parquet").as_posix()
+        f"read_parquet('{(paths.interim_dir / 'raw_data_dfs' / f'{name}.parquet').as_posix()}')"
         for name in ("__prihistrow", "__prihistusa", "__prihistcan", "__header")
     )
-    with _duckdb_connect(paths) as con:
-        # insertion-order preservation is irrelevant under an explicit ORDER BY and only
-        # inflates the sort's memory
-        con.execute("SET preserve_insertion_order = false")
-        con.execute(f"""
-        COPY (
-            WITH flags AS (
-                -- overlapping history records can match a security-date more than once
-                -- with conflicting answers; primary wins (issue #69)
-                SELECT
-                    a.gvkey, a.iid, a.{datevar},
-                    MAX(CASE WHEN a.iid IN (
-                            COALESCE(b.prihistrow, e.prirow),
-                            COALESCE(c.prihistusa, e.priusa),
-                            COALESCE(d.prihistcan, e.prican))
-                        THEN 1 ELSE 0 END) AS primary_sec
-                FROM read_parquet('{data}') AS a
-                LEFT JOIN read_parquet('{prihistrow}') AS b
-                    ON a.gvkey = b.gvkey
-                    AND a.{datevar} BETWEEN b.effdate AND COALESCE(b.thrudate, DATE '2262-04-11')
-                LEFT JOIN read_parquet('{prihistusa}') AS c
-                    ON a.gvkey = c.gvkey
-                    AND a.{datevar} BETWEEN c.effdate AND COALESCE(c.thrudate, DATE '2262-04-11')
-                LEFT JOIN read_parquet('{prihistcan}') AS d
-                    ON a.gvkey = d.gvkey
-                    AND a.{datevar} BETWEEN d.effdate AND COALESCE(d.thrudate, DATE '2262-04-11')
-                LEFT JOIN read_parquet('{header}') AS e
-                    ON a.gvkey = e.gvkey
-                GROUP BY a.gvkey, a.iid, a.{datevar}
-            ),
-            dup_keys AS (
-                SELECT gvkey, iid, {datevar}
-                FROM read_parquet('{data}')
-                GROUP BY gvkey, iid, {datevar}
-                HAVING count(*) > 1
-            ),
-            -- of rows sharing a key, keep one by the rule in the docstring; ordering every
-            -- column is costly, so only the rows of duplicated keys go through it
-            deduped AS (
-                SELECT t.*
-                FROM read_parquet('{data}') AS t
-                -- IS NOT DISTINCT FROM: NULL keys form one group, as in GROUP BY
-                ANTI JOIN dup_keys AS k
-                    ON t.gvkey IS NOT DISTINCT FROM k.gvkey
-                    AND t.iid IS NOT DISTINCT FROM k.iid
-                    AND t.{datevar} IS NOT DISTINCT FROM k.{datevar}
-                UNION ALL
-                (SELECT DISTINCT ON (t.gvkey, t.iid, t.{datevar}) t.*
-                 FROM read_parquet('{data}') AS t
-                 SEMI JOIN dup_keys AS k
-                     ON t.gvkey IS NOT DISTINCT FROM k.gvkey
-                     AND t.iid IS NOT DISTINCT FROM k.iid
-                     AND t.{datevar} IS NOT DISTINCT FROM k.{datevar}
-                 ORDER BY gvkey, iid, {datevar},
-                     -- a row gen_secd_data keeps
-                     COALESCE(prc_local IS NOT NULL AND curcdd IS NOT NULL
-                              AND prcstd IN (3, 4, 10), FALSE) DESC,
-                     -- gen_returns_df's rule, so prices and the return come from one row
-                     prcstd DESC NULLS LAST,
-                     exch_main DESC NULLS LAST,
-                     dolvol DESC NULLS LAST,
-                     COLUMNS(* EXCLUDE (gvkey, iid, {datevar})))
-            )
-            SELECT deduped.*, flags.primary_sec
-            FROM deduped
-            JOIN flags
-                ON deduped.gvkey IS NOT DISTINCT FROM flags.gvkey
-                AND deduped.iid IS NOT DISTINCT FROM flags.iid
-                AND deduped.{datevar} IS NOT DISTINCT FROM flags.{datevar}
-            ORDER BY deduped.gvkey, deduped.iid, deduped.{datevar}
-        ) TO '{Path(file_name).as_posix()}' (FORMAT PARQUET)
-        """)
+    con.execute(f"""
+    CREATE TABLE primary_periods AS
+    WITH securities AS (
+        SELECT DISTINCT gvkey, iid FROM read_parquet('{data_path.as_posix()}')
+    ),
+    history AS (
+        SELECT gvkey, effdate, thrudate FROM {prihistrow}
+        UNION ALL SELECT gvkey, effdate, thrudate FROM {prihistusa}
+        UNION ALL SELECT gvkey, effdate, thrudate FROM {prihistcan}
+    ),
+    starts AS (
+        SELECT gvkey, DATE '1800-01-01' AS first_date FROM securities
+        UNION SELECT gvkey, effdate FROM history WHERE effdate IS NOT NULL
+        UNION SELECT gvkey, thrudate + 1 FROM history WHERE thrudate IS NOT NULL
+    ),
+    flags AS (
+        SELECT
+            a.gvkey, a.iid, a.first_date,
+            MAX(CASE WHEN a.iid IN (
+                    COALESCE(b.prihistrow, e.prirow),
+                    COALESCE(c.prihistusa, e.priusa),
+                    COALESCE(d.prihistcan, e.prican))
+                THEN 1 ELSE 0 END) AS primary_sec
+        FROM (SELECT * FROM securities JOIN starts USING (gvkey)) AS a
+        LEFT JOIN {prihistrow} AS b
+            ON a.gvkey = b.gvkey
+            AND a.first_date BETWEEN b.effdate AND COALESCE(b.thrudate, DATE '2262-04-11')
+        LEFT JOIN {prihistusa} AS c
+            ON a.gvkey = c.gvkey
+            AND a.first_date BETWEEN c.effdate AND COALESCE(c.thrudate, DATE '2262-04-11')
+        LEFT JOIN {prihistcan} AS d
+            ON a.gvkey = d.gvkey
+            AND a.first_date BETWEEN d.effdate AND COALESCE(d.thrudate, DATE '2262-04-11')
+        LEFT JOIN {header} AS e
+            ON a.gvkey = e.gvkey
+        GROUP BY a.gvkey, a.iid, a.first_date
+    )
+    SELECT *, COALESCE(LEAD(first_date) OVER (PARTITION BY gvkey, iid ORDER BY first_date) - 1,
+                       DATE '9999-12-31') AS last_date
+    FROM flags
+    """)
 
 
-def load_rf_and_exchange_data(paths: DataPaths):
+def add_comp_returns(paths: DataPaths, freq: str) -> None:
     """
     Description:
-        Load auxiliary monthly T-bill returns, Fama–French RF, and exchange→country mapping.
-
-    Steps:
-        1) Read crsp_mcti_t30ret and create merge_aux = MMYY(caldt); drop caldt.
-        2) Read ff_factors_monthly and create merge_aux = MMYY(date); drop date.
-        3) Build exchange mapping via comp_exchanges().
-
-    Output:
-        Tuple of (crsp_mcti LazyFrame, ff_factors_monthly LazyFrame, exchanges DataFrame).
-    """
-    crsp_mcti = (
-        pl.scan_parquet(paths.interim_dir / "raw_data_dfs" / "crsp_mcti_t30ret.parquet")
-        .with_columns(merge_aux=gen_MMYY_column("caldt"))
-        .drop("caldt")
-    )
-    ff_factors_monthly = (
-        pl.scan_parquet(paths.interim_dir / "raw_data_dfs" / "ff_factors_monthly.parquet")
-        .with_columns(merge_aux=gen_MMYY_column("date"))
-        .drop("date")
-    )
-    __exchanges = comp_exchanges(paths)
-    return crsp_mcti, ff_factors_monthly, __exchanges
-
-
-def gen_returns_df(paths: DataPaths, freq):
-    """
-    Description:
-        Compute returns (USD and local), return-lag gaps, and currency-switch fixes
-        from Compustat security files (__comp_?sf.parquet).
-
-    Steps:
-        1) Determine ret_lag_dif: monthly via MMYY difference; daily via day difference.
-        2) Filter valid rows (ri not null; prcstd in {3,4,10}); deduplicate on
-           {gvkey,iid,datadate} keeping highest prcstd (best data quality); sort.
-        3) Compute ret and ret_local as pct_change of ri and ri_local over (gvkey,iid).
-        4) If iid unchanged but currency changed, set ret_local = ret (reset local base).
-        5) Null-out ±∞/NaN returns; select core columns and collect.
-
-    Output:
-        Polars DataFrame with {gvkey,iid,datadate,ret,ret_local,ret_lag_dif}.
-    """
-    ret_lag_dif_exp = (
-        (gen_MMYY_column("datadate") - gen_MMYY_column("datadate", 1)).over(["gvkey", "iid"])
-        if freq == "m"
-        else (
-            (col("datadate") - col("datadate").shift(1)).over(["gvkey", "iid"]) / 86_400_000_000
-        ).cast(pl.Int64)
-    )
-
-    base = pl.scan_parquet(paths.interim_dir / f"__comp_{freq}sf.parquet")
-    __returns = (
-        # Deterministic dedup: keep highest prcstd (Compustat data-quality ranking:
-        # 3=bid/ask avg, 4=official close, 10=last available price).
-        # Investigation (issue #69) found 0 duplicates in current monthly and daily
-        # data, but the original .unique() was non-deterministic. The upstream
-        # FULL OUTER JOIN in gen_comp_dsf() could produce duplicates if NA and
-        # Global Compustat have differing computed values for the same security-date.
-        base.filter((col("ri").is_not_null()) & (col("prcstd").is_in([3, 4, 10])))
-        .sort(["gvkey", "iid", "datadate", "prcstd"])
-        .unique(["gvkey", "iid", "datadate"], keep="last")
-        .sort(["gvkey", "iid", "datadate"])
-        .with_columns(
-            ret=col("ri").pct_change().over(["gvkey", "iid"]),
-            ret_local=col("ri_local").pct_change().over(["gvkey", "iid"]),
-            ret_lag_dif=ret_lag_dif_exp,
-            lagged_iid=col("iid").shift(1).over(["gvkey", "iid"]),
-            lagged_curcdd=col("curcdd").shift(1).over(["gvkey", "iid"]),
-        )
-        .with_columns(
-            ret_local=pl.when(
-                (col("iid") == col("lagged_iid")) & (col("curcdd") != col("lagged_curcdd"))
-            )
-            .then(col("ret"))
-            .otherwise(col("ret_local"))
-        )
-        .with_columns(
-            # null inf/nan and implausible returns > 1000% (ret <= 10 filter):
-            # a return this large after the price correction is a likely
-            # uncorrected data error rather than a real price move.
-            ret_local=pl.when(
-                col("ret_local").is_infinite() | col("ret_local").is_nan() | (col("ret_local") > 10)
-            )
-            .then(None)
-            .otherwise(col("ret_local")),
-            ret=pl.when(col("ret").is_infinite() | col("ret").is_nan() | (col("ret") > 10))
-            .then(None)
-            .otherwise(col("ret")),
-        )
-        .select(["gvkey", "iid", "datadate", "ret", "ret_local", "ret_lag_dif"])
-    )
-    return __returns.collect()
-
-
-def gen_delist_df(paths: DataPaths, __returns):
-    """
-    Description:
-        Build an gvkey,iid-level delisting date/return table from last valid return and Compustat security info.
-
-    Steps:
-        1) From __returns, keep final nonzero/non-null ret_local per (gvkey,iid).
-        2) Join __sec_info to get secstat/dlrsni; keep inactive (secstat='I').
-        3) Map delisting code {02,03} → dlret = -0.30 else 0.0; rename columns.
-
-    Output:
-        DataFrame {gvkey,iid,date_delist,dlret} for use in delisting adjustments.
-    """
-    __sec_info = pl.scan_parquet(paths.interim_dir / "raw_data_dfs" / "__sec_info.parquet")
-    __delist = (
-        __returns.lazy()
-        .filter((col("ret_local").is_not_null()) & (col("ret_local") != 0.0))
-        .select(["gvkey", "iid", "datadate"])
-        .sort(["gvkey", "iid", "datadate"])
-        .unique(["gvkey", "iid"], keep="last")
-        .join(__sec_info, how="left", on=["gvkey", "iid"])
-        .rename({"datadate": "date_delist"})
-        .filter(col("secstat") == "I")
-        .with_columns(
-            dlret=pl.when(col("dlrsni").is_in(["02", "03"]))
-            .then(pl.lit(-0.3))
-            .otherwise(pl.lit(0.0))
-        )
-        .select(["gvkey", "iid", "date_delist", "dlret"])
-    )
-    return __delist.collect()
-
-
-def gen_temporary_sf(paths: DataPaths, freq, __returns, __delist):
-    """
-    Description:
-        Merge base price file with returns and delist info; apply delisting
-        returns on the delisting date and truncate after delisting.
-
-    Steps:
-        1) Join base (Compustat sf) with __returns and __delist on identifiers.
-        2) Keep rows where datadate ≤ date_delist or date_delist is null.
-        3) On delist date, compound dlret into both ret and ret_local.
-        4) Drop raw RI and delist helper columns.
-
-    Output:
-        Polars LazyFrame with returns adjusted for delisting.
-    """
-    base = pl.scan_parquet(paths.interim_dir / f"__comp_{freq}sf.parquet")
-    temp_sf = (
-        base.join(__returns.lazy(), how="left", on=["gvkey", "iid", "datadate"])
-        .join(__delist.lazy(), how="left", on=["gvkey", "iid"])
-        .filter((col("datadate") <= col("date_delist")) | (col("date_delist").is_null()))
-        .with_columns(
-            ret=pl.when(col("datadate") == col("date_delist"))
-            .then((1 + col("ret")) * (1 + col("dlret")) - 1)
-            .otherwise(col("ret")),
-            ret_local=pl.when(col("datadate") == col("date_delist"))
-            .then((1 + col("ret_local")) * (1 + col("dlret")) - 1)
-            .otherwise(col("ret_local")),
-        )
-        .drop(["ri", "ri_local", "date_delist", "dlret"])
-    )
-    return temp_sf
-
-
-def add_rf_and_exchange_data_to_temporary_sf(paths: DataPaths, freq, temp_sf):
-    """
-    Description:
-        Append T-bill / RF and exchange metadata to the temp security file; compute excess returns.
-
-    Steps:
-        1) Add merge_aux = MMYY(datadate); left-join T-bill (t30ret) and FF RF on merge_aux.
-        2) Compute ret_exc = ret − (t30ret or rf)/scale, with scale=1 (m) or 21 (d).
-        3) Cast exchg to int64 and join exchange-country mapping.
-
-    Output:
-        Polars LazyFrame temp_sf with ret_exc and exchange info attached.
-    """
-    crsp_mcti, ff_factors_monthly, __exchanges = load_rf_and_exchange_data(paths)
-    scale = 1 if (freq == "m") else 21
-    temp_sf = (
-        temp_sf.with_columns(merge_aux=gen_MMYY_column("datadate"))
-        .join(crsp_mcti, how="left", on="merge_aux")
-        .join(ff_factors_monthly, how="left", on="merge_aux")
-        .with_columns(ret_exc=col("ret") - pl.coalesce(["t30ret", "rf"]) / scale)
-        .drop(["merge_aux", "rf", "t30ret"])
-        .with_columns(col("exchg").cast(pl.Int64))
-        .join(__exchanges.lazy(), how="left", on=["exchg"])
-    )
-    return temp_sf
-
-
-def process_comp_sf1(paths: DataPaths, freq):
-    """
-    Description:
-        Full pipeline to build Compustat monthly or daily security files with returns,
-        excess returns, exchange flags, and primary_sec indicator.  For daily
-        frequency, also computes the Lou, Polk, and Skouras (2019) overnight /
-        intraday decomposition in both USD and local currency:
+        Add returns, excess returns, exchange information and the primary-security flag to the
+        daily or monthly Compustat file. The daily file also gets the Lou, Polk, and Skouras
+        (2019) overnight/intraday decomposition in USD and local currency:
 
             ret_intraday       = prc / prc_open - 1
             ret_overnight      = (1 + ret) / (1 + ret_intraday) - 1
             ret_intraday_local = ret_intraday   # FX cancels in open/close ratio
             ret_overnight_local = (1 + ret_local) / (1 + ret_intraday_local) - 1
 
-        so that (1 + ret_intraday)(1 + ret_overnight) = (1 + ret) and
-        (1 + ret_intraday_local)(1 + ret_overnight_local) = (1 + ret_local).
-
     Steps:
-        1) If monthly, run gen_comp_msf() to ensure comp_msf/parquets exist.
-        2) Compute __returns → gen_delist_df → gen_temporary_sf.
-        3) Add RF/exchange metadata; write __comp_sf2.parquet.
-        4) For daily, compute LPS (2019) overnight/intraday return decomposition
-           (USD and local) when prc_open is available.
-        5) Call add_primary_sec(...) to add primary_sec and write final comp_{freq}sf.parquet.
+        1) Load one row per key of the T-bill rate by month, the delisting return of inactive
+           securities (-30% for dlrsni 02/03, else 0), the exchanges and the primary-security
+           periods. A repeated key stops the build, so no join can repeat a row.
+        2) Returns: change in ri and ri_local since the previous valid row (ri present, prcstd
+           in {3,4,10}) of the security; ret_lag_dif is the gap in days or months. After a
+           currency change ret_local = ret. Returns above 1000% or not finite become null.
+        3) Delisting: the delisting date is the last date with a nonzero ret_local. Compound
+           the delisting return on that date and drop later rows.
+        4) ret_exc = ret - T-bill rate (the monthly rate divided by 21 for daily data).
+        5) Write sorted by gvkey, iid, datadate.
 
     Output:
-        comp_msf.parquet or comp_dsf.parquet with enriched fields (ret_exc,
-        primary_sec, and for daily: ret_intraday, ret_overnight,
-        ret_intraday_local, ret_overnight_local).
+        Parquet: comp_dsf.parquet or comp_msf.parquet.
     """
-    if freq == "m":
-        gen_comp_msf(paths)
-    __returns = gen_returns_df(paths, freq)
-    __delist = gen_delist_df(paths, __returns)
-    __comp_sf2 = gen_temporary_sf(paths, freq, __returns, __delist)
-    __comp_sf2 = add_rf_and_exchange_data_to_temporary_sf(paths, freq, __comp_sf2)
-
-    if freq == "d" and "prc_open" in __comp_sf2.collect_schema().names():
-        __comp_sf2 = (
-            __comp_sf2.with_columns(
-                ret_intraday=pl.when((col("prc_open") > 0) & (col("prc") > 0))
-                .then(col("prc") / col("prc_open") - 1)
-                .otherwise(fl_none()),
-            )
-            .with_columns(
-                ret_overnight=pl.when(col("ret_intraday").is_not_null() & col("ret").is_not_null())
-                .then((1 + col("ret")) / (1 + col("ret_intraday")) - 1)
-                .otherwise(fl_none()),
-                ret_intraday_local=col("ret_intraday"),
-            )
-            .with_columns(
-                ret_overnight_local=pl.when(
-                    col("ret_intraday_local").is_not_null() & col("ret_local").is_not_null()
-                )
-                .then((1 + col("ret_local")) / (1 + col("ret_intraday_local")) - 1)
-                .otherwise(fl_none()),
-            )
-        )
-
-    __comp_sf2.sink_parquet(paths.interim_dir / "__comp_sf2.parquet")
-    add_primary_sec(
-        paths,
-        paths.interim_dir / "__comp_sf2.parquet",
-        "datadate",
-        paths.interim_dir / f"comp_{freq}sf.parquet",
+    unit, rf_periods = ("day", 21) if freq == "d" else ("month", 1)
+    intraday = """
+            CASE WHEN prc_open > 0 AND prc > 0 THEN prc / prc_open - 1 END AS ret_intraday,
+            (1 + ret) / (1 + ret_intraday) - 1 AS ret_overnight,
+            ret_intraday AS ret_intraday_local,
+            (1 + ret_local) / (1 + ret_intraday_local) - 1 AS ret_overnight_local,"""
+    data_path = paths.interim_dir / f"__comp_{freq}sf.parquet"
+    out_path = paths.interim_dir / f"comp_{freq}sf.parquet"
+    t30ret, ff_factors, sec_info = (
+        f"read_parquet('{(paths.interim_dir / 'raw_data_dfs' / f'{name}.parquet').as_posix()}')"
+        for name in ("crsp_mcti_t30ret", "ff_factors_monthly", "__sec_info")
     )
+    with _duckdb_connect(paths) as con:
+        # the output has an explicit ORDER BY; preserving input order only costs memory
+        con.execute("SET preserve_insertion_order = false")
+        con.register("comp_exchanges", comp_exchanges(paths))
+        primary_sec_periods(paths, con, data_path)
+        con.execute(f"""
+        CREATE TABLE exchanges AS FROM comp_exchanges;
+        CREATE UNIQUE INDEX one_row_per_exchange ON exchanges (exchg);
+
+        -- rate per day or month, at the 6 decimals of t30ret, as in prepare_crsp_sf
+        CREATE TABLE rf (month DATE PRIMARY KEY, rf DOUBLE);
+        INSERT INTO rf
+        SELECT month, ROUND(COALESCE(t30ret, rf) / {rf_periods}, 6)
+        FROM (SELECT last_day(caldt) AS month, t30ret FROM {t30ret})
+        FULL JOIN (SELECT last_day(date) AS month, rf FROM {ff_factors}) USING (month);
+
+        CREATE TABLE delistings (gvkey VARCHAR, iid VARCHAR, dlret DOUBLE, PRIMARY KEY (gvkey, iid));
+        INSERT INTO delistings
+        SELECT gvkey, iid, CASE WHEN dlrsni IN ('02', '03') THEN -0.3 ELSE 0 END
+        FROM {sec_info}
+        WHERE secstat = 'I';
+
+        CREATE MACRO plausible(r) AS CASE WHEN isfinite(r) AND r <= 10 THEN r END;
+
+        -- change since the security's previous valid row; valid and other rows never mix
+        CREATE VIEW changes AS
+        SELECT
+            * EXCLUDE (ri, ri_local, qunit),
+            ri IS NOT NULL AND prcstd IN (3, 4, 10) AS valid,
+            (ri - LAG(ri) OVER history) / LAG(ri) OVER history AS change,
+            CASE
+                WHEN curcdd != LAG(curcdd) OVER history THEN change
+                ELSE (ri_local - LAG(ri_local) OVER history) / LAG(ri_local) OVER history
+            END AS change_local,
+            date_diff('{unit}', LAG(datadate) OVER history, datadate) AS gap
+        FROM read_parquet('{data_path.as_posix()}')
+        WINDOW history AS (
+            PARTITION BY gvkey, iid, ri IS NOT NULL AND prcstd IN (3, 4, 10) ORDER BY datadate
+        );
+
+        CREATE VIEW returns AS
+        SELECT
+            * EXCLUDE (valid, change, change_local, gap),
+            CASE WHEN valid THEN plausible(change) END AS ret,
+            CASE WHEN valid THEN plausible(change_local) END AS ret_local,
+            CASE WHEN valid THEN gap END AS ret_lag_dif
+        FROM changes;
+
+        -- date_delist is null for securities that are still active
+        CREATE VIEW dated AS
+        SELECT
+            returns.*,
+            dlret,
+            CASE WHEN dlret IS NOT NULL THEN
+                MAX(datadate) FILTER (WHERE ret_local != 0) OVER (PARTITION BY gvkey, iid)
+            END AS date_delist
+        FROM returns
+        LEFT JOIN delistings USING (gvkey, iid);
+
+        CREATE VIEW delisted AS
+        SELECT * EXCLUDE (dlret, date_delist) REPLACE (
+            CASE WHEN datadate = date_delist THEN (1 + ret) * (1 + dlret) - 1 ELSE ret END AS ret,
+            CASE WHEN datadate = date_delist THEN (1 + ret_local) * (1 + dlret) - 1
+                 ELSE ret_local END AS ret_local
+        )
+        FROM dated
+        WHERE date_delist IS NULL OR datadate <= date_delist;
+
+        COPY (
+            SELECT
+                s.* REPLACE (s.exchg::BIGINT AS exchg),
+                ret - rf.rf AS ret_exc,
+                e.* EXCLUDE (exchg),{intraday if freq == "d" else ""}
+                COALESCE(p.primary_sec, 0) AS primary_sec
+            FROM delisted AS s
+            LEFT JOIN rf ON last_day(s.datadate) = rf.month
+            LEFT JOIN exchanges AS e ON s.exchg = e.exchg
+            LEFT JOIN primary_periods AS p
+                ON s.gvkey = p.gvkey AND s.iid = p.iid
+                AND s.datadate BETWEEN p.first_date AND p.last_date
+            ORDER BY s.gvkey, s.iid, s.datadate
+        ) TO '{out_path.as_posix()}' (FORMAT PARQUET);
+        """)
 
 
 def gen_MMYY_column(var, shift=None):

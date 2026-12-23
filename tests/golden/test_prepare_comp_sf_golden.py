@@ -12,10 +12,11 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
+import duckdb
 import polars as pl
 import pytest
 
-from jkp.data.aux_functions import prepare_comp_sf
+from jkp.data.aux_functions import add_comp_returns, prepare_comp_sf
 from jkp.data.paths import DataPaths
 from tests.conftest import assert_series_equal
 from tests.golden import prepare_comp_sf_inputs as inputs
@@ -30,10 +31,10 @@ pytestmark = pytest.mark.regression
 Outputs = dict[str, pl.DataFrame]
 
 
-def _run(base_dir: Path, shuffle_seed: int | None = None) -> Outputs:
+def _run(base_dir: Path, shuffle_seed: int | None = None, apply_correction: bool = True) -> Outputs:
     paths = DataPaths(base_dir=base_dir)
     inputs.write_all_inputs(paths, shuffle_seed=shuffle_seed)
-    prepare_comp_sf(paths, "both")
+    prepare_comp_sf(paths, "both", apply_correction=apply_correction)
     return {
         name: pl.read_parquet(paths.interim_dir / f"{name}.parquet").sort(KEYS)
         for name in ("comp_dsf", "comp_msf")
@@ -43,6 +44,11 @@ def _run(base_dir: Path, shuffle_seed: int | None = None) -> Outputs:
 @pytest.fixture(scope="module")
 def outputs(tmp_path_factory: pytest.TempPathFactory) -> Outputs:
     return _run(tmp_path_factory.mktemp("comp_sf"))
+
+
+@pytest.fixture(scope="module")
+def uncorrected(tmp_path_factory: pytest.TempPathFactory) -> Outputs:
+    return _run(tmp_path_factory.mktemp("comp_sf_uncorrected"), apply_correction=False)
 
 
 @pytest.fixture(scope="module")
@@ -82,6 +88,37 @@ def test_matches_golden(name: str, outputs: Outputs, request: pytest.FixtureRequ
         outputs[name].write_parquet(fixture_path)
         pytest.skip(f"Regenerated {fixture_path}")
     _assert_frames_equal(outputs[name], pl.read_parquet(fixture_path).sort(KEYS))
+
+
+@pytest.mark.parametrize("name", ["comp_dsf", "comp_msf"])
+def test_matches_golden_without_correction(
+    name: str, uncorrected: Outputs, request: pytest.FixtureRequest
+) -> None:
+    fixture_path = GOLDEN_DIR / f"{name}_uncorrected.parquet"
+    if request.config.getoption("--regen-golden"):
+        uncorrected[name].write_parquet(fixture_path)
+        pytest.skip(f"Regenerated {fixture_path}")
+    _assert_frames_equal(uncorrected[name], pl.read_parquet(fixture_path).sort(KEYS))
+
+
+def test_correction_changes_the_output(outputs: Outputs, uncorrected: Outputs) -> None:
+    assert inputs.LOW_VOLUME in set(uncorrected["comp_dsf"]["gvkey"])
+    assert inputs.LOW_VOLUME not in set(outputs["comp_dsf"]["gvkey"])
+
+
+def test_output_is_sorted_and_repeated_lookup_key_stops_the_build(tmp_path: Path) -> None:
+    paths = DataPaths(base_dir=tmp_path)
+    inputs.write_all_inputs(paths, shuffle_seed=7)
+    prepare_comp_sf(paths, "both")
+    for name in ("comp_dsf", "comp_msf"):
+        df = pl.read_parquet(paths.interim_dir / f"{name}.parquet")
+        assert df.select(KEYS).equals(df.select(KEYS).sort(KEYS))
+
+    sec_info = paths.interim_dir / "raw_data_dfs" / "__sec_info.parquet"
+    df = pl.read_parquet(sec_info)
+    pl.concat([df, df]).write_parquet(sec_info)
+    with pytest.raises(duckdb.ConstraintException):
+        add_comp_returns(paths, "m")
 
 
 def test_input_row_order_does_not_matter(outputs: Outputs, tmp_path: Path) -> None:
