@@ -1660,16 +1660,9 @@ def gen_comp_dsf(
         # sums then vary at about 1e-15, within the 1e-10 tolerance)
         con.execute("SET preserve_insertion_order = false")
         if apply_correction:
-            # the exchange country feeds the filters' country-specific price thresholds
-            con.register("exchanges", comp_exchanges(paths).select(["exchg", "excntry"]))
             unfiltered_path = paths.interim_dir / "__corr_filter_input.parquet"
             con.execute(f"""
-        COPY (
-            SELECT t.*, e.excntry
-            FROM __comp_dsf3 AS t
-            LEFT JOIN exchanges AS e
-                USING (exchg)
-        ) TO '{unfiltered_path.as_posix()}' (FORMAT PARQUET);
+        COPY (SELECT * FROM __comp_dsf3) TO '{unfiltered_path.as_posix()}' (FORMAT PARQUET);
             """)
             merged_path = unfiltered_path
         else:
