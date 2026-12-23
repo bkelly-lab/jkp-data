@@ -273,6 +273,22 @@ def test_security_in_both_files(daily: pl.DataFrame) -> None:
     ]
 
 
+def test_same_row_in_both_files_is_kept_once(tmp_path: Path) -> None:
+    """A row that is identical in both files comes out once, with the Global quotation unit."""
+    paths = DataPaths(base_dir=tmp_path)
+    inputs.write_all_inputs(paths)
+    na, g = (paths.raw_tables_dir / f"comp_{name}.parquet" for name in ("secd", "g_secd"))
+    copied = _of(pl.read_parquet(na), inputs.SPLIT)
+    pl.concat(
+        [pl.read_parquet(g), copied.drop("adrrc").with_columns(qunit=pl.lit(1))],
+        how="diagonal_relaxed",
+    ).write_parquet(g)
+    prepare_comp_sf(paths, "d", apply_correction=False)
+    merged = _of(pl.read_parquet(paths.interim_dir / "__comp_dsf.parquet"), inputs.SPLIT)
+    assert sorted(merged["datadate"]) == sorted(copied["datadate"])
+    assert (merged["qunit"] == 1).all()
+
+
 def test_monthly_sources(daily: pl.DataFrame, monthly: pl.DataFrame) -> None:
     """comp_secm fills only the months without daily data; its share fallbacks apply in order."""
     prices = dict(_of(monthly, inputs.DIVIDENDS).select("eom", "prc_local").iter_rows())

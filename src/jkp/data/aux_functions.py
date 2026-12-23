@@ -1507,7 +1507,7 @@ def merge_comp_daily(paths: DataPaths, source_dir: Path) -> None:
         substitute trfd=1 for those (price return = total return) so their returns survive.
         3) Create __comp_dsf_na from SECD with same fields; infer cshoc from firm-shares when missing.
         4) Adjust NASDAQ (exchg=14) cshtrd by historical factors (2001 windows).
-        5) FULL OUTER JOIN NA and Global records; LEFT JOIN daily FX for trading and dividend currencies.
+        5) Stack NA and Global records; LEFT JOIN daily FX for trading and dividend currencies.
         6) Compute USD variables: prc, prc_high, prc_low, market cap (me), USD turnover (dolvol),
         USD return index (ri), dividends (split into total/cash/special); derive month-end eom.
         7) Keep one row per security-date (drop_duplicate_security_dates).
@@ -1551,13 +1551,13 @@ def merge_comp_daily(paths: DataPaths, source_dir: Path) -> None:
         -- security never pays a dividend (no dividends => price return = total
         -- return), leaving genuine gaps for payers null. Per WRDS guidance:
         -- https://wrds-www.wharton.upenn.edu/pages/support/support-articles/compustat/global/computing-returns/
-        cshtrd, (prccd / qunit) / ajexdi * COALESCE(trfd,
-            CASE WHEN NOT BOOL_OR(
-                     COALESCE(div, 0) > 0 OR COALESCE(divd, 0) > 0 OR COALESCE(divsp, 0) > 0
-                 ) OVER (PARTITION BY gvkey, iid)
-                 THEN 1 ELSE NULL END) AS ri_local,
+        cshtrd, (prccd / qunit) / ajexdi
+            * COALESCE(trfd, CASE WHEN payers.gvkey IS NULL THEN 1 END) AS ri_local,
         curcddv, div, divd, divsp, qunit
-    FROM comp_g_secd;
+    FROM comp_g_secd
+    LEFT JOIN (
+        SELECT DISTINCT gvkey, iid FROM comp_g_secd WHERE div > 0 OR divd > 0 OR divsp > 0
+    ) AS payers USING (gvkey, iid);
 
     CREATE VIEW __comp_dsf_na AS
     SELECT
@@ -1588,20 +1588,20 @@ def merge_comp_daily(paths: DataPaths, source_dir: Path) -> None:
         -- (no dividends => price return = total return). Only do so when the
         -- security never pays a dividend; leave genuine gaps for payers null.
         -- https://wrds-www.wharton.upenn.edu/pages/support/support-articles/compustat/global/computing-returns/
-        (a.prccd / a.ajexdi * COALESCE(a.trfd,
-            CASE WHEN NOT BOOL_OR(
-                     COALESCE(a.div, 0) > 0 OR COALESCE(a.divd, 0) > 0 OR COALESCE(a.divsp, 0) > 0
-                 ) OVER (PARTITION BY a.gvkey, a.iid)
-                 THEN 1 ELSE NULL END)) AS ri_local, a.curcddv, a.div, a.divd, a.divsp
+        a.prccd / a.ajexdi
+            * COALESCE(a.trfd, CASE WHEN payers.gvkey IS NULL THEN 1 END) AS ri_local,
+        a.curcddv, a.div, a.divd, a.divsp
     FROM comp_secd AS a
     LEFT JOIN __firm_shares2 AS b
-    ON a.gvkey = b.gvkey AND a.datadate = b.ddate;
+    ON a.gvkey = b.gvkey AND a.datadate = b.ddate
+    LEFT JOIN (
+        SELECT DISTINCT gvkey, iid FROM comp_secd WHERE div > 0 OR divd > 0 OR divsp > 0
+    ) AS payers
+    ON a.gvkey = payers.gvkey AND a.iid = payers.iid;
 
+    -- a security-date in both files gives two rows here; drop_duplicate_security_dates keeps one
     CREATE VIEW __comp_dsf1 AS
-    SELECT *
-    FROM __comp_dsf_na
-    FULL OUTER JOIN __comp_dsf_global
-    USING (gvkey, iid, datadate, tpci, exchg, prcstd, curcdd, prc_local, ajexdi, prc_high_lcl, prc_low_lcl, prc_open_lcl, cshtrd, cshoc, ri_local, curcddv, div, divd, divsp);
+    FROM __comp_dsf_na UNION ALL BY NAME FROM __comp_dsf_global;
 
     CREATE VIEW __comp_dsf2 AS
     SELECT a.*, b.fx AS fx, c.fx AS fx_div
@@ -1641,8 +1641,8 @@ def drop_duplicate_security_dates(paths: DataPaths, file_path: Path) -> None:
     """
     Description:
         Keep one row per (gvkey, iid, datadate) in the merged daily Compustat file. A
-        security-date repeats when it is in both the North America and the Global file with
-        different values (the merge joins on every column) or when a join fans out.
+        security-date repeats when it is in both the North America and the Global file (the
+        merge stacks them) or when a join fans out.
 
     Steps:
         1) Find keys held by more than one row; if there are none, leave the file as is.
@@ -1711,13 +1711,13 @@ def gen_secd_data(paths: DataPaths) -> None:
         resolving multiple daily rows and computing monthly highs/lows/divs/volume.
 
     Steps:
-        1) Read __comp_dsf.parquet in place with DuckDB.
+        1) Read __comp_dsf.parquet once, in place, with DuckDB.
         2) Compute monthly aggregates per {gvkey, iid, eom} over all daily rows, at adjusted units:
         - prc_highm/prc_lowm: month max/min using pre-adjusted local price with ajexdi.
         - div_*m: sum of monthly dividends (by type) adjusted.
         - cshtrm: sum of adjusted share turnover; dolvolm: sum of USD dollar volume.
-        3) Keep valid rows (local price/currency present, prcstd in {3,4,10}) on the last valid
-        datadate in the month; scale the aggregates by each row's ajexdi.
+        3) Keep each month's last valid row (local price/currency present, prcstd in {3,4,10});
+        scale the aggregates by its ajexdi.
         - source=1 to mark SECD pipeline.
         4) Write to secd_data.parquet, sorted by gvkey, iid, eom.
 
@@ -1726,45 +1726,40 @@ def gen_secd_data(paths: DataPaths) -> None:
     """
     dsf = (paths.interim_dir / "__comp_dsf.parquet").as_posix()
     out = (paths.interim_dir / "secd_data.parquet").as_posix()
-    valid = "prc_local IS NOT NULL AND curcdd IS NOT NULL AND prcstd IN (3, 4, 10)"
     with _duckdb_connect(paths) as con:
         con.execute(f"""
         COPY (
             WITH monthly AS (
                 SELECT
-                    gvkey,
-                    iid,
-                    eom,
                     GREATEST(MAX(prc / ajexdi), MAX(prc_high / ajexdi)) AS prc_high_adj,
                     LEAST(MIN(prc / ajexdi), MIN(prc_low / ajexdi)) AS prc_low_adj,
                     SUM(div_tot / ajexdi) AS div_tot_adj,
                     SUM(div_cash / ajexdi) AS div_cash_adj,
                     SUM(div_spc / ajexdi) AS div_spc_adj,
                     SUM(cshtrd / ajexdi) AS cshtr_adj,
-                    SUM(dolvol) AS dolvol,
-                    MAX(datadate) FILTER (WHERE {valid}) AS max_date
-                FROM read_parquet('{dsf}')
+                    SUM(dolvol) AS dolvolm,
+                    -- the whole row of the last valid day; null if the month has none
+                    arg_max(d, datadate) FILTER (
+                        WHERE prc_local IS NOT NULL AND curcdd IS NOT NULL AND prcstd IN (3, 4, 10)
+                    ) AS last_valid
+                FROM read_parquet('{dsf}') AS d
                 GROUP BY gvkey, iid, eom
             )
             SELECT
-                d.* EXCLUDE (cshtrd, div_tot, div_cash, div_spc, dolvol, prc_high, prc_low),
-                m.prc_high_adj * d.ajexdi AS prc_high,
-                m.prc_low_adj * d.ajexdi AS prc_low,
-                m.div_tot_adj * d.ajexdi AS div_tot,
-                m.div_cash_adj * d.ajexdi AS div_cash,
-                m.div_spc_adj * d.ajexdi AS div_spc,
-                m.cshtr_adj * d.ajexdi AS cshtrm,
-                m.dolvol,
+                last_valid.* EXCLUDE (
+                    cshtrd, div_tot, div_cash, div_spc, dolvol, prc_high, prc_low
+                ),
+                prc_high_adj * last_valid.ajexdi AS prc_high,
+                prc_low_adj * last_valid.ajexdi AS prc_low,
+                div_tot_adj * last_valid.ajexdi AS div_tot,
+                div_cash_adj * last_valid.ajexdi AS div_cash,
+                div_spc_adj * last_valid.ajexdi AS div_spc,
+                cshtr_adj * last_valid.ajexdi AS cshtrm,
+                dolvolm AS dolvol,
                 1 AS source
-            FROM read_parquet('{dsf}') AS d
-            -- IS NOT DISTINCT FROM: NULL keys form one group, as in GROUP BY
-            JOIN monthly AS m
-                ON d.gvkey IS NOT DISTINCT FROM m.gvkey
-                AND d.iid IS NOT DISTINCT FROM m.iid
-                AND d.eom IS NOT DISTINCT FROM m.eom
-                AND d.datadate = m.max_date
-            WHERE {valid}
-            ORDER BY d.gvkey, d.iid, d.eom
+            FROM monthly
+            WHERE last_valid IS NOT NULL
+            ORDER BY last_valid.gvkey, last_valid.iid, last_valid.eom
         ) TO '{out}' (FORMAT PARQUET)
         """)
 
