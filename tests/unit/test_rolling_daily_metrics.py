@@ -1798,8 +1798,11 @@ class TestPrepareDailyCorr:
                 "excntry": ["USA"] * len(all_dates),
                 "date": all_dates,
                 "mktrf": [0.005] * len(all_dates),
-                "smb": [0.001] * len(all_dates),
+                "smb_ff3": [0.001] * len(all_dates),
                 "hml_ff": [0.001] * len(all_dates),
+                "me_hxz": [0.001] * len(all_dates),
+                "ia_hxz": [0.001] * len(all_dates),
+                "roe_hxz": [0.001] * len(all_dates),
             }
         )
         fcts_path = test_paths.interim_dir / "fcts.parquet"
@@ -1854,8 +1857,11 @@ class TestPrepareDailyCorr:
                 "excntry": ["USA"] * 10,
                 "date": dates,
                 "mktrf": [0.005] * 10,
-                "smb": [0.001] * 10,
+                "smb_ff3": [0.001] * 10,
                 "hml_ff": [0.001] * 10,
+                "me_hxz": [0.001] * 10,
+                "ia_hxz": [0.001] * 10,
+                "roe_hxz": [0.001] * 10,
             }
         )
         fcts_path = test_paths.interim_dir / "fcts.parquet"
@@ -1902,8 +1908,11 @@ class TestPrepareDailyCorr:
                 "excntry": ["USA"] * 10,
                 "date": dates,
                 "mktrf": [0.001 * ((i % 7) - 3) for i in range(10)],
-                "smb": [0.001] * 10,
+                "smb_ff3": [0.001] * 10,
                 "hml_ff": [0.001] * 10,
+                "me_hxz": [0.001] * 10,
+                "ia_hxz": [0.001] * 10,
+                "roe_hxz": [0.001] * 10,
             }
         )
         fcts_path = test_paths.interim_dir / "fcts.parquet"
@@ -1952,8 +1961,11 @@ class TestPrepareDailyCorr:
                 "excntry": ["USA"],
                 "date": [date(2020, 1, 2)],
                 "mktrf": [0.005],
-                "smb": [0.001],
+                "smb_ff3": [0.001],
                 "hml_ff": [0.001],
+                "me_hxz": [0.001],
+                "ia_hxz": [0.001],
+                "roe_hxz": [0.001],
             }
         )
         fcts_path = test_paths.interim_dir / "fcts.parquet"
