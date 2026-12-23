@@ -134,7 +134,7 @@ intan_gr1a,Investment,Asset growth,1,1,-1,,v1.0
 intan_gr3a,Investment,Asset growth,1,1,-1,,v1.0
 dp_gr1a,Investment,Asset growth,1,1,-1,,v1.0
 dp_gr3a,Investment,Asset growth,1,1,-1,,v1.0
-mispricing_mgmt,Investment,Asset growth,-1,1,-1,A high management mispricing score means low growth and issuance.,v1.0
+mispricing_mgmt,Investment,Asset growth,1,1,-1,A high management mispricing score means high growth and issuance.,v1.0
 capx_gr1,Investment,Capex growth,1,1,-1,,v1.0
 capx_gr2,Investment,Capex growth,1,1,-1,,v1.0
 capx_gr3,Investment,Capex growth,1,1,-1,,v1.0
@@ -400,4 +400,4 @@ seas_11_15an,Seasonality,Seasonality,1,1,1,,v1.0
 seas_16_20an,Seasonality,Seasonality,1,1,1,,v1.0
 qmj,Quality,Quality,1,1,1,,v1.0
 f_score,Quality,Quality,1,1,1,,v1.0
-mispricing_perf,Quality,Quality,1,1,1,"Kept here although it fits Income profitability better in the data. It combines profitability with safety and momentum, as quality scores do.",v1.0
+mispricing_perf,Quality,Quality,-1,1,1,"Kept here although it fits Income profitability better in the data. It combines profitability with safety and momentum, as quality scores do.",v1.0

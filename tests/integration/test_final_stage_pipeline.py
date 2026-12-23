@@ -37,7 +37,7 @@ INPUT_FILES = {
     "beta": "beta_60m.parquet",
     "rm12": "resmom_ff3_12_1.parquet",
     "rm6": "resmom_ff3_6_1.parquet",
-    "mp": "mp_factors.parquet",
+    "mp": "sy_scores.parquet",
     "mcd": "market_chars_d.parquet",
     "age": "firm_age.parquet",
     "abr": "announcement_return.parquet",

@@ -114,7 +114,7 @@ class TestMergeSaveInvariants:
                     ("beta_60m", "beta_60m"),
                     ("resmom_ff3_12_1", "r12"),
                     ("resmom_ff3_6_1", "r6"),
-                    ("mp_factors", "mp"),
+                    ("sy_scores", "mp"),
                     ("market_chars_d", "mcd"),
                     ("firm_age", "age"),
                     ("announcement_return", "abr"),

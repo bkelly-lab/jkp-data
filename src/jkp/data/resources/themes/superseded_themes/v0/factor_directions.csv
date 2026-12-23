@@ -67,8 +67,8 @@ kz_index,1
 lnoa_gr1a,-1
 lti_gr1a,-1
 market_equity,-1
-mispricing_mgmt,1
-mispricing_perf,1
+mispricing_mgmt,-1
+mispricing_perf,-1
 ncoa_gr1a,-1
 ncol_gr1a,-1
 netdebt_me,-1

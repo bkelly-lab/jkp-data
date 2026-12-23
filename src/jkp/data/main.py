@@ -7,17 +7,16 @@ from .aux_functions import (
     bidask_hl,
     build_announcement_dates,
     build_trading_day_returns,
-    chs_distress,
     classify_stocks_size_groups,
     combine_ann_qtr_chars,
     combine_crsp_comp_sf,
     comp_industry,
     compound_overnight_intraday,
     compute_announcement_returns,
+    compute_distress,
     create_acc_chars,
     create_world_data_prelim,
     crsp_industry,
-    distress_acc_inputs,
     download_raw_data_tables,
     ff_ind_class,
     filter_dsf,
@@ -29,6 +28,7 @@ from .aux_functions import (
     gen_ff_data,
     gen_hxz_data,
     gen_raw_data_dfs,
+    gen_sy_data,
     market_beta,
     market_chars_monthly,
     market_returns,
@@ -36,7 +36,6 @@ from .aux_functions import (
     merge_qmj_to_world_data,
     merge_roll_apply_daily_results,
     merge_world_data_prelim,
-    mispricing_factors,
     nyse_size_cutoffs,
     prepare_comp_sf,
     prepare_crsp_sf,
@@ -54,7 +53,7 @@ from .aux_functions import (
     setup_folder_structure,
     standardized_accounting_data,
 )
-from .config import ACCOUNTING_START_DATE, END_DATE, ROLLING_DAILY_SPECS
+from .config import ACCOUNTING_START_DATE, DISTRESS_ACC_INPUTS, END_DATE, ROLLING_DAILY_SPECS
 from .paths import DataPaths
 from .wrds_credentials import get_wrds_credentials
 
@@ -118,7 +117,7 @@ def run_pipeline(
         interim / "achars_world.parquet",
         4,
         18,
-        acc_chars_list() + distress_acc_inputs(),
+        acc_chars_list() + DISTRESS_ACC_INPUTS,
         interim / "world_msf.parquet",
         "",
     )
@@ -128,7 +127,7 @@ def run_pipeline(
         interim / "qchars_world.parquet",
         4,
         18,
-        acc_chars_list() + distress_acc_inputs(),
+        acc_chars_list() + DISTRESS_ACC_INPUTS,
         interim / "world_msf.parquet",
         "_qitem",
         quarterly=True,
@@ -149,7 +148,7 @@ def run_pipeline(
         interim / "world_data_prelim.parquet",
     )
     build_announcement_dates(paths)
-    chs_distress(paths)
+    compute_distress(paths)
     build_trading_day_returns(paths)
     gen_ff_data(
         paths,
@@ -166,6 +165,12 @@ def run_pipeline(
         paths,
         interim / "dhs_factors_monthly.parquet",
         interim / "dhs_factors_daily.parquet",
+    )
+    gen_sy_data(
+        paths,
+        interim / "sy_factors_monthly.parquet",
+        interim / "sy_factors_daily.parquet",
+        interim / "sy_scores.parquet",
     )
     ap_factors(
         paths,
@@ -188,7 +193,6 @@ def run_pipeline(
         3,
     )
     firm_age(paths, interim / "world_msf.parquet")
-    mispricing_factors(paths, interim / "world_data_prelim.parquet", 10, min_fcts=3)
     market_beta(
         paths,
         interim / "beta_60m.parquet",

@@ -1,4 +1,4 @@
-"""Tests for the Campbell-Hilscher-Szilagyi distress score (chs_distress and its helpers)."""
+"""Tests for the Campbell-Hilscher-Szilagyi distress score (compute_distress and its helpers)."""
 
 from __future__ import annotations
 
@@ -94,7 +94,7 @@ class TestMarketPanel:
         sp500 = pl.LazyFrame(
             {"caldt": [date(2000, m, 28) for m in (1, 2, 4)], "sprtrn": 0.05, "totval": 1e5}
         )
-        out = af._distress_market_panel(msf, sp500).collect().filter(pl.col("gvkey") == "A")
+        out = af._distress_market_inputs(msf, sp500).collect().filter(pl.col("gvkey") == "A")
         feb, apr = out.row(1, named=True), out.row(2, named=True)
         assert feb["EXRET"] == pytest.approx(pl.Series([1.1]).log()[0] - pl.Series([1.05]).log()[0])
         assert feb["RSIZE"] == pytest.approx(pl.Series([0.3]).log()[0])  # 30e3 / 1e5
@@ -122,8 +122,8 @@ def _panel(rows: list[tuple], months: list[date]) -> pl.DataFrame:
             {
                 "gvkey": g,
                 "id": int(g),
-                "us": us,
-                "__base": base,
+                "us_rule": us,
+                "own_rule": base,
                 "excntry": "DEU",
                 "eom": m,
                 "EXRET": 0.01,
@@ -133,6 +133,8 @@ def _panel(rows: list[tuple], months: list[date]) -> pl.DataFrame:
                 "TLMTA": 0.5,
                 "CASHMTA": 0.1,
                 "MB": mb,
+                "datadate": date(1999, 12, 31),
+                "stale": False,
             }
             for g, us, base, nimta, mb in rows
             for m in months
@@ -145,13 +147,13 @@ class TestInputs:
         df = pl.DataFrame(
             {
                 "gvkey": "A",
-                "us": False,
+                "us_rule": False,
                 "eom": [_eom(2000, m) for m in range(1, 11)],
                 "NIMTA": [float(m) for m in range(1, 11)],
             }
         )
         scale = (1 - DISTRESS_DECAY**3) / (1 - DISTRESS_DECAY**12)
-        out = df.with_columns(x=af._decayed_average("NIMTA", [0, 3, 6, 9], scale))["x"]
+        out = df.with_columns(x=af._distress_decayed_average("NIMTA", [0, 3, 6, 9], scale))["x"]
         expected = scale * (10 + 7 * DISTRESS_DECAY + 4 * DISTRESS_DECAY**2 + DISTRESS_DECAY**3)
         assert out[-1] == pytest.approx(expected)
         assert out[-2] is None  # needs nine months of history
@@ -166,7 +168,7 @@ class TestInputs:
         panel = _panel(rows, months)
         sigma = panel.select("id", "eom", SIGMA=pl.lit(0.3)).unique()
         out = af._distress_inputs(panel, sigma).filter(pl.col("eom") == months[-1])
-        by_rule = {r["us"]: r for r in out.filter(pl.col("gvkey") == "1").to_dicts()}
+        by_rule = {r["us_rule"]: r for r in out.filter(pl.col("gvkey") == "1").to_dicts()}
         assert by_rule[True]["MB"] == 2.0
         assert by_rule[False]["MB"] == 4.0
         assert by_rule[True]["NIMTAAVG"] != pytest.approx(by_rule[False]["NIMTAAVG"])
@@ -197,8 +199,11 @@ class TestScore:
         return pl.DataFrame(
             {
                 "gvkey": [str(i) for i in range(total)],
-                "us": False,
-                "__base": [i < n for i in range(total)],
+                "id": list(range(total)),
+                "us_rule": False,
+                "datadate": date(1999, 12, 31),
+                "stale": False,
+                "own_rule": [i < n for i in range(total)],
                 "excntry": "DEU",
                 "eom": _eom(2000, 1),
             }
@@ -209,7 +214,7 @@ class TestScore:
         n = 40
         out = af._distress_score(self._inputs(n)).sort("gvkey")
         top = out.filter(pl.col("gvkey") == str(n - 1))["distress"].item()
-        # quantile_disc(0.95) of 0..39 is 37 (polars SQL); PRICE is not winsorized.
+        # The equiprobable 0.95 quantile of 0..39 is 37; PRICE is not winsorized.
         hi = 37.0
         wins = sum(DISTRESS_BETAS[c] for c in DISTRESS_BETAS if c not in ("intercept", "PRICE"))
         expected = DISTRESS_BETAS["intercept"] + wins * hi + DISTRESS_BETAS["PRICE"] * (n - 1)
@@ -243,7 +248,7 @@ SCORED = _eom(2001, 8)
 def _stage_distress(
     paths: DataPaths, with_deu_listing: bool, global_filer: bool = False, g_crsp: bool = False
 ) -> None:
-    """Stage a small world for chs_distress.
+    """Stage a small world for compute_distress.
 
     Ten US firms 0-9, firm X with a US primary security (id 100) and optionally a non-primary
     German security (id 101), and firm Y (id 11) whose reports stop after 1999-12-31 and resume
@@ -334,7 +339,7 @@ def _run_distress(
     paths: DataPaths, with_deu_listing: bool, global_filer: bool = False, g_crsp: bool = False
 ) -> pl.DataFrame:
     _stage_distress(paths, with_deu_listing, global_filer, g_crsp)
-    af.chs_distress(paths)
+    af.compute_distress(paths)
     return pl.read_parquet(paths.interim_dir / "distress.parquet")
 
 
@@ -346,7 +351,7 @@ class TestChsDistress:
         g = out.filter((pl.col("id") == 12) & (pl.col("eom") == SCORED))
         # G has no Compustat NA quarterly report, so the US rule gives nothing; it falls back.
         assert g.height == 1
-        assert g["distress_id"][0] == 12
+        assert g["distress_market_id"][0] == 12
 
     def test_crsp_security_of_a_global_filer_does_not_fall_back(
         self, test_paths: DataPaths
@@ -369,7 +374,7 @@ class TestChsDistress:
         assert us["distress_datadate"] == date(2001, 3, 31)
         assert deu["distress_datadate"] == date(2001, 4, 30)
         # Both use the primary security's market data, and the extreme TLMTA raises the score.
-        assert us["distress_id"] == deu["distress_id"] == 100
+        assert us["distress_market_id"] == deu["distress_market_id"] == 100
         assert deu["distress"] > us["distress"]
 
     def test_non_us_listing_leaves_other_securities_scores_unchanged(

@@ -475,7 +475,9 @@ JUMP_PAIR_MAX_MONTHS = 12
 # split-adjusted price changes by more than this fraction in either direction.
 QUNIT_PRICE_CHANGE_BOUND = 0.5
 
-# Campbell, Hilscher and Szilagyi (2008) distress score (`distress`, chs_distress), as
+# Accounting inputs of the distress score that create_acc_chars writes for compute_distress.
+DISTRESS_ACC_INPUTS = ["chs_nimta", "chs_tlmta", "chs_cashmta", "chs_mb"]
+# Campbell, Hilscher and Szilagyi (2008) distress score (`distress`, compute_distress), as
 # computed by Stambaugh and Yuan (2017): CHS Table IV coefficients for the 12-month horizon.
 DISTRESS_BETAS = {
     "intercept": -9.164,
@@ -496,10 +498,84 @@ DISTRESS_WINSOR = (0.05, 0.95)
 # PRICE is log(min(price, cap)), price in USD.
 DISTRESS_PRICE_CAP = 15.0
 # A cross-sectional mean fill or winsorization bound needs this many stocks in the
-# (excntry, eom) group, as in mispricing_factors and quality_minus_junk; below it the
+# (excntry, eom) group, as in quality_minus_junk; below it the
 # stocks get no distress score.
 DISTRESS_MIN_STOCKS = 10
 # Adjusted book equity below zero is set to $1,000 ($ millions), Stambaugh and Yuan's floor.
 DISTRESS_MIN_ADJ_BE = 0.001
 # MB, TLMTA and CASHMTA carry the previous month's value unless the gap is this many months or more.
 DISTRESS_LAG_MAX_GAP_MONTHS = 6
+# SIGMA annualizes the mean squared daily return with this many trading days, as Stambaugh
+# and Yuan's code.
+DISTRESS_DAYS_PER_YEAR = 252
+# Stambaugh and Yuan (2017) mispricing factors (gen_sy_data). Each constant says whether
+# SY set it or it is our choice; documentation/sy_factors.md gives the rules.
+# The 11 anomalies, in SY's order.
+SY_ANOMALIES = [
+    "ACCRUAL_ADJ",
+    "ASSET_GROWTH",
+    "COMPOSITE_ISSUE",
+    "DISTRESS",
+    "GP_ADJ",
+    "INVASSET",
+    "MOMENTUM",
+    "NOA",
+    "OSCORE",
+    "ROA",
+    "STOCK_ISSUE",
+]
+# SY: anomalies where a high value means underpriced; ranked on the negated value.
+SY_POSITIVE_ANOMALIES = ["GP_ADJ", "MOMENTUM", "ROA"]
+# SY: the management leg; the other five anomalies form the performance leg.
+SY_MGMT_ANOMALIES = [
+    "INVASSET",
+    "ACCRUAL_ADJ",
+    "COMPOSITE_ISSUE",
+    "NOA",
+    "ASSET_GROWTH",
+    "STOCK_ISSUE",
+]
+# Ours: ex US from 1963, SY's first factor year.
+SY_EXUS_START = date(1963, 1, 1)
+# SY: the first factor month.
+SY_START_FACTOR = date(1963, 1, 1)
+# SY: the US sample excludes stocks priced at $5 or less at t-1. Ours: ex US, nano caps at t-1.
+SY_US_MIN_PRC = 5.0
+SY_EXUS_EXCLUDED_SIZE_GRP = "nano"
+# Ex US, the size median and the score cutoffs are taken over these size groups at the end
+# of the previous month, as the Fama-French breakpoint pool outside the US
+# (load_factor_universe bp_pool). Ours: one pool for both keeps the big high-score portfolio
+# from falling below SY_MIN_OBS_EXUS stocks, which dropped whole country-months.
+SY_EXUS_SIZE_POOL_GRPS = ["small", "large", "mega"]
+# SY: an annual report sorts months SY_LAG_M + 1 to SY_LAG_M + 12 after its period end.
+SY_LAG_M = 4
+# SY: DISTRESS needs the 12 months of excess returns its EXRETAVG averages.
+SY_DISTRESS_MIN_SEC_MONTHS = 12
+# SY: a US quarter has ROA only if the previous quarter ended less than 6 months earlier.
+SY_ROA_MAX_QTR_GAP_M = 6
+# SY: an anomaly's percentiles need 30 ranking-sample values in the month (US). Ours: 10 per
+# country-month ex US.
+SY_MIN_STKS_US = 30
+SY_MIN_STKS_EXUS = 10
+# SY: a leg score needs percentiles of at least 3 of its anomalies.
+SY_MIN_ANOMALIES = 3
+# SY: a portfolio needs 10 stocks (US). Ours: 3 ex US.
+SY_MIN_OBS_US = 10
+SY_MIN_OBS_EXUS = 3
+# SY: the 2x3 sort splits size at the median and the score at the 20th and 80th percentiles.
+SY_SIZE_Q = 0.5
+SY_SCORE_LOW_Q = 0.2
+SY_SCORE_HIGH_Q = 0.8
+# SY's annual anomalies and the JKP annual characteristic each is read from (our choice of
+# characteristic for SY's definition). STOCK_ISSUE is log(1 + csho_c_gr1).
+SY_ANNUAL_JKP_CHAR = {
+    "ACCRUAL_ADJ": "acc_at",
+    "ASSET_GROWTH": "at_gr1",
+    "GP_ADJ": "gp_at",
+    "INVASSET": "ppeinv_gr1a",
+    "NOA": "noai_at",
+    "OSCORE": "o_score",
+    "STOCK_ISSUE": "csho_c_gr1",
+}
+# SY: US MOMENTUM needs a return in each of the 11 months of its window.
+SY_MOM_RETURNS = 11
