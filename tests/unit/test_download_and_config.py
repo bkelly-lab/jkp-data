@@ -335,6 +335,7 @@ class TestDownloadRawDataTables:
             "comp.fundq": "datadate",
             "comp.g_funda": "datadate",
             "comp.g_fundq": "datadate",
+            "crsp_a_indexes.msp500": "caldt",
         }
         for c in captured_calls:
             table_name = c.args[2] if len(c.args) > 2 else c.kwargs.get("table_name")

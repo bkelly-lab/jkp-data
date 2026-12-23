@@ -10,6 +10,10 @@ output, characteristic by characteristic.
 Where Python departs from the SAS, the oracle follows Python:
     - earnings_persistence: no regression when the std of lagged NI/AT is at or below
       NI_AT_MIN_STD (#339).
+    - o_score follows Ohlson (1980) Model 1: liabilities over assets for leverage, pretax income
+      over liabilities for funds from operations, and -0.521 on the earnings change.
+    - noai_at, acc_at and ni_atl1 have no SAS counterpart; their sections say which rule of
+      the neighbouring characteristics they follow.
     - combine: an annual row with a missing datadate keeps its value, where SAS would take the
       quarterly one. The stage can't produce such a row: every annual row has a datadate.
 
@@ -361,18 +365,21 @@ def profitability(f: Firm) -> None:
         1) Each ratio is numerator / denominator, missing if either is missing or the
            denominator is 0.
         2) The accrual-to-earnings ratios divide by abs(nix_x).
-        3) noa_at = noa_x / lag12(at_x), missing if count <= 12 or the lag is <= 0.
+        3) noa_at = noa_x / lag12(at_x), missing if count <= 12 or the lag is <= 0; noai_at
+           (not in the SAS) the same from noai_x.
     Output:
-        The ratio columns, oaccruals_ni, taccruals_ni and noa_at.
+        The ratio columns, oaccruals_ni, taccruals_ni, noa_at and noai_at.
     """
     _ratios(f, MARGINS_RETURNS)
     f["oaccruals_ni"] = column(f, lambda i: div(f["oacc_x"][i], sas_abs(f["nix_x"][i])))
     f["taccruals_ni"] = column(f, lambda i: div(f["tacc_x"][i], sas_abs(f["nix_x"][i])))
-    f["noa_at"] = column(f, lambda i: div(f["noa_x"][i], lag(f, "at_x", i, 12)))
-    f["noa_at"] = [
-        None if count(i) <= 12 or le(lag(f, "at_x", i, 12), 0) else v
-        for i, v in enumerate(f["noa_at"])
-    ]
+    for var, name in (("noa_x", "noa_at"), ("noai_x", "noai_at")):
+        f[name] = [
+            None
+            if count(i) <= 12 or le(lag(f, "at_x", i, 12), 0)
+            else div(f[var][i], lag(f, "at_x", i, 12))
+            for i in rows(f)
+        ]
 
 
 LEVERAGE_SOUNDNESS = [
@@ -459,16 +466,19 @@ def activity(f: Firm) -> None:
     Description:
         Turnover ratios (accounting_chars.sas:822-832).
     Steps:
-        1) cogs / mean(invt), sale_x / mean(at_x), sale_x / mean(rect) and
-           (cogs + dif12(invt)) / mean(ap), where mean(var) averages var and its 12-month lag.
+        1) cogs / mean(invt), sale_x / mean(at_x), sale_x / mean(rect),
+           (cogs + dif12(invt)) / mean(ap), and acc_at = acc_x / mean(at_x) (not in the SAS; the
+           pipeline builds it with the same rule), where mean(var) averages var and its 12-month
+           lag.
         2) Missing for count <= 12.
     Output:
-        inv_turnover, at_turnover, rec_turnover, ap_turnover.
+        inv_turnover, at_turnover, rec_turnover, ap_turnover, acc_at.
     """
     specs = {
         "inv_turnover": lambda i: div(f["cogs"][i], mean_year(f, "invt", i)),
         "at_turnover": lambda i: div(f["sale_x"][i], mean_year(f, "at_x", i)),
         "rec_turnover": lambda i: div(f["sale_x"][i], mean_year(f, "rect", i)),
+        "acc_at": lambda i: div(f["acc_x"][i], mean_year(f, "at_x", i)),
         "ap_turnover": lambda i: div(
             add(f["cogs"][i], sub(f["invt"][i], lag(f, "invt", i, 12))), mean_year(f, "ap", i)
         ),
@@ -840,17 +850,18 @@ def profit_scaled_by_lagged(f: Firm) -> None:
     """Description:
         Profit scaled by lagged assets or equity (accounting_chars.sas:956-968).
     Steps:
-        1) op_atl1, gp_atl1, cop_atl1 = op_x, gp_x, cop_x / lag12(at_x); missing if count <= 12 or
-           lag12(at_x) <= 0.
+        1) op_atl1, gp_atl1, cop_atl1 = op_x, gp_x, cop_x / lag12(at_x), and ni_atl1 (not in the
+           SAS) = ni_x / lag12(at_x); missing if count <= 12 or lag12(at_x) <= 0.
         2) ope_bel1 = ope_x / lag12(be_x); missing if count <= 12 or lag12(be_x) <= 0.
     Output:
-        Adds op_atl1, gp_atl1, ope_bel1, cop_atl1.
+        Adds op_atl1, gp_atl1, ope_bel1, cop_atl1, ni_atl1.
     """
     for num, name, den in (
         ("op_x", "op_atl1", "at_x"),
         ("gp_x", "gp_atl1", "at_x"),
         ("ope_x", "ope_bel1", "be_x"),
         ("cop_x", "cop_atl1", "at_x"),
+        ("ni_x", "ni_atl1", "at_x"),
     ):
         f[name] = column(
             f,
@@ -1167,13 +1178,13 @@ def ohlson_o(f: Firm) -> None:
         return lambda i: None if le(at[i], 0) else value(i)
 
     lat = column(f, at_guard(lambda i: sas_log(at[i])))
-    lev = column(f, at_guard(lambda i: div(f["debt_x"][i], at[i])))
+    lev = column(f, at_guard(lambda i: div(lt_[i], at[i])))
     wc = column(f, at_guard(lambda i: div(sub(f["ca_x"][i], f["cl_x"][i]), at[i])))
     roe = column(f, at_guard(lambda i: div(nix[i], at[i])))
     cacl = column(f, lambda i: None if le(f["ca_x"][i], 0) else div(f["cl_x"][i], f["ca_x"][i]))
     ffo = column(
         f,
-        lambda i: None if le(lt_[i], 0) else div(add(f["pi_x"][i], f["dp"][i]), lt_[i]),
+        lambda i: None if le(lt_[i], 0) else div(f["pi_x"][i], lt_[i]),
     )
     neg_eq = column(
         f,
@@ -1209,7 +1220,7 @@ def ohlson_o(f: Firm) -> None:
             mul(-2.37, roe[i]),
             mul(-1.83, ffo[i]),
             mul(0.285, neg_earn[i]),
-            mul(-0.52, nich[i]),
+            mul(-0.521, nich[i]),
         ),
     )
 

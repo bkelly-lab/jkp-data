@@ -55,6 +55,13 @@ from .config import (
     DHS_NS_NEG_BREAKPOINT,
     DHS_NS_POS_BREAKPOINT,
     DHS_QUINTILE_BREAKPOINTS,
+    DISTRESS_BETAS,
+    DISTRESS_DECAY,
+    DISTRESS_LAG_MAX_GAP_MONTHS,
+    DISTRESS_MIN_ADJ_BE,
+    DISTRESS_MIN_STOCKS,
+    DISTRESS_PRICE_CAP,
+    DISTRESS_WINSOR,
     DOWNLOAD_SPLIT_FIRST_YEAR,
     END_DATE,
     FACTOR_BP_HI_Q,
@@ -1181,6 +1188,8 @@ def download_raw_data_tables(
         "comp.g_fundq",
         "comp.secd",
         "comp.g_secd",
+        # S&P 500 index for the distress score's EXRET and RSIZE (chs_distress).
+        "crsp_a_indexes.msp500",
         "ibes.actu_epsint",
     ]
 
@@ -1196,6 +1205,7 @@ def download_raw_data_tables(
         "comp.fundq": "datadate",
         "comp.g_funda": "datadate",
         "comp.g_fundq": "datadate",
+        "crsp_a_indexes.msp500": "caldt",
         "ibes.actu_epsint": "anndats",
     }
 
@@ -4147,27 +4157,36 @@ def apply_indfmt_filter(df: pl.LazyFrame, keys: list[str]) -> pl.LazyFrame:
 def add_csho_gr1(df: pl.LazyFrame) -> pl.LazyFrame:
     """
     Description:
-        Add csho_gr1, the one-year growth in split-adjusted shares outstanding (csho_adj), within
-        one source's annual reports. NA and Global count shares in different units for some
-        firms (ADR units vs home-market shares), so the growth is taken before prefer_global
-        combines the two sources. Assumes one report per (gvkey, datadate) in df: the read
-        filters fix the rest of Compustat's key, and Global keeps one format per date.
+        Add csho_gr1 and csho_c_gr1, the one-year growth in split-adjusted shares outstanding,
+        within one source's annual reports. csho_gr1 adjusts with Compustat's ajex (csho_adj),
+        csho_c_gr1 with adjex_c (csho_c_adj), the factor Stambaugh and Yuan (2017) use; Global
+        has no adjex_c, so there csho_c_adj is csho_adj. NA and Global count shares in different
+        units for some firms (ADR units vs home-market shares), so the growth is taken before
+        prefer_global combines the two sources. Assumes one report per (gvkey, datadate) in df:
+        the read filters fix the rest of Compustat's key, and Global keeps one format per date.
 
     Steps:
         1) Sort by [gvkey, datadate]; the previous report is used only if its fyear is exactly
            one lower.
-        2) csho_gr1 = csho_adj / previous csho_adj - 1 when both are positive.
-        3) Drop the inputs csho_adj and fyear.
+        2) csho_gr1 = csho_adj / previous csho_adj - 1 when both are positive; csho_c_gr1 the
+           same from csho_c_adj.
+        3) Drop the inputs csho_adj, csho_c_adj and fyear.
 
     Output:
-        df with csho_gr1 in place of csho_adj and fyear.
+        df with csho_gr1 and csho_c_gr1 in place of csho_adj, csho_c_adj and fyear.
     """
     consecutive = pl.col("fyear").diff().over("gvkey") == 1
+    shares = {"csho_gr1": "csho_adj", "csho_c_gr1": "csho_c_adj"}
     return (
         df.sort(["gvkey", "datadate"])
-        .with_columns(csho_lag=pl.when(consecutive).then(pl.col("csho_adj").shift(1).over("gvkey")))
-        .with_columns(csho_gr1=safe_div("csho_adj", "csho_lag", "csho_gr1", 8) - 1)
-        .drop(["csho_adj", "fyear", "csho_lag"])
+        .with_columns(
+            pl.when(consecutive).then(pl.col(adj).shift(1).over("gvkey")).alias(f"{adj}_lag")
+            for adj in shares.values()
+        )
+        .with_columns(
+            (safe_div(adj, f"{adj}_lag", name, 8) - 1).alias(name) for name, adj in shares.items()
+        )
+        .drop(["fyear", *shares.values(), *(f"{adj}_lag" for adj in shares.values())])
     )
 
 
@@ -4250,13 +4269,14 @@ def standardized_accounting_data(
     Steps:
         1) Inspect FUNDQ schemas; define target income/CF/BS/other vars; collect quarterly suffix vars (…q/…y).
         2) Load & filter raw GLOBAL and/or NA (annual/quarterly) via helper; add computed fields (e.g., ni, niq, ppegtq); drop vars as needed; apply INDFMT resolver;
-           add annual csho_gr1 (add_csho_gr1), which needs the same source's previous report.
+           add annual csho_gr1 and csho_c_gr1 (add_csho_gr1), which need the same source's
+           previous report.
         3) If world: concat NA+GLOBAL; where both report the same firm-period (annual: gvkey, datadate;
            quarterly: gvkey, fyr, fyearq, fqtr), keep the GLOBAL row.
         4) If convert_to_usd: join FX and convert listed vars (annual & quarterly).
         5) Load ME and join to annual/quarterly panels.
-        6) Quarterly: drop rows without fqtr, except transition quarters at a fiscal year-end change, and quarterize …y → …y_q, coalesce to …q; create ni_qtr/sale_qtr/ocf_qtr; cumulate 4Q flows with continuity checks; normalize currency codes; de-dupe to one row per (gvkey, datadate), keeping the established fiscal calendar. Add the annual-only items (e.g., emp, csho_gr1) as nulls.
-        7) Annual: add empty quarterly helpers; join ME; sort.
+        6) Quarterly: drop rows without fqtr, except transition quarters at a fiscal year-end change, and quarterize …y → …y_q, coalesce to …q; create ni_qtr/nix_qtr/sale_qtr/ocf_qtr; cumulate 4Q flows with continuity checks; normalize currency codes; de-dupe to one row per (gvkey, datadate), keeping the established fiscal calendar. Add the annual-only items (e.g., emp, csho_gr1) as nulls. Keep the announcement date rdq (null in Global, which has none).
+        7) Annual: add empty quarterly helpers (ni_qtr, nix_qtr, ..., rdq); join ME; sort.
         8) Optionally add helper variables.
         9) Unique by (gvkey, datadate), drop row index, sort, and write 'acc_std_ann.parquet' and 'acc_std_qtr.parquet'.
 
@@ -4390,8 +4410,10 @@ def standardized_accounting_data(
                 ni=(col("ib") + pl.coalesce("xi", 0) + pl.coalesce("do", 0)).cast(pl.Float64),
                 csho_adj=(pl.col("cshoi") * pl.col("ajexi")).cast(pl.Float64),
             )
+            .with_columns(csho_c_adj=col("csho_adj"))
             .select(
-                ["gvkey", "datadate", "n", "indfmt", "curcd", "source", "ni", "fyear", "csho_adj"]
+                ["gvkey", "datadate", "n", "indfmt", "curcd", "source", "ni", "fyear"]
+                + ["csho_adj", "csho_c_adj"]
                 + [fl_none().alias(i) for i in ["gp", "pstkrv", "pstkl", "itcb", "xad", "txbcof"]]
                 + query_vars
             )
@@ -4436,6 +4458,7 @@ def standardized_accounting_data(
                     "source",
                     "niq",
                     "ppegtq",
+                    pl.lit(None, dtype=pl.Date).alias("rdq"),
                 ]
                 + [
                     fl_none().alias(i)
@@ -4463,9 +4486,12 @@ def standardized_accounting_data(
             paths.raw_tables_dir / "comp_funda.parquet", start_date, "NA", 2
         )
         __funda = (
-            funda.with_columns(csho_adj=(pl.col("csho") * pl.col("ajex")).cast(pl.Float64))
+            funda.with_columns(
+                csho_adj=(pl.col("csho") * pl.col("ajex")).cast(pl.Float64),
+                csho_c_adj=(pl.col("csho") * pl.col("adjex_c")).cast(pl.Float64),
+            )
             .select(
-                ["gvkey", "datadate", "n", "curcd", "source", "fyear", "csho_adj"]
+                ["gvkey", "datadate", "n", "curcd", "source", "fyear", "csho_adj", "csho_c_adj"]
                 + [fl_none().alias(i) for i in ["wcapt", "ltdch", "purtshr"]]
                 + query_vars
             )
@@ -4486,7 +4512,7 @@ def standardized_accounting_data(
             paths.raw_tables_dir / "comp_fundq.parquet", start_date, "NA", 2
         )
         __fundq = fundq.select(
-            ["gvkey", "datadate", "n", "fyr", "fyearq", "fqtr", "curcdq", "source"]
+            ["gvkey", "datadate", "n", "fyr", "fyearq", "fqtr", "curcdq", "source", "rdq"]
             + [
                 fl_none().alias(i)
                 for i in ["dvtq", "gpq", "dvty", "gpy", "ltdchy", "purtshry", "wcapty"]
@@ -4613,6 +4639,7 @@ def standardized_accounting_data(
         .drop([f"{var[:-1]}y_q" for var in qvars_y])
         .with_columns(
             ni_qtr=col("ibq"),
+            nix_qtr=col("niq"),
             sale_qtr=col("saleq"),
             ocf_qtr=pl.coalesce(
                 ["oancfq", (col("ibq") + col("dpq") - pl.coalesce([col("wcaptq"), 0]))]
@@ -4653,6 +4680,7 @@ def standardized_accounting_data(
                     "xlr",
                     "emp",
                     "csho_gr1",
+                    "csho_c_gr1",
                 ]
             ]
         )
@@ -4662,8 +4690,10 @@ def standardized_accounting_data(
     __compa = (
         __compa.with_columns(
             ni_qtr=fl_none(),
+            nix_qtr=fl_none(),
             sale_qtr=fl_none(),
             ocf_qtr=fl_none(),
+            rdq=pl.lit(None, dtype=pl.Date),
             fqtr=pl.lit(None).cast(pl.Int64),
             fyearq=pl.lit(None).cast(pl.Int64),
             fyr=pl.lit(None).cast(pl.Int64),
@@ -4963,6 +4993,19 @@ def add_helper_vars(paths: DataPaths, data):
         )
         .sort(sort_vars)
         .with_columns(
+            # noa_x with long-term investments in operating assets (Hirshleifer et al. 2004);
+            # Stambaugh-Yuan's ceq + pstk + mib + dlc + dltt - che when noa_x is missing
+            noai_x=pl.when(col("ceq").is_not_null() & col("dlc").is_not_null()).then(
+                pl.coalesce(
+                    col("noa_x") + pl.coalesce(["ivao", 0.0]),
+                    col("ceq")
+                    + pl.coalesce(["pstk", 0.0])
+                    + pl.coalesce(["mib", 0.0])
+                    + col("dlc")
+                    + col("dltt")
+                    - col("che"),
+                )
+            ),
             nix_x=pl.coalesce(
                 [
                     "ni",
@@ -4979,6 +5022,9 @@ def add_helper_vars(paths: DataPaths, data):
                     ]
                 )
             )
+            .otherwise(fl_none()),
+            acc_x=pl.when(col("count") > 12)
+            .then(col("cowc_x").diff(n=12) + col("txp").diff(n=12) - col("dp"))
             .otherwise(fl_none()),
             dltnetis_x=pl.when(c1)
             .then(fl_none())
@@ -5498,12 +5544,13 @@ def pitroski_f(df, name="f_score"):
 def ohlson_o(df, name="o_score"):
     """
     Description:
-        Ohlson O-score using financial ratios and earnings dynamics.
+        Ohlson (1980) Model 1 O-score, with total liabilities in leverage and pretax income
+        as funds from operations, as in Ohlson (1980) and Dichev (1998); size is not deflated.
 
     Steps:
-        1) Build features: lev=debt/at_x, roe=nix_x/at_x, cacl=cl_x/ca_x, lat=log(at_x),
-        wc=(ca_x−cl_x)/at_x, ffo=(pi_x+dp)/lt, neg_eq=1[lt>at_x], neg_earn=1[both nix_x<0], nich=(Δnix)/( |nix|+|nix₋₁| ).
-        2) Apply linear index: −1.32 −0.407*lat +6.03*lev −1.43*wc +0.076*cacl −1.72*neg_eq −2.37*roe −1.83*ffo +0.285*neg_earn −0.52*nich.
+        1) Build features: lev=lt/at_x, roe=nix_x/at_x, cacl=cl_x/ca_x, lat=log(at_x),
+        wc=(ca_x−cl_x)/at_x, ffo=pi_x/lt, neg_eq=1[lt>at_x], neg_earn=1[both nix_x<0], nich=(Δnix)/( |nix|+|nix₋₁| ).
+        2) Apply linear index: −1.32 −0.407*lat +6.03*lev −1.43*wc +0.076*cacl −1.72*neg_eq −2.37*roe −1.83*ffo +0.285*neg_earn −0.521*nich.
 
     Output:
         DataFrame with '{name}' continuous score.
@@ -5517,7 +5564,7 @@ def ohlson_o(df, name="o_score"):
     )
     col1 = (pl.when(c1).then(exp_aux1).otherwise(fl_none())).alias("__o_neg_earn")
     col2 = (pl.when(c2).then(exp_aux2).otherwise(fl_none())).alias("__o_nich")
-    col3 = safe_div("debt_x", "at_x", "__o_lev", 3)
+    col3 = safe_div("lt", "at_x", "__o_lev", 3)
     col4 = safe_div("nix_x", "at_x", "__o_roe", 3)
     col5 = safe_div("cl_x", "ca_x", "__o_cacl", 3)
     col6 = (pl.when(col("at_x") > 0).then(col("at_x").log()).otherwise(fl_none())).alias("__o_lat")
@@ -5526,9 +5573,9 @@ def ohlson_o(df, name="o_score"):
         .then((col("ca_x") - col("cl_x")) / col("at_x"))
         .otherwise(fl_none())
     ).alias("__o_wc")
-    col8 = (
-        pl.when(col("lt") > 0).then((col("pi_x") + col("dp")) / col("lt")).otherwise(fl_none())
-    ).alias("__o_ffo")
+    col8 = (pl.when(col("lt") > 0).then(col("pi_x") / col("lt")).otherwise(fl_none())).alias(
+        "__o_ffo"
+    )
     col9 = (
         pl.when((col("lt").is_not_null()) & (col("at_x").is_not_null()))
         .then((col("lt") > col("at_x")).cast(pl.Int32))
@@ -5548,7 +5595,7 @@ def ohlson_o(df, name="o_score"):
                 - 2.37 * col("__o_roe")
                 - 1.83 * col("__o_ffo")
                 + 0.285 * col("__o_neg_earn")
-                - 0.52 * col("__o_nich")
+                - 0.521 * col("__o_nich")
             ).alias(name)
         )
     )
@@ -6351,7 +6398,10 @@ def add_accounting_misc_cols_1(df):
         safe_div("oacc_x", "nix_x", "oaccruals_ni", 2),
         safe_div("tacc_x", "nix_x", "taccruals_ni", 2),
     ]
-    c_noa_at = [safe_div("noa_x", "at_x", "noa_at", 4)]
+    c_noa_at = [
+        safe_div("noa_x", "at_x", "noa_at", 4),
+        safe_div("noai_x", "at_x", "noai_at", 4),
+    ]
     acc_columns = (
         grt1
         + grt3
@@ -6469,7 +6519,8 @@ def add_profit_scaled_by_lagged_vars(df):
         Profitability scaled by prior-period assets/equity (lag-12).
 
     Steps:
-        1) Compute op_atl1, gp_atl1, ope_bel1, cop_atl1 using safe_div mode 4 (lagged den>0).
+        1) Compute op_atl1, gp_atl1, ope_bel1, cop_atl1, ni_atl1 using safe_div mode 4 (lagged
+           den>0).
 
     Output:
         DataFrame with lag-scaled profitability ratios.
@@ -6480,6 +6531,7 @@ def add_profit_scaled_by_lagged_vars(df):
             safe_div("gp_x", "at_x", "gp_atl1", 4),
             safe_div("ope_x", "be_x", "ope_bel1", 4),
             safe_div("cop_x", "at_x", "cop_atl1", 4),
+            safe_div("ni_x", "at_x", "ni_atl1", 4),
         ]
     )
     return df
@@ -6767,6 +6819,7 @@ def create_acc_chars(
     __keep_vars,
     me_data_path,
     suffix,
+    quarterly: bool = False,
 ):
     """
     Description:
@@ -6779,7 +6832,7 @@ def create_acc_chars(
         4) Add changes/growth (NOA, PPE+Inv, LNOA, CAPEX 2y); quarterly profitability (saleq_gr1, NIQ/BE, NIQ/AT) and their 1y deltas.
         5) RD capital-to-assets (5y decay); Abarbanell–Bushee changes; standardized surprises for sales/NI; abnormal CAPEX; lagged-profit ratios.
         6) Add core ratios (pi_nix, ocf_at, op_at, at_be, ROE/OCF per quarter); tangibility, ALIQ/AT; OCF_AT 1y change.
-        7) Append volatility & composite metrics (misc cols 2); compute earnings persistence and expand to monthly public_date.
+        7) Append volatility & composite metrics (misc cols 2) and the distress score's accounting inputs (add_distress_acc_inputs; quarterly selects its net income); compute earnings persistence and expand to monthly public_date.
         8) Convert key raw vars to USD; join ME; compute ME/MEV/MAT scales and equity duration.
         9) Rename selected columns with mapping, select keep-vars (+ ids), optional suffix, dedupe, and write parquet.
 
@@ -6818,6 +6871,7 @@ def create_acc_chars(
                 chg_to_lagassets(i) for i in ["noa_x", "ppeinv_x"]
             ]  # 1yr Change Scaled by Lagged Assets)
             + [chg_to_avgassets(i) for i in ["lnoa_x"]]  # 1yr Change Scaled by Average Assets
+            + [temp_rat_other("acc_x", "at_x", "acc_at")]  # Accruals over Average Assets
             + [var_growth(var_gr="capx", horizon=24)]
         )  # CAPEX growth over 2 years
         .sort(["gvkey", "curcd", "datadate"])
@@ -6896,6 +6950,7 @@ def create_acc_chars(
             .otherwise(fl_none())
         )
         .pipe(add_accounting_misc_cols_2)
+        .pipe(add_distress_acc_inputs, quarterly=quarterly)
         .pipe(
             functools.partial(add_earnings_persistence_and_expand, paths),
             data_path=data_path,
@@ -6970,6 +7025,498 @@ def combine_ann_qtr_chars(
             )
             TO '{(paths.interim_dir / "acc_chars_world.parquet").as_posix()}' (FORMAT PARQUET);
         """)
+
+
+def distress_acc_inputs() -> list[str]:
+    """Accounting inputs of the distress score that create_acc_chars writes for chs_distress."""
+    return ["chs_nimta", "chs_tlmta", "chs_cashmta", "chs_mb"]
+
+
+def add_distress_acc_inputs(df: pl.LazyFrame, quarterly: bool) -> pl.LazyFrame:
+    """
+    Description:
+        Accounting inputs of the Campbell, Hilscher and Szilagyi (2008) distress score per report,
+        as Stambaugh and Yuan (2017) compute them but with jkp's book equity be_x: scaled by the
+        market value of total assets at the fiscal period end, MTA = lt + me_fiscal.
+    Steps:
+        1) Book equity from be_x's parts, without its positive-only screen: seq_x, plus
+           txditc_x for fiscal periods ending before BE_DEFERRED_TAX_END_YEAR, minus pstk_x
+           (missing txditc_x and pstk_x as 0). Adjusted book equity = BE + 0.1 * (me_fiscal -
+           BE), set to DISTRESS_MIN_ADJ_BE when negative, as Stambaugh and Yuan do.
+        2) Net income: the quarter's nix_qtr in quarterly data, a quarter of the fiscal year's
+           nix_x in annual data.
+        3) chs_nimta = NI / MTA, chs_tlmta = lt / MTA, chs_cashmta = che / MTA,
+           chs_mb = me_fiscal / adjusted book equity.
+    Output:
+        df with the columns of distress_acc_inputs().
+    """
+    txditc = pl.coalesce(pl.col("txditc_x"), pl.lit(0.0))
+    be = (
+        pl.col("seq_x")
+        + pl.when(pl.col("datadate").dt.year() < BE_DEFERRED_TAX_END_YEAR)
+        .then(txditc)
+        .otherwise(pl.lit(0.0))
+        - pl.coalesce(pl.col("pstk_x"), pl.lit(0.0))
+    )
+    adj_be = be + 0.1 * (pl.col("me_fiscal") - be)
+    return (
+        df.with_columns(
+            __chs_mta=pl.col("lt") + pl.col("me_fiscal"),
+            __chs_ni=pl.col("nix_qtr") if quarterly else pl.col("nix_x") / 4,
+            __chs_adj_be=pl.when(adj_be < 0).then(pl.lit(DISTRESS_MIN_ADJ_BE)).otherwise(adj_be),
+        )
+        .with_columns(
+            safe_div("__chs_ni", "__chs_mta", "chs_nimta"),
+            safe_div("lt", "__chs_mta", "chs_tlmta"),
+            safe_div("che", "__chs_mta", "chs_cashmta"),
+            safe_div("me_fiscal", "__chs_adj_be", "chs_mb"),
+        )
+        .drop("__chs_mta", "__chs_ni", "__chs_adj_be")
+    )
+
+
+def _month_diff(a: pl.Expr, b: pl.Expr) -> pl.Expr:
+    """Whole calendar months from b to a."""
+    return (a.dt.year() - b.dt.year()) * 12 + (a.dt.month() - b.dt.month())
+
+
+def _distress_market_panel(msf: pl.LazyFrame, sp500: pl.LazyFrame) -> pl.LazyFrame:
+    """
+    Description:
+        Market inputs of the distress score per (gvkey, eom), from the firm's primary security,
+        against the S&P 500 in every country, as Stambaugh and Yuan do in the US.
+    Steps:
+        1) Universe: primary, common, main-exchange, main-observation securities with a gvkey and
+           me > 0.
+        2) Keep months with a one-month return and a positive price (Stambaugh and Yuan's CRSP
+           screens); one security per (gvkey, eom), the largest.
+        3) EXRET = log(1 + ret) - log(1 + sprtrn), RSIZE = log(me / totval), with sprtrn and
+           totval the S&P 500's monthly return and total market value (CRSP msp500; totval in
+           $ thousands, me in $ millions), PRICE = log(min(prc, DISTRESS_PRICE_CAP)), all in USD.
+        4) Lag the three one month; null when the previous row is not the previous month.
+    Output:
+        LazyFrame [gvkey, id, excntry, eom, EXRET, RSIZE, PRICE].
+    """
+    universe = msf.filter(
+        pl.col("gvkey").is_not_null()
+        & (pl.col("primary_sec") == 1)
+        & (pl.col("common") == 1)
+        & (pl.col("exch_main") == 1)
+        & (pl.col("obs_main") == 1)
+        & (pl.col("me") > 0)
+    )
+    lagged = ["EXRET", "RSIZE", "PRICE"]
+    sp = sp500.select(
+        eom=pl.col("caldt").dt.month_end(),
+        sprtrn=pl.col("sprtrn").cast(pl.Float64, strict=False),
+        totval=pl.col("totval").cast(pl.Float64, strict=False),
+    )
+    return (
+        universe.filter(
+            pl.col("ret").is_not_null() & (pl.col("ret_lag_dif") == 1) & (pl.col("prc") > 0)
+        )
+        .join(sp, on="eom", how="left")
+        .sort(["gvkey", "eom", "me", "id"], descending=[False, False, True, False])
+        .unique(["gvkey", "eom"], keep="first", maintain_order=True)
+        .with_columns(
+            EXRET=(1 + pl.col("ret")).log() - (1 + pl.col("sprtrn")).log(),
+            RSIZE=(pl.col("me") * 1000 / pl.col("totval")).log(),
+            PRICE=pl.col("prc").clip(upper_bound=DISTRESS_PRICE_CAP).log(),
+        )
+        .with_columns(
+            __gap=_month_diff(pl.col("eom"), pl.col("eom").shift(1).over("gvkey")),
+            **{c: pl.col(c).shift(1).over("gvkey") for c in lagged},
+        )
+        .with_columns(pl.when(pl.col("__gap") == 1).then(pl.col(c)).alias(c) for c in lagged)
+        .select("gvkey", "id", "excntry", "eom", *lagged)
+    )
+
+
+def _distress_sigma(dsf: pl.LazyFrame) -> pl.LazyFrame:
+    """
+    Description:
+        SIGMA, the annualized root mean square of daily returns over the three calendar months
+        before eom, as in Stambaugh and Yuan's code.
+    Steps:
+        1) Per (id, month): sum of squared daily USD returns and their count, for main-universe
+           securities.
+        2) For each (id, eom) with daily data, sum both over months eom-1 to eom-3;
+           SIGMA = sqrt(252 / count * sum), null without returns in the window.
+    Output:
+        LazyFrame [id, eom, SIGMA], one row per (id, eom) with daily data.
+    """
+    monthly = (
+        dsf.filter(
+            (pl.col("primary_sec") == 1)
+            & (pl.col("common") == 1)
+            & (pl.col("exch_main") == 1)
+            & (pl.col("obs_main") == 1)
+        )
+        .group_by("id", "eom")
+        .agg(__ss=(pl.col("ret") ** 2).sum(), __n=pl.col("ret").is_not_null().sum())
+    )
+    window = (
+        pl.concat(
+            monthly.with_columns(pl.col("eom").dt.offset_by(f"{k}mo").dt.month_end())
+            for k in (1, 2, 3)
+        )
+        .group_by("id", "eom")
+        .agg(pl.col("__ss").sum(), pl.col("__n").sum())
+    )
+    return (
+        monthly.select("id", "eom")
+        .join(window, on=["id", "eom"], how="left")
+        .with_columns(
+            SIGMA=pl.when(pl.col("__n") > 0).then((252.0 / pl.col("__n") * pl.col("__ss")).sqrt())
+        )
+        .select("id", "eom", "SIGMA")
+    )
+
+
+def _announcement_windows(
+    paths: DataPaths, reports: pl.LazyFrame, values: list[str]
+) -> pl.LazyFrame:
+    """
+    Description:
+        Announcement timing for reports [gvkey, datadate, public_date, source, quarterly,
+        *values] under both rules (Stambaugh and Yuan's timing, as HXZ's Roe): the months each report sorts,
+        with a flag for months past its staleness cap. us marks the US rule, which a US
+        security-month takes (a caller may fall back to the ex-US rule for a US security
+        without CRSP data where the US rule has no value and the firm's ex-US-rule report in
+        force is from Compustat Global, i.e. it files outside North America); every other
+        security-month takes the ex-US rule. eom is the month whose return the report sorts.
+    Steps:
+        1) Reports with at least one value, once per rule: the US rule keeps the Compustat
+           North America quarterly reports only, the ex-US rule all reports. Per (gvkey,
+           datadate, quarterly) the first public_date's, GLOBAL before NA on a tie, as the
+           accounting stage; of reports with the same datadate, the quarterly one.
+        2) Announcement date: US rule, the earliest Compustat NA rdq (acc_std_qtr); ex-US
+           rule, the shared announcement date (_report_announcements: any source, at most
+           ANNOUNCEMENT_MAX_LAG_MONTHS after the period end). Missing, or not after
+           datadate: the end of the REPORT_FALLBACK_MONTHS-th month after datadate.
+        3) Window, per firm and rule: from the month after the announcement month until the
+           month before the next report becomes usable; the last report until it is stale.
+           Of reports first usable in the same month, the latest datadate is kept.
+        4) stale: the month is more than the firm's reporting interval plus REPORT_STALE_EXTRA_MONTHS
+           months after datadate, the interval being the months since the previous report
+           under the rule, at most 12 (first report: 3 if quarterly, 12 if annual).
+    Output:
+        LazyFrame [gvkey, us, datadate, eom, source, *values, stale]; datadate and source
+        (Compustat "NA" or "GLOBAL") are those of the report in force.
+    """
+    rdq = (
+        pl.scan_parquet(paths.interim_dir / "acc_std_qtr.parquet")
+        .filter((pl.col("source") == "NA") & pl.col("rdq").is_not_null())
+        .group_by(pl.col("gvkey").cast(pl.Utf8), "datadate")
+        .agg(pl.col("rdq").min())
+    )
+    ann = pl.when("us").then("rdq").otherwise("announced")
+    interval = _month_diff(pl.col("datadate"), pl.col("datadate").shift(1).over("gvkey", "us"))
+    cap_months = pl.coalesce(
+        interval.clip(upper_bound=12), pl.when("quarterly").then(3).otherwise(12)
+    )
+    return (
+        reports.filter(pl.any_horizontal(pl.col(values).is_not_null()))
+        .with_columns(us=pl.lit([True, False]))
+        .explode("us")
+        .filter(~pl.col("us") | (pl.col("quarterly") & (pl.col("source") == "NA")))
+        .sort("gvkey", "us", "datadate", "quarterly", "public_date", "source")
+        .unique(["gvkey", "us", "datadate", "quarterly"], keep="first", maintain_order=True)
+        .sort("gvkey", "us", "datadate", "quarterly", descending=[False, False, False, True])
+        .unique(["gvkey", "us", "datadate"], keep="first", maintain_order=True)
+        .with_columns(eom=pl.col("datadate").dt.month_end())
+        .join(rdq, on=["gvkey", "datadate"], how="left", maintain_order="left")
+        .join(
+            _report_announcements(paths).rename({"fye": "eom"}),
+            on=["gvkey", "eom"],
+            how="left",
+            maintain_order="left",
+        )
+        .with_columns(
+            start=pl.when(ann > pl.col("datadate"))
+            .then(ann)
+            .otherwise(
+                pl.col("datadate").dt.offset_by(f"{REPORT_FALLBACK_MONTHS}mo").dt.month_end()
+            )
+            .dt.offset_by("1mo")
+            .dt.month_end(),
+            cap=pl.col("datadate")
+            .dt.offset_by(pl.format("{}mo", cap_months + REPORT_STALE_EXTRA_MONTHS))
+            .dt.month_end(),
+        )
+        .sort("gvkey", "us", "start", "datadate")
+        .unique(["gvkey", "us", "start"], keep="last", maintain_order=True)
+        .with_columns(
+            last=pl.coalesce(
+                pl.col("start").shift(-1).over("gvkey", "us").dt.offset_by("-1mo").dt.month_end(),
+                "cap",
+            )
+        )
+        .filter(pl.col("last") >= pl.col("start"))
+        .select(
+            "gvkey",
+            "us",
+            "datadate",
+            "source",
+            "cap",
+            *values,
+            eom=pl.date_ranges(
+                pl.col("start").dt.month_start(), pl.col("last").dt.month_start(), "1mo"
+            ),
+        )
+        .explode("eom")
+        .with_columns(pl.col("eom").dt.month_end())
+        .with_columns(stale=pl.col("eom") > pl.col("cap"))
+        .drop("cap")
+    )
+
+
+def _cs_mean(df: pl.DataFrame, value: str) -> pl.DataFrame:
+    """Mean of `value` per (excntry, eom) over the firms' own-rule rows (__base) where at least
+    DISTRESS_MIN_STOCKS stocks have it."""
+    return (
+        df.filter(pl.col("__base") & pl.col(value).is_not_null())
+        .group_by("excntry", "eom")
+        .agg(pl.col(value).mean().alias(f"__mean_{value}"), __n=pl.len())
+        .filter(pl.col("__n") >= DISTRESS_MIN_STOCKS)
+        .drop("__n")
+    )
+
+
+def _fill_cs_mean(df: pl.DataFrame, value: str) -> pl.DataFrame:
+    """Fill a missing `value` with its (excntry, eom) mean (_cs_mean)."""
+    return (
+        df.join(_cs_mean(df, value), on=["excntry", "eom"], how="left")
+        .with_columns(pl.coalesce(value, f"__mean_{value}").alias(value))
+        .drop(f"__mean_{value}")
+    )
+
+
+def _decayed_average(value: str, lags: list[int], scale: float) -> pl.Expr:
+    """scale * sum_j DECAY^j * value lagged lags[j] rows within (gvkey, us); null unless every
+    lag is present and exactly that many months back (rows sorted by gvkey, us, eom)."""
+    ok = pl.lit(True)
+    total = pl.lit(0.0)
+    for j, lag in enumerate(lags):
+        lagged = pl.col(value).shift(lag).over("gvkey", "us")
+        back = _month_diff(pl.col("eom"), pl.col("eom").shift(lag).over("gvkey", "us"))
+        ok = ok & lagged.is_not_null() & (back == lag)
+        total = total + lagged * DISTRESS_DECAY**j
+    return pl.when(ok).then(scale * total)
+
+
+def _distress_inputs(panel: pl.DataFrame, sigma: pl.DataFrame) -> pl.DataFrame:
+    """
+    Description:
+        The eight distress inputs per (gvkey, us, eom), before winsorization, from the market
+        panel with its accounting inputs NIMTA, TLMTA, CASHMTA and MB under the timing rule us
+        (chs_distress). Cross-sectional statistics use each firm's own-rule row (__base) only.
+    Steps:
+        1) NIMTA and EXRET filled with their (excntry, eom) means. NIMTAAVG weights NIMTA 0, 3, 6
+           and 9 months back by DECAY^0..3 and EXRETAVG the last 12 EXRET by DECAY^0..11, scaled
+           as in Stambaugh and Yuan's code.
+        2) SIGMA filled with its (excntry, eom) mean where the stock has daily data that month.
+        3) MB, TLMTA and CASHMTA from the previous row, null after a gap of
+           DISTRESS_LAG_MAX_GAP_MONTHS or more.
+    Output:
+        DataFrame [gvkey, us, __base, excntry, eom, NIMTAAVG, TLMTA, EXRETAVG, SIGMA, RSIZE,
+        CASHMTA, MB, PRICE].
+    """
+    panel = panel.join(sigma.with_columns(__daily=pl.lit(True)), on=["id", "eom"], how="left").sort(
+        "gvkey", "us", "eom"
+    )
+    panel = _fill_cs_mean(_fill_cs_mean(panel, "NIMTA"), "EXRET")
+    sigma_mean = _cs_mean(panel, "SIGMA")
+    scale_n = (1 - DISTRESS_DECAY**3) / (1 - DISTRESS_DECAY**12)
+    scale_e = (1 - DISTRESS_DECAY) / (1 - DISTRESS_DECAY**12)
+    gap = _month_diff(pl.col("eom"), pl.col("eom").shift(1).over("gvkey", "us"))
+    return (
+        panel.join(sigma_mean, on=["excntry", "eom"], how="left")
+        .sort("gvkey", "us", "eom")
+        .with_columns(
+            NIMTAAVG=_decayed_average("NIMTA", [0, 3, 6, 9], scale_n),
+            EXRETAVG=_decayed_average("EXRET", list(range(12)), scale_e),
+            SIGMA=pl.when(pl.col("__daily")).then(pl.coalesce("SIGMA", "__mean_SIGMA")),
+            **{
+                c: pl.when(gap < DISTRESS_LAG_MAX_GAP_MONTHS).then(
+                    pl.col(c).shift(1).over("gvkey", "us")
+                )
+                for c in ["MB", "TLMTA", "CASHMTA"]
+            },
+        )
+        .select(
+            "gvkey",
+            "us",
+            "__base",
+            "excntry",
+            "eom",
+            "NIMTAAVG",
+            "TLMTA",
+            "EXRETAVG",
+            "SIGMA",
+            "RSIZE",
+            "CASHMTA",
+            "MB",
+            "PRICE",
+        )
+    )
+
+
+def _distress_score(inputs: pl.DataFrame) -> pl.DataFrame:
+    """
+    Description:
+        Winsorize and score the distress inputs (_distress_inputs).
+    Steps:
+        1) Per (excntry, eom), the DISTRESS_WINSOR percentiles of every input except PRICE
+           over the firms' own-rule rows (QUANTILE_DISC, as in Stambaugh and Yuan's code); a
+           bound needs DISTRESS_MIN_STOCKS values.
+        2) Clip each input to its bounds; keep rows with every input and every bound.
+        3) distress = DISTRESS_BETAS["intercept"] + sum of DISTRESS_BETAS[input] * input.
+    Output:
+        DataFrame [gvkey, us, eom, distress].
+    """
+    wins = ["NIMTAAVG", "TLMTA", "EXRETAVG", "SIGMA", "RSIZE", "CASHMTA", "MB"]
+    lo, hi = DISTRESS_WINSOR
+    ctx = pl.SQLContext(src=inputs.lazy())
+    bounds = ctx.execute(
+        "SELECT excntry, eom, "
+        + ", ".join(
+            f"quantile_disc({c}, {lo}) AS __lo_{c}, quantile_disc({c}, {hi}) AS __hi_{c}, "
+            f"count({c}) AS __n_{c}"
+            for c in wins
+        )
+        + " FROM src WHERE __base GROUP BY excntry, eom"
+    ).collect()
+    bounds = bounds.with_columns(
+        pl.when(pl.col(f"__n_{c}") >= DISTRESS_MIN_STOCKS)
+        .then(pl.col(f"__{b}_{c}"))
+        .alias(f"__{b}_{c}")
+        for c in wins
+        for b in ("lo", "hi")
+    )
+    complete = pl.all_horizontal(
+        [pl.col(c).is_not_null() for c in [*wins, "PRICE"]]
+        + [pl.col(f"__{b}_{c}").is_not_null() for c in wins for b in ("lo", "hi")]
+    )
+    return (
+        inputs.join(bounds, on=["excntry", "eom"], how="left")
+        .filter(complete)
+        .with_columns(pl.col(c).clip(pl.col(f"__lo_{c}"), pl.col(f"__hi_{c}")) for c in wins)
+        .select(
+            "gvkey",
+            "us",
+            "eom",
+            distress=pl.lit(DISTRESS_BETAS["intercept"])
+            + pl.sum_horizontal([DISTRESS_BETAS[c] * pl.col(c) for c in [*wins, "PRICE"]]),
+        )
+    )
+
+
+@measure_time
+def chs_distress(paths: DataPaths) -> None:
+    """
+    Description:
+        Campbell, Hilscher and Szilagyi (2008) distress score as Stambaugh and Yuan (2017)
+        compute it, per security-month: the firm's accounting inputs on announcement timing
+        under the rule of the security's country (US or not; a US security without CRSP data
+        and without a US-rule score whose firm's report in force is from Compustat Global
+        takes the ex-US score), its primary security's market data.
+    Steps:
+        1) Market inputs per (gvkey, eom) from the firm's primary security against the S&P 500
+           (CRSP msp500; _distress_market_panel), SIGMA from its daily returns
+           (_distress_sigma).
+        2) Accounting inputs NIMTA, TLMTA, CASHMTA and MB per report (qchars_world *_qitem,
+           achars_world) on announcement windows under both rules (_announcement_windows).
+        3) Rows per (gvkey, us, eom) for each rule the firm needs (the ex-US rule, and the
+           US rule if it has a US security); __base marks the rule of its primary security's country,
+           the row that enters the cross-sectional fills and winsorization bounds. Average,
+           fill and lag (_distress_inputs); winsorize and score (_distress_score); drop the
+           months past the report's staleness cap.
+        4) Each world_msf security-month takes the score of its gvkey under its own rule; a
+           US security-month without CRSP data and without a US-rule score whose firm's
+           ex-US-rule report in force is from Compustat Global (the firm files outside North
+           America) takes the ex-US score.
+    Output:
+        interim/distress.parquet [id, eom, distress, distress_datadate, distress_id]: the
+        report in force and the security whose market data the score uses.
+    """
+    names = {"chs_nimta": "NIMTA", "chs_tlmta": "TLMTA", "chs_cashmta": "CASHMTA", "chs_mb": "MB"}
+    reports = pl.concat(
+        [
+            pl.scan_parquet(paths.interim_dir / file).select(
+                pl.col("gvkey").cast(pl.Utf8),
+                "datadate",
+                "public_date",
+                "source",
+                quarterly=pl.lit(quarterly),
+                **{n: pl.col(f"{i}{suffix}") for i, n in names.items()},
+            )
+            for file, suffix, quarterly in [
+                ("qchars_world.parquet", "_qitem", True),
+                ("achars_world.parquet", "", False),
+            ]
+        ]
+    )
+    msf = pl.scan_parquet(paths.interim_dir / "world_msf.parquet").filter(
+        pl.col("gvkey").is_not_null()
+    )
+    is_us = (pl.col("excntry") == US_EXCNTRY).fill_null(False)
+    gvkey = pl.col("gvkey").cast(pl.Utf8)
+    rules = pl.concat([msf.select(gvkey, us=is_us), msf.select(gvkey, us=pl.lit(False))]).unique()
+    acc = _announcement_windows(paths, reports, list(names.values()))
+    market = (
+        _distress_market_panel(
+            msf, pl.scan_parquet(paths.raw_tables_dir / "crsp_a_indexes_msp500.parquet")
+        )
+        .with_columns(pl.col("gvkey").cast(pl.Utf8))
+        .join(rules, on="gvkey")
+        .with_columns(__base=pl.col("us") == is_us)
+        .join(acc, on=["gvkey", "us", "eom"], how="left")
+        .collect()
+    )
+    sigma = (
+        _distress_sigma(pl.scan_parquet(paths.interim_dir / "world_dsf.parquet"))
+        .join(market.lazy().select("id").unique(), on="id")
+        .collect(engine="streaming")
+    )
+    score = (
+        _distress_score(_distress_inputs(market, sigma))
+        .join(
+            market.select(
+                "gvkey", "us", "eom", "stale", distress_datadate="datadate", distress_id="id"
+            ),
+            on=["gvkey", "us", "eom"],
+            how="left",
+        )
+        .filter(~pl.col("stale").fill_null(False))
+    )
+    files_global = market.filter(~pl.col("us")).select(
+        "gvkey", "eom", __global=(pl.col("source") != "NA").fill_null(False)
+    )
+    out = ["distress", "distress_datadate", "distress_id"]
+    by_rule = score.lazy().select("gvkey", "us", "eom", *out)
+    take_ex_us = ~pl.col("us") | (
+        pl.col("distress").is_null()
+        & pl.col("__global").fill_null(False)
+        & (pl.col("source_crsp") == 0)
+    )
+    (
+        msf.select("id", "eom", "source_crsp", gvkey, us=is_us)
+        .join(files_global.lazy(), on=["gvkey", "eom"], how="left")
+        .join(by_rule.filter("us").drop("us"), on=["gvkey", "eom"], how="left")
+        .join(
+            by_rule.filter(~pl.col("us")).drop("us"),
+            on=["gvkey", "eom"],
+            how="left",
+            suffix="_ex_us",
+        )
+        .select(
+            "id",
+            "eom",
+            *[pl.when(take_ex_us).then(f"{c}_ex_us").otherwise(c).alias(c) for c in out],
+        )
+        .filter(pl.col("distress").is_not_null())
+    ).sink_parquet(paths.interim_dir / "distress.parquet")
 
 
 def seasonality(data, ret_x, start_year, end_year):
@@ -8214,6 +8761,7 @@ def acc_chars_list():
         "sga_gr1",
         "opex_gr1",
         "csho_gr1",
+        "csho_c_gr1",
         # 3yr Growth
         "at_gr3",
         "ca_gr3",
@@ -8370,9 +8918,11 @@ def acc_chars_list():
         # Accruals
         "oaccruals_at",
         "oaccruals_ni",
+        "acc_at",
         "taccruals_at",
         "taccruals_ni",
         "noa_at",
+        "noai_at",
         # Capitalization/Leverage Ratios
         "be_bev",
         "debt_bev",
@@ -8507,6 +9057,7 @@ def acc_chars_list():
         "gp_atl1",
         "ope_bel1",
         "cop_atl1",
+        "ni_atl1",
         "at_be",
         "ocfq_saleq_std",
         "aliq_at",
@@ -9117,7 +9668,7 @@ def merge_world_data_prelim(paths: DataPaths):
     Steps:
         1) Load world_data_prelim and factor files (beta, resmom, mispricing, etc.).
         2) Join all on (id, eom).
-        3) Include firm age and the earnings announcement return (abr).
+        3) Include firm age, the earnings announcement return (abr) and the distress score.
 
     Output:
         'world_data_-1.parquet' with enriched world dataset.
@@ -9130,6 +9681,7 @@ def merge_world_data_prelim(paths: DataPaths):
     f = pl.scan_parquet(paths.interim_dir / "market_chars_d.parquet")
     g = pl.scan_parquet(paths.interim_dir / "firm_age.parquet").select(["id", "eom", "age"])
     h = pl.scan_parquet(paths.interim_dir / "announcement_return.parquet")
+    i = pl.scan_parquet(paths.interim_dir / "distress.parquet").select("id", "eom", "distress")
     world_data = (
         a.join(b, how="left", on=["id", "eom"])
         .join(c, how="left", on=["id", "eom"])
@@ -9138,6 +9690,7 @@ def merge_world_data_prelim(paths: DataPaths):
         .join(f, how="left", on=["id", "eom"])
         .join(g, how="left", on=["id", "eom"])
         .join(h, how="left", on=["id", "eom"])
+        .join(i, how="left", on=["id", "eom"])
     )
     world_data.collect().write_parquet(paths.interim_dir / "world_data_-1.parquet")
 

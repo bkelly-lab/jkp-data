@@ -118,6 +118,7 @@ class TestMergeSaveInvariants:
                     ("market_chars_d", "mcd"),
                     ("firm_age", "age"),
                     ("announcement_return", "abr"),
+                    ("distress", "distress"),
                 ]
             ):
                 sub = mc[n::2] if n % 2 else mc

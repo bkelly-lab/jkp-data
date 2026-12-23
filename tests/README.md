@@ -103,10 +103,12 @@ class TestMyFunction:
     def test_basic_case(self):
         """Test the most common use case with typical inputs."""
         # Arrange: Set up test data
-        df = pl.DataFrame({
-            "x": [1.0, 2.0, 3.0],
-            "y": [4.0, 5.0, 6.0],
-        })
+        df = pl.DataFrame(
+            {
+                "x": [1.0, 2.0, 3.0],
+                "y": [4.0, 5.0, 6.0],
+            }
+        )
 
         # Act: Call the function being tested
         result = my_function(df)
@@ -119,10 +121,12 @@ class TestMyFunction:
 
     def test_handles_nulls(self):
         """Test that null values are handled correctly."""
-        df = pl.DataFrame({
-            "x": [1.0, None, 3.0],
-            "y": [4.0, 5.0, None],
-        })
+        df = pl.DataFrame(
+            {
+                "x": [1.0, None, 3.0],
+                "y": [4.0, 5.0, None],
+            }
+        )
         result = my_function(df)
         # Document WHY we expect this behavior
         # (e.g., "nulls propagate because..." or "nulls are replaced because...")
@@ -140,7 +144,9 @@ class TestMyFunction:
         """Test with minimal valid input."""
         df = pl.DataFrame({"x": [1.0], "y": [2.0]})
         result = my_function(df)
-        assert len(result) == 1, f"Single-row input should produce single-row output, got {len(result)}"
+        assert len(result) == 1, (
+            f"Single-row input should produce single-row output, got {len(result)}"
+        )
 ```
 
 ### Step 3: Follow Naming Conventions
@@ -251,9 +257,9 @@ The `numpy.testing.assert_allclose()` function compares values within a toleranc
 import numpy as np
 
 np.testing.assert_allclose(
-    actual,      # The value your code computed
-    expected,    # The value you expect
-    rtol=1e-6,   # Relative tolerance (proportional to magnitude)
+    actual,  # The value your code computed
+    expected,  # The value you expect
+    rtol=1e-6,  # Relative tolerance (proportional to magnitude)
     atol=1e-10,  # Absolute tolerance (fixed amount)
 )
 ```
@@ -350,6 +356,7 @@ To manually mark a test:
 ```python
 import pytest
 
+
 @pytest.mark.slow
 def test_something_that_takes_a_while():
     """This test takes several seconds to run."""
@@ -382,14 +389,17 @@ Most functions in this codebase operate on Polars DataFrames. Here's how to set 
 ```python
 import polars as pl
 
+
 def test_my_dataframe_function(self):
     # Create a small DataFrame with known values
-    df = pl.DataFrame({
-        "permno": [10001, 10001, 10002, 10002],
-        "date": ["2020-01-31", "2020-02-28", "2020-01-31", "2020-02-28"],
-        "ret": [0.05, -0.02, 0.03, 0.01],
-        "mktcap": [1000.0, 1050.0, 500.0, 505.0],
-    }).with_columns(pl.col("date").str.to_date())
+    df = pl.DataFrame(
+        {
+            "permno": [10001, 10001, 10002, 10002],
+            "date": ["2020-01-31", "2020-02-28", "2020-01-31", "2020-02-28"],
+            "ret": [0.05, -0.02, 0.03, 0.01],
+            "mktcap": [1000.0, 1050.0, 500.0, 505.0],
+        }
+    ).with_columns(pl.col("date").str.to_date())
 
     result = my_function(df)
 
@@ -404,19 +414,20 @@ Many utility functions return Polars expressions rather than DataFrames. Test th
 ```python
 from jkp.data.aux_functions import safe_div
 
-def test_safe_div_in_dataframe(self):
-    df = pl.DataFrame({
-        "numerator": [10.0, 20.0, 30.0],
-        "denominator": [2.0, 0.0, 5.0],
-    })
 
-    result = df.select(
-        safe_div("numerator", "denominator").alias("ratio")
+def test_safe_div_in_dataframe(self):
+    df = pl.DataFrame(
+        {
+            "numerator": [10.0, 20.0, 30.0],
+            "denominator": [2.0, 0.0, 5.0],
+        }
     )
 
-    assert result["ratio"][0] == 5.0   # 10/2
+    result = df.select(safe_div("numerator", "denominator").alias("ratio"))
+
+    assert result["ratio"][0] == 5.0  # 10/2
     assert result["ratio"][1] is None  # 20/0 -> null
-    assert result["ratio"][2] == 6.0   # 30/5
+    assert result["ratio"][2] == 6.0  # 30/5
 ```
 
 ### Testing Expected Failures
@@ -425,6 +436,7 @@ Sometimes you want to verify that a function raises an error for invalid input:
 
 ```python
 import pytest
+
 
 def test_invalid_input_raises_error(self):
     """Function should raise ValueError for negative counts."""
@@ -440,14 +452,17 @@ If multiple tests need the same setup, define a fixture:
 import pytest
 import polars as pl
 
+
 @pytest.fixture
 def sample_returns():
     """A small returns DataFrame for testing."""
-    return pl.DataFrame({
-        "permno": [10001, 10001, 10001],
-        "date": ["2020-01-31", "2020-02-28", "2020-03-31"],
-        "ret": [0.05, -0.02, 0.03],
-    }).with_columns(pl.col("date").str.to_date())
+    return pl.DataFrame(
+        {
+            "permno": [10001, 10001, 10001],
+            "date": ["2020-01-31", "2020-02-28", "2020-03-31"],
+            "ret": [0.05, -0.02, 0.03],
+        }
+    ).with_columns(pl.col("date").str.to_date())
 
 
 class TestReturnCalculations:
@@ -468,6 +483,7 @@ Most filesystem-touching functions in `aux_functions.py` take a `paths: DataPath
 
 ```python
 import polars as pl
+
 
 def test_my_pipeline_function(test_paths):
     """Pipeline function reads inputs from interim/ and writes its output there."""

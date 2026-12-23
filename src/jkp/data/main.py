@@ -7,6 +7,7 @@ from .aux_functions import (
     bidask_hl,
     build_announcement_dates,
     build_trading_day_returns,
+    chs_distress,
     classify_stocks_size_groups,
     combine_ann_qtr_chars,
     combine_crsp_comp_sf,
@@ -16,6 +17,7 @@ from .aux_functions import (
     create_acc_chars,
     create_world_data_prelim,
     crsp_industry,
+    distress_acc_inputs,
     download_raw_data_tables,
     ff_ind_class,
     filter_dsf,
@@ -116,7 +118,7 @@ def run_pipeline(
         interim / "achars_world.parquet",
         4,
         18,
-        acc_chars_list(),
+        acc_chars_list() + distress_acc_inputs(),
         interim / "world_msf.parquet",
         "",
     )
@@ -126,9 +128,10 @@ def run_pipeline(
         interim / "qchars_world.parquet",
         4,
         18,
-        acc_chars_list(),
+        acc_chars_list() + distress_acc_inputs(),
         interim / "world_msf.parquet",
         "_qitem",
+        quarterly=True,
     )
     combine_ann_qtr_chars(
         paths,
@@ -146,6 +149,7 @@ def run_pipeline(
         interim / "world_data_prelim.parquet",
     )
     build_announcement_dates(paths)
+    chs_distress(paths)
     build_trading_day_returns(paths)
     gen_ff_data(
         paths,
