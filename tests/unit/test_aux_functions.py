@@ -305,22 +305,22 @@ def test_dsf1_unique_id_int_date(test_paths) -> None:
     world_dsf_path = test_paths.interim_dir / "world_dsf.parquet"
     pl.DataFrame(rows).write_parquet(world_dsf_path)
 
-    # Synthetic ap_factors_daily — unique on (excntry, date).
-    ap_factors_path = test_paths.interim_dir / "ap_factors_daily.parquet"
+    # Synthetic factor_models_daily — unique on (excntry, date).
+    factor_models_path = test_paths.interim_dir / "factor_models_daily.parquet"
     pl.DataFrame(
         {
             "excntry": ["USA"] * 3,
             "date": [date(2020, 1, 2), date(2020, 1, 3), date(2020, 1, 6)],
             "mktrf": [0.001, 0.002, 0.003],
-            "hml": [0.0, 0.0, 0.0],
-            "smb_ff": [0.0, 0.0, 0.0],
-            "inv": [0.0, 0.0, 0.0],
-            "roe": [0.0, 0.0, 0.0],
-            "smb_hxz": [0.0, 0.0, 0.0],
+            "hml_ff": [0.0, 0.0, 0.0],
+            "smb_ff3": [0.0, 0.0, 0.0],
+            "ia_hxz": [0.0, 0.0, 0.0],
+            "roe_hxz": [0.0, 0.0, 0.0],
+            "me_hxz": [0.0, 0.0, 0.0],
         }
-    ).write_parquet(ap_factors_path)
+    ).write_parquet(factor_models_path)
 
-    prepare_daily(test_paths, world_dsf_path, ap_factors_path)
+    prepare_daily(test_paths, world_dsf_path, factor_models_path)
 
     dsf1 = pl.read_parquet(test_paths.interim_dir / "dsf1.parquet")
     dup_count = dsf1.select(["id_int", "date"]).is_duplicated().sum()

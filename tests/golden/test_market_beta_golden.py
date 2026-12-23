@@ -17,7 +17,7 @@ import pytest
 
 from jkp.data.aux_functions import market_beta
 from tests.golden.market_beta_inputs import (
-    build_ap_factors_monthly_input,
+    build_factor_models_monthly_input,
     build_world_msf_input,
 )
 
@@ -32,9 +32,9 @@ def test_market_beta_golden(
 ) -> None:
     """market_beta output matches the committed golden fixture."""
     data_path = test_paths.interim_dir / "world_msf.parquet"
-    fcts_path = test_paths.interim_dir / "ap_factors_monthly.parquet"
+    fcts_path = test_paths.interim_dir / "factor_models_monthly.parquet"
     build_world_msf_input(seed=42).write_parquet(data_path)
-    build_ap_factors_monthly_input(seed=42).write_parquet(fcts_path)
+    build_factor_models_monthly_input(seed=42).write_parquet(fcts_path)
 
     out_path = test_paths.interim_dir / "beta_60m.parquet"
     market_beta(test_paths, out_path, data_path, fcts_path, 60, 36)

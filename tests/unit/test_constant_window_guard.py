@@ -249,8 +249,8 @@ class TestConstantWindowFf3:
                 "id_int": [1] * n,
                 "group_number": [10] * n,
                 "mktrf": [0.001 * ((i % 7) - 3) for i in range(n)],
-                "smb_ff": [0.002 * ((i % 5) - 2) for i in range(n)],
-                "hml": [0.001 * ((i % 3) - 1) for i in range(n)],
+                "smb_ff3": [0.002 * ((i % 5) - 2) for i in range(n)],
+                "hml_ff": [0.001 * ((i % 3) - 1) for i in range(n)],
                 "ret_exc": [0.0] * n,
                 "ret": [0.0] * n,
             }
@@ -263,8 +263,8 @@ class TestConstantWindowFf3:
 
     def test_rf_stepped_dead_stock_nulls_ff3_252d(self):
         df = _rf_stepped_dead_df().with_columns(
-            smb_ff=0.002 * (pl.int_range(pl.len()) % 5 - 2),
-            hml=0.001 * (pl.int_range(pl.len()) % 3 - 1),
+            smb_ff3=0.002 * (pl.int_range(pl.len()) % 5 - 2),
+            hml_ff=0.001 * (pl.int_range(pl.len()) % 3 - 1),
         )
         result = ff3(df, "_252d", __min=120)
         assert result["ivol_ff3_252d"][0] is None
@@ -278,9 +278,9 @@ class TestConstantWindowHxz4:
                 "id_int": [1] * n,
                 "group_number": [10] * n,
                 "mktrf": [0.001 * ((i % 7) - 3) for i in range(n)],
-                "smb_hxz": [0.002 * ((i % 5) - 2) for i in range(n)],
-                "roe": [0.001 * ((i % 3) - 1) for i in range(n)],
-                "inv": [0.001 * ((i % 4) - 2) for i in range(n)],
+                "me_hxz": [0.002 * ((i % 5) - 2) for i in range(n)],
+                "roe_hxz": [0.001 * ((i % 3) - 1) for i in range(n)],
+                "ia_hxz": [0.001 * ((i % 4) - 2) for i in range(n)],
                 "ret_exc": [0.0] * n,
                 "ret": [0.0] * n,
             }
@@ -293,9 +293,9 @@ class TestConstantWindowHxz4:
 
     def test_rf_stepped_dead_stock_nulls_hxz4_252d(self):
         df = _rf_stepped_dead_df().with_columns(
-            smb_hxz=0.002 * (pl.int_range(pl.len()) % 5 - 2),
-            roe=0.001 * (pl.int_range(pl.len()) % 3 - 1),
-            inv=0.001 * (pl.int_range(pl.len()) % 4 - 2),
+            me_hxz=0.002 * (pl.int_range(pl.len()) % 5 - 2),
+            roe_hxz=0.001 * (pl.int_range(pl.len()) % 3 - 1),
+            ia_hxz=0.001 * (pl.int_range(pl.len()) % 4 - 2),
         )
         result = hxz4(df, "_252d", __min=120)
         assert result["ivol_hxz4_252d"][0] is None
@@ -477,11 +477,11 @@ def _window_df(ret_scale: float, n: int = 800) -> pl.DataFrame:
             "mktrf": mktrf,
             "mktrf_ld1": 0.001 * ((i % 5) - 2),
             "mktrf_lg1": 0.001 * ((i % 3) - 1),
-            "smb_ff": 0.002 * ((i % 5) - 2),
-            "hml": 0.001 * ((i % 3) - 1),
-            "smb_hxz": 0.002 * ((i % 5) - 2),
-            "roe": 0.001 * ((i % 3) - 1),
-            "inv": 0.001 * ((i % 4) - 2),
+            "smb_ff3": 0.002 * ((i % 5) - 2),
+            "hml_ff": 0.001 * ((i % 3) - 1),
+            "me_hxz": 0.002 * ((i % 5) - 2),
+            "roe_hxz": 0.001 * ((i % 3) - 1),
+            "ia_hxz": 0.001 * ((i % 4) - 2),
             "ret_exc_3l": 3 * (ret - 1e-4),
             "mkt_exc_3l": 3 * mktrf + 0.0005 * np.cos(0.7 * i),
             "dolvol_d": [1e6] * n,

@@ -478,7 +478,7 @@ class TestPortfolioDailyJoin:
 
 
 class TestInlineWinsorization:
-    """Tests for inline GREATEST/LEAST winsorization used in ap_factors and prep_data_factor_regs.
+    """Tests for inline GREATEST/LEAST winsorization used in prep_data_factor_regs.
 
     Validates that the inline window function approach correctly clips outliers,
     preserves non-outliers, and supports custom thresholds.
@@ -528,7 +528,7 @@ class TestInlineWinsorization:
 
     @staticmethod
     def _winsorize_cte_greatest(lf, lower=0.001, upper=0.999):
-        """Apply CTE+JOIN winsorization using GREATEST/LEAST (ap_factors pattern)."""
+        """Apply CTE+JOIN winsorization using GREATEST/LEAST (CTE+JOIN pattern)."""
         return lf.sql(f"""
             WITH bounds AS (
                 SELECT eom,
@@ -545,7 +545,7 @@ class TestInlineWinsorization:
 
     @staticmethod
     def _winsorize_cte_case(lf, lower=0.001, upper=0.999):
-        """Apply CTE+JOIN winsorization using CASE (old ap_factors pattern)."""
+        """Apply CTE+JOIN winsorization using CASE (older CASE pattern)."""
         return lf.sql(f"""
             WITH bounds AS (
                 SELECT eom,

@@ -1,6 +1,6 @@
 """Unit tests for ``residual_momentum`` (aux_functions).
 
-These assert SEMANTICS (min-obs gating, both horizon variants, the hml-null
+These assert SEMANTICS (min-obs gating, both horizon variants, the hml_ff-null
 branch, empty input, and a numpy OLS value oracle), not fixture bytes. Inputs
 are the shared synthetic builders in ``tests.golden.residual_momentum_inputs``.
 """
@@ -17,7 +17,7 @@ from jkp.data.config import RES_MOM_MIN_STD
 from tests.golden.residual_momentum_inputs import (
     AP_FACTORS_MONTHLY_INPUT_SCHEMA,
     WORLD_MSF_INPUT_SCHEMA,
-    build_ap_factors_monthly_input,
+    build_factor_models_monthly_input,
     build_world_msf_input,
     month_grid,
 )
@@ -33,7 +33,7 @@ _CHUNK_START_IDX = 4  # 36-month chunk ending at m39 spans m4..m39.
 def _run(paths, incl: int, skip: int, world_df: pl.DataFrame | None = None) -> pl.DataFrame:
     """Run residual_momentum on the shared golden inputs; return the sorted output."""
     world = world_df if world_df is not None else build_world_msf_input(seed=_SEED)
-    return _run_frames(paths, incl, skip, world, build_ap_factors_monthly_input(seed=_SEED))
+    return _run_frames(paths, incl, skip, world, build_factor_models_monthly_input(seed=_SEED))
 
 
 def _oracle_at(
@@ -49,16 +49,16 @@ def _oracle_at(
 
     Description:
         Independently replicate ``resff3_{incl}_{skip}`` for one stock at one
-        terminal month, from raw ``world_msf`` / ``ap_factors_monthly`` frames.
+        terminal month, from raw ``world_msf`` / ``factor_models_monthly`` frames.
         The per-eom winsorization in ``prep_data_factor_regs`` is deliberately
         omitted: with <=4 stocks per eom in these fixtures, QUANTILE_DISC at
         0.001/0.999 resolves to the group min/max, so the clip is a no-op.
     Steps:
-        1) Slice ret_exc / mktrf / hml / smb_ff over the 36 months ending at the
+        1) Slice ret_exc / mktrf / hml_ff / smb_ff3 over the 36 months ending at the
            terminal (clamped to grid start) for (sid, country); drop any month
            with a null return or null factor (mirrors the prep mktrf gate and
-           res_mom's hml/smb-null filter).
-        2) OLS ``ret_exc ~ 1 + mktrf + hml + smb_ff``; residuals = y - X@beta.
+           res_mom's hml_ff/smb-null filter).
+        2) OLS ``ret_exc ~ 1 + mktrf + hml_ff + smb_ff3``; residuals = y - X@beta.
         3) Average residuals over aux_date in (T-incl, T-skip]; divide by
            std(ddof=1).
     Output:
@@ -77,8 +77,8 @@ def _oracle_at(
         for e, m, h, s in zip(
             fc["eom"].to_list(),
             fc["mktrf"].to_list(),
-            fc["hml"].to_list(),
-            fc["smb_ff"].to_list(),
+            fc["hml_ff"].to_list(),
+            fc["smb_ff3"].to_list(),
             strict=True,
         )
     }
@@ -89,7 +89,7 @@ def _oracle_at(
         m, h, s = fac_by_eom.get(eom, (None, None, None))
         ret = ret_by_eom.get(eom)
         if ret is None or h is None or s is None or m is None:
-            continue  # mirrors res_mom dropping hml/smb-null rows and prep mktrf gate.
+            continue  # mirrors res_mom dropping hml_ff/smb-null rows and prep mktrf gate.
         ys.append(ret)
         xs.append([1.0, m, h, s])
         auxs.append(aux[i])
@@ -109,7 +109,7 @@ def _oracle_resff3(sid: int, country: str, incl: int, skip: int) -> float:
     """Numpy OLS oracle for the terminal-m39 chunk of a single golden stock."""
     return _oracle_at(
         build_world_msf_input(seed=_SEED),
-        build_ap_factors_monthly_input(seed=_SEED),
+        build_factor_models_monthly_input(seed=_SEED),
         sid,
         country,
         incl,
@@ -128,7 +128,7 @@ def _custom_frames(
     nuke_idx: int = 20,
     seed: int = 7,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
-    """Build an isolated single-stock world_msf + ap_factors pair over month_grid.
+    """Build an isolated single-stock world_msf + factor_models pair over month_grid.
 
     Description:
         One stock present in ``grid[first..last]`` under ``country``, with FF3
@@ -146,24 +146,24 @@ def _custom_frames(
     rng = np.random.default_rng(seed)
     n = len(grid)
     mkt = rng.normal(0.0, 0.04, n)
-    hml = rng.normal(0.0, 0.04, n)
+    hml_ff = rng.normal(0.0, 0.04, n)
     smb = rng.normal(0.0, 0.04, n)
     noise = rng.normal(0.0, 0.02, n)
 
     frows: list[dict] = []
     for i, eom in enumerate(grid):
-        m, h, s = float(mkt[i]), float(hml[i]), float(smb[i])
+        m, h, s = float(mkt[i]), float(hml_ff[i]), float(smb[i])
         if i == nuke_idx and nuke == "mktrf":
             m = None
-        if i == nuke_idx and nuke == "hml":
+        if i == nuke_idx and nuke == "hml_ff":
             h = None
         if i == nuke_idx and nuke == "smb":
             s = None
-        frows.append({"excntry": country, "eom": eom, "mktrf": m, "hml": h, "smb_ff": s})
+        frows.append({"excntry": country, "eom": eom, "mktrf": m, "hml_ff": h, "smb_ff3": s})
 
     wrows: list[dict] = []
     for i in range(first, last + 1):
-        ret = 0.005 + 1.1 * mkt[i] + 0.3 * hml[i] - 0.2 * smb[i] + noise[i]
+        ret = 0.005 + 1.1 * mkt[i] + 0.3 * hml_ff[i] - 0.2 * smb[i] + noise[i]
         rexc: float | None = float(ret)
         rld = 1
         rloc = float(ret) + 1.0
@@ -194,9 +194,9 @@ def _custom_frames(
 def _run_frames(
     paths, incl: int, skip: int, world_df: pl.DataFrame, fcts_df: pl.DataFrame
 ) -> pl.DataFrame:
-    """Write a custom world_msf + ap_factors pair, run one variant, read sorted output."""
+    """Write a custom world_msf + factor_models pair, run one variant, read sorted output."""
     world_path = paths.interim_dir / "world_msf.parquet"
-    fcts_path = paths.interim_dir / "ap_factors_monthly.parquet"
+    fcts_path = paths.interim_dir / "factor_models_monthly.parquet"
     world_df.write_parquet(world_path)
     fcts_df.write_parquet(fcts_path)
     residual_momentum(paths, _STEM, world_path, fcts_path, _N, _MIN, incl, skip)
@@ -259,7 +259,7 @@ def test_min_obs_boundary(test_paths) -> None:
 
 @pytest.mark.unit
 def test_hml_null_branch(test_paths) -> None:
-    """id=4 (CA, hml null at m20) still produces finite output; US id=1 is unaffected."""
+    """id=4 (CA, hml_ff null at m20) still produces finite output; US id=1 is unaffected."""
     out = _run(test_paths, 12, 1)
     ca = out.filter(pl.col("id") == 4)
     assert ca.height >= 1
@@ -306,7 +306,7 @@ def test_value_correctness_nonterminal(test_paths, tolerance) -> None:
     assert row.height == 1
     expected = _oracle_at(
         build_world_msf_input(seed=_SEED),
-        build_ap_factors_monthly_input(seed=_SEED),
+        build_factor_models_monthly_input(seed=_SEED),
         1,
         "US",
         12,
@@ -319,7 +319,7 @@ def test_value_correctness_nonterminal(test_paths, tolerance) -> None:
 @pytest.mark.unit
 def test_value_correctness_ca_partition(test_paths, tolerance) -> None:
     """id=4 (CA) terminal value matches an oracle fit on CA factors with the m20
-    hml-null month dropped: proves per-country partition and that the null row is
+    hml_ff-null month dropped: proves per-country partition and that the null row is
     removed from the regression, not merely the averaging window."""
     out = _run(test_paths, 12, 1)
     terminal = month_grid()[_TERMINAL_IDX]
@@ -327,7 +327,7 @@ def test_value_correctness_ca_partition(test_paths, tolerance) -> None:
     assert row.height == 1
     expected = _oracle_at(
         build_world_msf_input(seed=_SEED),
-        build_ap_factors_monthly_input(seed=_SEED),
+        build_factor_models_monthly_input(seed=_SEED),
         4,
         "CA",
         12,
@@ -360,15 +360,15 @@ def test_min_obs_24_boundary_value(test_paths, tolerance) -> None:
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    "nuke", [None, "mktrf", "ret_exc", "ret_lag_dif", "ret_local", "hml", "smb"]
+    "nuke", [None, "mktrf", "ret_exc", "ret_lag_dif", "ret_local", "hml_ff", "smb"]
 )
 def test_single_month_removal_crosses_min_obs_boundary(test_paths, nuke: str | None) -> None:
     """Nuking one of the 24 chunk months via each drop mechanism pushes the stock
     to 23 obs -> absent; the clean baseline (nuke=None) is present exactly once.
 
     Covers: prep gates (mktrf-null join, ret_exc-null, ret_lag_dif!=1, ret_local==0),
-    the apply_group_filter ret_exc count gate, and res_mom's hml/smb-null filter +
-    internal n>=__min gate (hml/smb rows survive prep but are dropped in res_mom).
+    the apply_group_filter ret_exc count gate, and res_mom's hml_ff/smb-null filter +
+    internal n>=__min gate (hml_ff/smb rows survive prep but are dropped in res_mom).
     """
     world, fcts = _custom_frames(nuke=nuke)
     out = _run_frames(test_paths, 12, 1, world, fcts)
@@ -409,7 +409,8 @@ def test_near_equal_scored_residuals_give_no_score(test_paths, ratio: float, sco
     grid = month_grid()
     same = pl.col("eom").is_in(grid[_TERMINAL_IDX - 5 : _TERMINAL_IDX])
     fcts = fcts.with_columns(
-        pl.when(same).then(0.01).otherwise(pl.col(c)).alias(c) for c in ["mktrf", "hml", "smb_ff"]
+        pl.when(same).then(0.01).otherwise(pl.col(c)).alias(c)
+        for c in ["mktrf", "hml_ff", "smb_ff3"]
     )
     # k cycles through -2..2 down the frame; the five consecutive scored months take each value once.
     k = pl.int_range(pl.len()) % 5 - 2
