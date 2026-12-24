@@ -8677,8 +8677,8 @@ def save_main_data(paths: DataPaths) -> None:
 
     Steps:
         1) Load world_data_output.parquet (pre-filtered) and compute lagged market equity.
-        2) Save dataset and split into one parquet file per country; a null excntry goes to
-           null_country.parquet.
+        2) Save dataset and split into one parquet file per country, each sorted by id and eom;
+           a null excntry goes to null_country.parquet.
 
     Output:
         'world_data_output.parquet' and 'characteristics/{country}.parquet'.

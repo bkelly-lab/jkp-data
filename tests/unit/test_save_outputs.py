@@ -91,44 +91,7 @@ def _read_country_files(out_dir) -> dict[str, pl.DataFrame]:
     ("writer", "input_name", "out_subdir", "build", "keys"), COUNTRY_SPLIT_WRITERS
 )
 class TestCountrySplitWriters:
-    """save_daily_ret and save_main_data split a file by excntry via DuckDB PARTITION_BY."""
-
-    def test_rows_conserved_when_duckdb_splits_a_country(
-        self, test_paths, monkeypatch, writer, input_name, out_subdir, build, keys
-    ):
-        """No rows are lost when DuckDB writes one country's partition as several files.
-
-        DuckDB closes and reopens partition files once more partitions are open than
-        partitioned_write_max_open_files allows; each reopen starts a new part file.
-        """
-        real_connect = duckdb.connect
-
-        def connect_with_tiny_partition_limits(*args, **kwargs):
-            con = real_connect(*args, **kwargs)
-            con.execute("SET partitioned_write_max_open_files = 1")
-            con.execute("SET partitioned_write_flush_threshold = 1")
-            return con
-
-        real_flatten = af._flatten_country_partitions
-        part_counts: list[int] = []
-
-        def count_parts_then_flatten(out_dir):
-            part_counts.extend(len(list(d.glob("*.parquet"))) for d in out_dir.glob("excntry=*"))
-            real_flatten(out_dir)
-
-        monkeypatch.setattr(duckdb, "connect", connect_with_tiny_partition_limits)
-        monkeypatch.setattr(af, "_flatten_country_partitions", count_parts_then_flatten)
-        setup_folder_structure(test_paths)
-        data = build(["USA", "CAN", "GBR"], n_per_country=1000)
-        data.write_parquet(test_paths.interim_dir / input_name)
-
-        writer(test_paths)
-
-        assert max(part_counts) > 1, "DuckDB wrote one file per country; nothing was merged"
-        published = _read_country_files(test_paths.processed_dir / out_subdir)
-        assert sum(df.height for df in published.values()) == data.height
-        ids = pl.concat(df.select("id") for df in published.values())["id"].sort()
-        assert ids.to_list() == data["id"].sort().to_list()
+    """save_daily_ret and save_main_data write one file per excntry."""
 
     def test_null_country_goes_to_null_country_file(
         self, test_paths, writer, input_name, out_subdir, build, keys
@@ -172,7 +135,7 @@ class TestCountrySplitWriters:
     def test_rerun_removes_files_from_the_previous_run(
         self, test_paths, writer, input_name, out_subdir, build, keys
     ):
-        """A rerun with fewer countries leaves no stale country files (COPY ... OVERWRITE)."""
+        """A rerun with fewer countries leaves no stale country files."""
         setup_folder_structure(test_paths)
         build(["USA", "CAN", "GBR"], n_per_country=5).write_parquet(
             test_paths.interim_dir / input_name
@@ -186,6 +149,71 @@ class TestCountrySplitWriters:
         published = _read_country_files(test_paths.processed_dir / out_subdir)
         assert set(published) == {"USA", "CAN"}
         assert sum(df.height for df in published.values()) == data.height
+
+
+def test_daily_rows_conserved_when_duckdb_splits_a_country(test_paths, monkeypatch):
+    """No rows are lost when DuckDB writes one country's partition as several files.
+
+    DuckDB closes and reopens partition files once more partitions are open than
+    partitioned_write_max_open_files allows; each reopen starts a new part file.
+    """
+    real_connect = duckdb.connect
+
+    def connect_with_tiny_partition_limits(*args, **kwargs):
+        con = real_connect(*args, **kwargs)
+        con.execute("SET partitioned_write_max_open_files = 1")
+        con.execute("SET partitioned_write_flush_threshold = 1")
+        return con
+
+    real_flatten = af._flatten_country_partitions
+    part_counts: list[int] = []
+
+    def count_parts_then_flatten(out_dir):
+        part_counts.extend(len(list(d.glob("*.parquet"))) for d in out_dir.glob("excntry=*"))
+        real_flatten(out_dir)
+
+    monkeypatch.setattr(duckdb, "connect", connect_with_tiny_partition_limits)
+    monkeypatch.setattr(af, "_flatten_country_partitions", count_parts_then_flatten)
+    setup_folder_structure(test_paths)
+    data = _daily_frame(["USA", "CAN", "GBR"], n_per_country=1000)
+    data.write_parquet(test_paths.interim_dir / "world_dsf_output.parquet")
+
+    save_daily_ret(test_paths)
+
+    assert max(part_counts) > 1, "DuckDB wrote one file per country; nothing was merged"
+    published = _read_country_files(
+        test_paths.processed_dir / "return_data" / "daily_rets_by_country"
+    )
+    assert sum(df.height for df in published.values()) == data.height
+    ids = pl.concat(df.select("id") for df in published.values())["id"].sort()
+    assert ids.to_list() == data["id"].sort().to_list()
+
+
+def test_characteristics_files_are_sorted_by_id_and_month(test_paths):
+    """Each characteristics file is sorted by id and eom, whatever the input order."""
+    setup_folder_structure(test_paths)
+    n_ids, n_months = 3000, 40
+    months = pl.date_range(date(2017, 1, 1), interval="1mo", eager=True, end=date(2020, 4, 1))
+    data = (
+        pl.DataFrame({"id": range(n_ids)})
+        .join(pl.DataFrame({"eom": months.dt.month_end()}), how="cross")
+        .with_columns(
+            excntry=pl.col("id").mod(3).replace_strict({0: "USA", 1: "CAN", 2: "GBR"}),
+            me=pl.lit(1.0),
+        )
+    )
+    assert data.height == n_ids * n_months
+    data.sample(fraction=1, shuffle=True, seed=0).write_parquet(
+        test_paths.interim_dir / "world_data_output.parquet"
+    )
+
+    save_main_data(test_paths)
+
+    published = _read_country_files(test_paths.processed_dir / "characteristics")
+    assert set(published) == {"USA", "CAN", "GBR"}
+    for country, actual in published.items():
+        expected = data.filter(pl.col("excntry") == country).sort("id", "eom")
+        polars.testing.assert_frame_equal(actual.select("id", "eom"), expected.select("id", "eom"))
 
 
 class TestSaveMainData:

@@ -416,31 +416,6 @@ class TestSaveMainData:
 
         save_main_data(paths)
 
-    def test_one_file_per_country(self, test_paths):
-        """Each country gets one file with all columns; files of an earlier run are removed."""
-        out_dir = test_paths.processed_dir / "characteristics"
-        (out_dir / "OLD.parquet").touch()
-        world_data = pl.DataFrame(
-            {
-                "id": ["B", "A", "C", "D"],
-                "eom": [date(2020, 1, 31)] * 4,
-                "me": [100.0, 200.0, 300.0, 400.0],
-                "excntry": ["USA", "USA", "BWA", None],
-            }
-        )
-        out_path = test_paths.interim_dir / "world_data_output.parquet"
-        world_data.write_parquet(out_path)
-        self._run_save_main_data(test_paths)
-
-        files = {p.name: pl.read_parquet(p) for p in out_dir.iterdir()}
-        assert {name: df["id"].to_list() for name, df in files.items()} == {
-            "USA.parquet": ["A", "B"],
-            "BWA.parquet": ["C"],
-            "null_country.parquet": ["D"],
-        }
-        for df in files.values():
-            assert df.schema == pl.read_parquet_schema(out_path)
-
     def test_all_rows_pass_through(self, test_paths):
         """save_main_data should not filter — all rows should appear in output."""
         world_data = pl.DataFrame(
