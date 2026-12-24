@@ -8677,7 +8677,8 @@ def save_main_data(paths: DataPaths) -> None:
 
     Steps:
         1) Load world_data_output.parquet (pre-filtered) and compute lagged market equity.
-        2) Save dataset and split into country parquet files.
+        2) Save dataset and split into one parquet file per country, each sorted by id and eom;
+           a null excntry goes to null_country.parquet.
 
     Output:
         'world_data_output.parquet' and 'characteristics/{country}.parquet'.
@@ -8701,22 +8702,21 @@ def save_main_data(paths: DataPaths) -> None:
     data.sink_parquet(world_data_output_temp)
     os.replace(world_data_output_temp, world_data_output)
 
-    out_dir = paths.processed_dir / "characteristics"
-    # OVERWRITE empties all of characteristics/, including world_data.parquet, so
+    # This empties all of characteristics/, including world_data.parquet, so
     # save_full_files_and_cleanup (which writes world_data.parquet) must run after this.
-    con = duckdb.connect()
-    con.execute(f"""
-    COPY (SELECT * FROM read_parquet('{world_data_output.as_posix()}'))
-    TO '{out_dir.as_posix()}'
-    ( FORMAT PARQUET,
-      COMPRESSION ZSTD,
-      PARTITION_BY (excntry),
-      WRITE_PARTITION_COLUMNS TRUE,
-      OVERWRITE
-      );
-    """)
-    con.close()
-    _flatten_country_partitions(out_dir)
+    out_dir = paths.processed_dir / "characteristics"
+    shutil.rmtree(out_dir)
+    pl.scan_parquet(world_data_output).sink_parquet(
+        pl.PartitionBy(
+            out_dir,
+            key="excntry",
+            file_path_provider=lambda file: (
+                f"{file.partition_keys['excntry'].item() or 'null_country'}.parquet"
+            ),
+            approximate_bytes_per_file=None,  # one file per country, whatever its size
+        ),
+        mkdir=True,
+    )
 
 
 @measure_time

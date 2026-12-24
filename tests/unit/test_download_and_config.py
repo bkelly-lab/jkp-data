@@ -412,12 +412,9 @@ class TestSaveMainData:
         )
 
     def _run_save_main_data(self, paths) -> None:
-        """Run save_main_data with DuckDB mocked; the parquet read/write is what we test."""
         from jkp.data.aux_functions import save_main_data
 
-        with patch("jkp.data.aux_functions.duckdb") as mock_duckdb:
-            mock_duckdb.connect.return_value = MagicMock()
-            save_main_data(paths)
+        save_main_data(paths)
 
     def test_all_rows_pass_through(self, test_paths):
         """save_main_data should not filter — all rows should appear in output."""
