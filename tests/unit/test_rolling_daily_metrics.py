@@ -1319,8 +1319,22 @@ class TestTurnover:
             err_msg=f"Unexpected turnover_var_21d: {result['turnover_var_21d'][0]}",
         )
 
-    def test_turnover_all_zero_shares_gives_null_metrics(self):
-        """All-zero shares make turnover undefined while n can still satisfy __min."""
+    def test_turnover_min_counts_only_days_with_shares(self):
+        """Days with volume but no shares outstanding do not count towards __min."""
+        df = pl.DataFrame(
+            {
+                "id_int": [1, 1, 1, 1, 2, 2, 2, 2],
+                "group_number": [10] * 8,
+                "tvol": [10.0, 20.0, 30.0, 40.0] * 2,
+                "shares": [None, 0.0, 1.0, 1.0, None, 1.0, 1.0, 1.0],
+            }
+        )
+        result = turnover(df, "_126d", __min=3)
+        assert result["id_int"].to_list() == [2]
+        assert result["turnover_126d"][0] == pytest.approx(30.0 / 1e6, abs=1e-15)
+
+    def test_turnover_all_zero_shares_returns_empty(self):
+        """All-zero shares leave no day with a turnover, so the group fails __min."""
         df = pl.DataFrame(
             {
                 "id_int": [1, 1, 1],
@@ -1330,9 +1344,7 @@ class TestTurnover:
             }
         )
         result = turnover(df, "_21d", __min=3)
-        assert len(result) == 1
-        assert _is_none_or_nan(result["turnover_21d"][0])
-        assert _is_none_or_nan(result["turnover_var_21d"][0])
+        assert len(result) == 0
 
     def test_turnover_empty_input_returns_empty(self):
         df = _empty_df(
@@ -1396,23 +1408,6 @@ class TestTurnover:
         result = turnover(df, "_21d", __min=min_val)
         assert len(result) == 1, f"Expected 1 group, got {len(result)}"
         assert result["id_int"][0] == 1
-
-    def test_turnover_mixed_null_and_nonnull(self):
-        """Some shares==0 (null turnover_d); n counts total rows for __min, not non-null."""
-        # 3 rows total; 1 has shares==0 → null turnover_d; still 3 rows so n=3 passes __min=3
-        df = pl.DataFrame(
-            {
-                "id_int": [1, 1, 1],
-                "group_number": [10, 10, 10],
-                "tvol": [10.0, 20.0, 30.0],
-                "shares": [1.0, 0.0, 1.0],
-            }
-        )
-        result = turnover(df, "_21d", __min=3)
-        # Row kept (n=3 satisfies __min=3)
-        assert len(result) == 1
-        # mean computed over non-null: (10e-6 + 30e-6)/2 = 20e-6
-        assert result["turnover_21d"][0] is not None
 
     def test_turnover_golden_fixture(self):
         """Lock turnover output against golden parquet."""

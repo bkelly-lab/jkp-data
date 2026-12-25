@@ -9734,7 +9734,7 @@ def turnover(df, sfx, __min):
 
     Steps:
         1) Attach daily turnover_d = tvol/(shares*1e6) (guard shares>0).
-        2) Aggregate mean/std and total row count n per (id_int,group_number).
+        2) Aggregate mean/std and count n of non-null turnover_d per (id_int,group_number).
         3) Derive variability ratio std/mean; null when turnover_d is constant;
            require n ≥ __min.
 
@@ -9749,7 +9749,7 @@ def turnover(df, sfx, __min):
             col("turnover_d").std().alias("turnover_std"),
             col("turnover_d").min().alias("_tmin"),
             col("turnover_d").max().alias("_tmax"),
-            pl.len().alias("n"),
+            pl.col("turnover_d").count().alias("n"),
         )
         .with_columns(
             pl.when(
