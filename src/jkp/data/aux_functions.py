@@ -9094,7 +9094,8 @@ def base_data_filter_exp(stat):
 
     Steps:
         1) Choose required non-null columns by stat.
-        2) For return-based stats, require non-null ret_exc and zero_obs_gate_ok().
+        2) For return-based stats, require zero_obs_gate_ok() and non-null ret_exc; ff3 and
+           hxz4 also require their factors, so the minimum counts only days the regression uses.
 
     Output:
         Polars expression usable in .filter().
@@ -9106,8 +9107,13 @@ def base_data_filter_exp(stat):
     elif stat == "mktcorr":
         # corr_data.parquet pre-filtered upstream in prepare_daily.
         return pl.lit(True)
+    elif stat == "ff3":
+        required = pl.col("ret_exc", "smb_ff", "hml")
+    elif stat == "hxz4":
+        required = pl.col("ret_exc", "smb_hxz", "roe", "inv")
     else:
-        return col("ret_exc").is_not_null() & zero_obs_gate_ok()
+        required = pl.col("ret_exc")
+    return pl.all_horizontal(required.is_not_null()) & zero_obs_gate_ok()
 
 
 def prepare_base_data(paths: DataPaths, stat):
@@ -9150,7 +9156,8 @@ def apply_group_filter(df, stat, min_obs):
         Apply per-stat observation-count filters within groups.
 
     Steps:
-        1) For 'dimsonbeta': require counts by (id_int,eom) and (id_int,group_number) and non-null lags.
+        1) For 'dimsonbeta': require min_obs returns, drop days without a lead or lag, then
+           require min_obs - 1 days: the last day of a month has no lead, to avoid look-ahead.
         2) For dolvol/others: count needed column within (id_int,group_number), require ≥ min_obs.
         3) Pass-through for 'turnover', 'mktcorr' and 'zero_trades' (later filters inside function).
 
@@ -9160,14 +9167,10 @@ def apply_group_filter(df, stat, min_obs):
     if stat in ("turnover", "mktcorr", "zero_trades"):
         pass
     elif stat == "dimsonbeta":
-        df = df.with_columns(
-            n1=pl.len().over(["id_int", "eom"]),
-            n2=pl.count("ret_exc").over(["id_int", "group_number"]),
-        ).filter(
-            (col("n1") >= min_obs - 1)
-            & (col("n2") >= min_obs)
-            & (col("mktrf_lg1").is_not_null())
-            & (col("mktrf_ld1").is_not_null())
+        df = (
+            df.filter(pl.count("ret_exc").over(["id_int", "group_number"]) >= min_obs)
+            .filter(pl.col("mktrf_lg1").is_not_null() & pl.col("mktrf_ld1").is_not_null())
+            .filter(pl.len().over(["id_int", "eom"]) >= min_obs - 1)
         )
     else:
         filter_var = {"dolvol": "dolvol_d"}.get(stat, "ret_exc")
@@ -9589,7 +9592,7 @@ def ff3(df, sfx, __min):
         FF3 residual volatility and skewness in rolling windows.
 
     Steps:
-        1) OLS: ret_exc ~ mktrf + smb_ff + hml; require factors present.
+        1) OLS: ret_exc ~ mktrf + smb_ff + hml.
         2) Aggregate per (id_int,group_number): std(residuals, ddof=3), skew(residuals);
            null when raw ``ret`` is near-constant / near-dead.
 
@@ -9599,17 +9602,11 @@ def ff3(df, sfx, __min):
     res_exp = pl.col("ret_exc").least_squares.ols(
         "mktrf", "smb_ff", "hml", add_intercept=True, mode="residuals"
     )
-    df = (
-        df.filter(col("smb_ff").is_not_null() & col("hml").is_not_null())
-        .group_by(["id_int", "group_number"])
-        .agg(
-            _guard_constant("ret", res_exp.std(ddof=3), min_std=RET_MIN_STD).alias(
-                f"ivol_ff3{sfx}"
-            ),
-            _guard_constant("ret", res_exp.skew(bias=False), min_std=RET_MIN_STD).alias(
-                f"iskew_ff3{sfx}"
-            ),
-        )
+    df = df.group_by(["id_int", "group_number"]).agg(
+        _guard_constant("ret", res_exp.std(ddof=3), min_std=RET_MIN_STD).alias(f"ivol_ff3{sfx}"),
+        _guard_constant("ret", res_exp.skew(bias=False), min_std=RET_MIN_STD).alias(
+            f"iskew_ff3{sfx}"
+        ),
     )
     return df
 
@@ -9620,7 +9617,7 @@ def hxz4(df, sfx, __min):
         HXZ 4-factor residual volatility and skewness.
 
     Steps:
-        1) OLS: ret_exc ~ mktrf + smb_hxz + roe + inv; require all factors.
+        1) OLS: ret_exc ~ mktrf + smb_hxz + roe + inv.
         2) Aggregate per (id_int,group_number): std(residuals, ddof=4), skew(residuals);
            null when raw ``ret`` is near-constant / near-dead.
 
@@ -9630,19 +9627,11 @@ def hxz4(df, sfx, __min):
     res_exp = pl.col("ret_exc").least_squares.ols(
         "mktrf", "smb_hxz", "roe", "inv", add_intercept=True, mode="residuals"
     )
-    df = (
-        df.filter(
-            col("smb_hxz").is_not_null() & col("roe").is_not_null() & col("inv").is_not_null()
-        )
-        .group_by(["id_int", "group_number"])
-        .agg(
-            _guard_constant("ret", res_exp.std(ddof=4), min_std=RET_MIN_STD).alias(
-                f"ivol_hxz4{sfx}"
-            ),
-            _guard_constant("ret", res_exp.skew(bias=False), min_std=RET_MIN_STD).alias(
-                f"iskew_hxz4{sfx}"
-            ),
-        )
+    df = df.group_by(["id_int", "group_number"]).agg(
+        _guard_constant("ret", res_exp.std(ddof=4), min_std=RET_MIN_STD).alias(f"ivol_hxz4{sfx}"),
+        _guard_constant("ret", res_exp.skew(bias=False), min_std=RET_MIN_STD).alias(
+            f"iskew_hxz4{sfx}"
+        ),
     )
     return df
 
