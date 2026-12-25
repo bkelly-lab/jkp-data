@@ -22,7 +22,6 @@ from typing import TypeVar
 import duckdb
 import polars as pl
 import polars_ds as pds
-import polars_ols  # noqa: F401 - required for least_squares method on polars expressions
 from polars import col
 
 # isort: split
@@ -9243,11 +9242,12 @@ def res_mom(df, sfx, __min, incl, skip):
         Residual momentum: standardize mean residuals from FF3 over a lookback, excluding most recent skip.
 
     Steps:
-        1) OLS: ret_exc ~ mktrf + hml + smb_ff (with intercept) → residuals per (id_int,group_number).
+        1) Require at least __min obs, because polars-ds raises on windows too short to fit.
+           OLS: ret_exc ~ mktrf + hml + smb_ff (with intercept) → residuals per (id_int,group_number).
            Residuals are null when raw ret is near-constant over the window or zero in at
            least 90% of its months (_guard_constant with RET_MIN_STD), so the score is null too.
         2) Filter to windows inside (max_date - incl, max_date - skip].
-        3) Require at least __min obs; compute mean(res)/std(res). The score is null when
+        3) Compute mean(res)/std(res). The score is null when
            std(res) is at most RES_MOM_MIN_STD (_guard_constant): it would divide by almost
            zero, so it is a wrong value set by how close the scored residuals happen to be.
 
@@ -9257,9 +9257,9 @@ def res_mom(df, sfx, __min, incl, skip):
 
     res_exp = _guard_constant(
         "ret",
-        pl.col("ret_exc").least_squares.ols(
-            "mktrf", "hml", "smb_ff", add_intercept=True, mode="residuals"
-        ),
+        pds.lin_reg(
+            "mktrf", "hml", "smb_ff", target="ret_exc", add_bias=True, return_pred=True
+        ).struct.field("resid"),
         min_std=RET_MIN_STD,
     ).over(["id_int", "group_number"])
     df = (
@@ -9270,14 +9270,14 @@ def res_mom(df, sfx, __min, incl, skip):
         df.sort(["id_int", "group_number", "aux_date"])
         .filter(col("hml").is_not_null() & col("smb_ff").is_not_null())
         .with_columns(
-            res=res_exp.alias("res"),
             max_date_gn=pl.max("aux_date").over("group_number"),
             n=pl.len().over(["id", "group_number"]),
         )
+        .filter(pl.col("n") >= __min)
+        .with_columns(res=res_exp)
         .filter(
             (col("aux_date") <= col("max_date_gn") - skip)
             & (col("aux_date") > col("max_date_gn") - incl)
-            & (col("n") >= __min)
         )
         .group_by(["id_int", "group_number"])
         .agg(
@@ -9599,9 +9599,9 @@ def ff3(df, sfx, __min):
     Output:
         LazyFrame with [f'ivol_ff3{sfx}', f'iskew_ff3{sfx}'].
     """
-    res_exp = pl.col("ret_exc").least_squares.ols(
-        "mktrf", "smb_ff", "hml", add_intercept=True, mode="residuals"
-    )
+    res_exp = pds.lin_reg(
+        "mktrf", "smb_ff", "hml", target="ret_exc", add_bias=True, return_pred=True
+    ).struct.field("resid")
     df = df.group_by(["id_int", "group_number"]).agg(
         _guard_constant("ret", res_exp.std(ddof=3), min_std=RET_MIN_STD).alias(f"ivol_ff3{sfx}"),
         _guard_constant("ret", res_exp.skew(bias=False), min_std=RET_MIN_STD).alias(
@@ -9624,9 +9624,9 @@ def hxz4(df, sfx, __min):
     Output:
         LazyFrame with [f'ivol_hxz4{sfx}', f'iskew_hxz4{sfx}'].
     """
-    res_exp = pl.col("ret_exc").least_squares.ols(
-        "mktrf", "smb_hxz", "roe", "inv", add_intercept=True, mode="residuals"
-    )
+    res_exp = pds.lin_reg(
+        "mktrf", "smb_hxz", "roe", "inv", target="ret_exc", add_bias=True, return_pred=True
+    ).struct.field("resid")
     df = df.group_by(["id_int", "group_number"]).agg(
         _guard_constant("ret", res_exp.std(ddof=4), min_std=RET_MIN_STD).alias(f"ivol_hxz4{sfx}"),
         _guard_constant("ret", res_exp.skew(bias=False), min_std=RET_MIN_STD).alias(
