@@ -44,6 +44,7 @@ from .config import (
     MAIN_FILTERS,
     NI_AT_MIN_STD,
     RES_MOM_MIN_STD,
+    RESID_MIN_STD,
     RET_MIN_STD,
 )
 from .output_writer import write_dataframe
@@ -9539,6 +9540,7 @@ def capm_ext(df, sfx, __min):
         1) Compute beta and alpha; residuals = ret_exc − (alpha + beta*mktrf).
         2) Aggregate per (id,group_number): std(res), skew(res), coskew = E[res*(mktrf−E mktrf)^2]/(sqrt(E[res^2])*sqrt(E[(mktrf−E)^2])).
         3) Null all columns when raw ``ret`` is near-constant / near-dead.
+        4) Null skew and coskew when std(res) is at most RESID_MIN_STD.
 
     Output:
         LazyFrame with [f'beta_{sfx}', f'ivol_capm{sfx}', f'iskew_capm{sfx}', f'coskew{sfx}'].
@@ -9571,7 +9573,11 @@ def capm_ext(df, sfx, __min):
             ),
         ]
     )
-    return df
+    return df.with_columns(
+        pl.when(col(f"ivol_capm{sfx}") > RESID_MIN_STD).then(
+            col(f"iskew_capm{sfx}", f"coskew{sfx}")
+        )
+    )
 
 
 def ff3(df, sfx, __min):
@@ -9583,6 +9589,7 @@ def ff3(df, sfx, __min):
         1) OLS: ret_exc ~ mktrf + smb_ff + hml.
         2) Aggregate per (id,group_number): std(residuals, ddof=3), skew(residuals);
            null when raw ``ret`` is near-constant / near-dead.
+        3) Null skew when std(residuals) is at most RESID_MIN_STD.
 
     Output:
         LazyFrame with [f'ivol_ff3{sfx}', f'iskew_ff3{sfx}'].
@@ -9596,7 +9603,9 @@ def ff3(df, sfx, __min):
             f"iskew_ff3{sfx}"
         ),
     )
-    return df
+    return df.with_columns(
+        pl.when(col(f"ivol_ff3{sfx}") > RESID_MIN_STD).then(col(f"iskew_ff3{sfx}"))
+    )
 
 
 def hxz4(df, sfx, __min):
@@ -9608,6 +9617,7 @@ def hxz4(df, sfx, __min):
         1) OLS: ret_exc ~ mktrf + smb_hxz + roe + inv.
         2) Aggregate per (id,group_number): std(residuals, ddof=4), skew(residuals);
            null when raw ``ret`` is near-constant / near-dead.
+        3) Null skew when std(residuals) is at most RESID_MIN_STD.
 
     Output:
         LazyFrame with [f'ivol_hxz4{sfx}', f'iskew_hxz4{sfx}'].
@@ -9621,7 +9631,9 @@ def hxz4(df, sfx, __min):
             f"iskew_hxz4{sfx}"
         ),
     )
-    return df
+    return df.with_columns(
+        pl.when(col(f"ivol_hxz4{sfx}") > RESID_MIN_STD).then(col(f"iskew_hxz4{sfx}"))
+    )
 
 
 def _turnover_d_expr():
