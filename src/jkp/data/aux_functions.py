@@ -9370,7 +9370,7 @@ def rmax(df, sfx, __min):
     """
     df = df.group_by(["id_int", "group_number"]).agg(
         [
-            _guard_constant("ret", col("ret").top_k(5).mean(), min_std=RET_MIN_STD).alias(
+            _guard_constant("ret", col("ret").sort().tail(5).mean(), min_std=RET_MIN_STD).alias(
                 f"rmax5{sfx}"
             ),
             _guard_constant("ret", col("ret").max(), min_std=RET_MIN_STD).alias(f"rmax1{sfx}"),
@@ -9562,12 +9562,17 @@ def capm_ext(df, sfx, __min):
     """
     beta_col = pl.cov("ret_exc", "mktrf") / pl.var("mktrf")
     alpha_col = pl.mean("ret_exc") - beta_col * pl.mean("mktrf")
-    residual_col = col("ret_exc") - (alpha_col + col("mktrf") * beta_col)
-    exp_mkt = col("mktrf") - col("mktrf").mean()
+    # Stored as columns so that the statistics below do not each recompute them.
+    by = ["id_int", "group_number"]
+    df = df.with_columns(
+        resid=(col("ret_exc") - (alpha_col + col("mktrf") * beta_col)).over(by),
+        mkt_dev=(col("mktrf") - col("mktrf").mean()).over(by),
+    )
+    residual_col, exp_mkt = col("resid"), col("mkt_dev")
     exp_coskew1 = (residual_col * (exp_mkt**2)).mean()
     exp_coskew2 = (residual_col**2).mean() ** 0.5 * (exp_mkt**2).mean()
 
-    df = df.group_by(["id_int", "group_number"]).agg(
+    df = df.group_by(by).agg(
         [
             _guard_constant("ret", beta_col.cast(pl.Float64), min_std=RET_MIN_STD).alias(
                 f"beta{sfx}"
