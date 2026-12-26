@@ -272,6 +272,19 @@ def test_hml_null_branch(test_paths) -> None:
 
 
 @pytest.mark.unit
+def test_window_with_few_factor_months_gives_no_score(test_paths) -> None:
+    """Enough returns but 3 months with factors, too few to fit: no score and no error."""
+    fcts = build_ap_factors_monthly_input(seed=_SEED).with_columns(
+        hml=pl.when((pl.col("excntry") == "US") | pl.col("eom").is_in(month_grid()[-3:])).then(
+            "hml"
+        )
+    )
+    out = _run_frames(test_paths, 12, 1, build_world_msf_input(seed=_SEED), fcts)
+    assert 4 not in out["id"].to_list()
+    assert 1 in out["id"].to_list()
+
+
+@pytest.mark.unit
 def test_horizons_distinct(test_paths) -> None:
     """resff3_12_1 != resff3_6_1 for id=1 at m39 (different averaging windows)."""
     out12 = _run(test_paths, 12, 1)
