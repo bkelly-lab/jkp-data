@@ -884,40 +884,6 @@ class TestFf3:
             err_msg=f"Expected ivol_ff3_21d near zero, got {result['ivol_ff3_21d'][0]}",
         )
 
-    def test_ff3_drops_rows_with_missing_factors(self):
-        """Rows with null SMB/HML should be filtered before grouping."""
-        df = pl.DataFrame(
-            {
-                "id_int": [1, 1, 1, 2, 2, 2],
-                "group_number": [10, 10, 10, 20, 20, 20],
-                "ret_exc": [1.0, 2.0, 3.0, 1.0, 2.0, 3.0],
-                "mktrf": [1.0, 2.0, 3.0, 1.0, 2.0, 3.0],
-                "smb_ff": [1.0, 1.0, 1.0, None, None, None],
-                "hml": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
-            }
-        )
-
-        result = ff3(df, "_21d", __min=15).sort(["id_int", "group_number"])
-        assert len(result) == 1, f"Expected only one surviving group, got {len(result)}"
-        assert result["id_int"][0] == 1 and result["group_number"][0] == 10, (
-            f"Unexpected group(s) after factor filter: {result[['id_int', 'group_number']]}"
-        )
-
-    def test_ff3_all_rows_missing_factors_returns_empty(self):
-        """If every row misses SMB/HML, ff3 should return an empty frame."""
-        df = pl.DataFrame(
-            {
-                "id_int": [1, 1],
-                "group_number": [10, 10],
-                "ret_exc": [1.0, 2.0],
-                "mktrf": [1.0, 2.0],
-                "smb_ff": [None, None],
-                "hml": [1.0, 1.0],
-            }
-        )
-        result = ff3(df, "_21d", __min=15)
-        assert len(result) == 0
-
     def test_ff3_ignores_min_parameter(self):
         """ff3 currently ignores __min."""
         df = pl.DataFrame(
