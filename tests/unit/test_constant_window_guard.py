@@ -124,10 +124,10 @@ N = 20
 
 
 def _const_ret_df(value: float = 0.0, n: int = N) -> pl.DataFrame:
-    """DataFrame with constant ret_exc (and ret) for one (id_int, group_number)."""
+    """DataFrame with constant ret_exc (and ret) for one (id, group_number)."""
     return pl.DataFrame(
         {
-            "id_int": [1] * n,
+            "id": [1] * n,
             "group_number": [10] * n,
             "ret_exc": [value] * n,
             "ret": [value] * n,
@@ -146,7 +146,7 @@ def _rf_stepped_dead_df(n_months: int = 12, days_per_month: int = 21) -> pl.Data
         for d in range(days_per_month):
             rows.append(
                 {
-                    "id_int": 1,
+                    "id": 1,
                     "group_number": 10,
                     "ret": 0.0,
                     "ret_exc": -rf_daily,
@@ -195,7 +195,7 @@ class TestConstantWindowCapm:
     def _df(self, const_ret: float = 0.0, n: int = N) -> pl.DataFrame:
         return pl.DataFrame(
             {
-                "id_int": [1] * n,
+                "id": [1] * n,
                 "group_number": [10] * n,
                 "mktrf": [0.001 * ((i % 7) - 3) for i in range(n)],
                 "ret_exc": [const_ret] * n,
@@ -223,7 +223,7 @@ class TestConstantWindowCapmExt:
     def _df(self, n: int = N) -> pl.DataFrame:
         return pl.DataFrame(
             {
-                "id_int": [1] * n,
+                "id": [1] * n,
                 "group_number": [10] * n,
                 "mktrf": [0.001 * ((i % 7) - 3) for i in range(n)],
                 "ret_exc": [0.0] * n,
@@ -246,7 +246,7 @@ class TestConstantWindowFf3:
     def _df(self, n: int = N) -> pl.DataFrame:
         return pl.DataFrame(
             {
-                "id_int": [1] * n,
+                "id": [1] * n,
                 "group_number": [10] * n,
                 "mktrf": [0.001 * ((i % 7) - 3) for i in range(n)],
                 "smb_ff": [0.002 * ((i % 5) - 2) for i in range(n)],
@@ -275,7 +275,7 @@ class TestConstantWindowHxz4:
     def _df(self, n: int = N) -> pl.DataFrame:
         return pl.DataFrame(
             {
-                "id_int": [1] * n,
+                "id": [1] * n,
                 "group_number": [10] * n,
                 "mktrf": [0.001 * ((i % 7) - 3) for i in range(n)],
                 "smb_hxz": [0.002 * ((i % 5) - 2) for i in range(n)],
@@ -307,7 +307,7 @@ class TestConstantWindowPrcToHigh:
         n = 20
         df = pl.DataFrame(
             {
-                "id_int": [1] * n,
+                "id": [1] * n,
                 "group_number": [10] * n,
                 "date": [date(2024, 1, 1 + i) for i in range(n)],
                 "prc_adj": [50.0] * n,
@@ -319,7 +319,7 @@ class TestConstantWindowPrcToHigh:
     def test_varying_price_gives_value(self, tolerance):
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 1, 1],
+                "id": [1, 1, 1, 1, 1],
                 "group_number": [10, 10, 10, 10, 10],
                 "date": [date(2024, 1, d) for d in range(1, 6)],
                 "prc_adj": [10.0, 12.0, 11.0, 15.0, 13.0],
@@ -334,7 +334,7 @@ class TestConstantWindowMktcorr:
         n = 800
         df = pl.DataFrame(
             {
-                "id_int": [1] * n,
+                "id": [1] * n,
                 "group_number": [10] * n,
                 "ret": [0.0] * n,
                 "ret_exc_3l": [0.0] * n,
@@ -349,7 +349,7 @@ class TestConstantWindowMktcorr:
         n = 800
         df = pl.DataFrame(
             {
-                "id_int": [1] * n,
+                "id": [1] * n,
                 "group_number": [10] * n,
                 "ret": [0.0] * n,
                 "ret_exc_3l": [-0.001 * ((i // 21) + 1) for i in range(n)],
@@ -366,7 +366,7 @@ class TestConstantWindowAmi:
         n = 80
         df = pl.DataFrame(
             {
-                "id_int": [1] * n,
+                "id": [1] * n,
                 "group_number": [10] * n,
                 "ret": [0.0] * n,
                 "dolvol_d": [1e6] * n,
@@ -379,7 +379,7 @@ class TestConstantWindowAmi:
         n = 80
         df = pl.DataFrame(
             {
-                "id_int": [1] * n,
+                "id": [1] * n,
                 "group_number": [10] * n,
                 "ret": [0.01 * ((i % 5) - 2) for i in range(n)],
                 "dolvol_d": [0.0] * n,
@@ -394,7 +394,7 @@ class TestConstantWindowDolvolVar:
         n = 80
         df = pl.DataFrame(
             {
-                "id_int": [1] * n,
+                "id": [1] * n,
                 "group_number": [10] * n,
                 "dolvol_d": [1e6] * n,
             }
@@ -408,7 +408,7 @@ class TestConstantWindowTurnoverVar:
         n = 80
         df = pl.DataFrame(
             {
-                "id_int": [1] * n,
+                "id": [1] * n,
                 "group_number": [10] * n,
                 "tvol": [100.0] * n,
                 "shares": [1.0] * n,
@@ -423,7 +423,7 @@ class TestConstantWindowDownbeta:
         n = 40
         df = pl.DataFrame(
             {
-                "id_int": [1] * n,
+                "id": [1] * n,
                 "group_number": [10] * n,
                 "mktrf": [-0.01] * n,
                 "ret_exc": [0.0] * n,
@@ -440,7 +440,7 @@ class TestConstantWindowDimsonbeta:
         n = 20
         df = pl.DataFrame(
             {
-                "id_int": [1] * n,
+                "id": [1] * n,
                 "group_number": [10] * n,
                 "mktrf": [0.001 * ((i % 7) - 3) for i in range(n)],
                 "mktrf_ld1": [0.001 * ((i % 5) - 2) for i in range(n)],
@@ -459,7 +459,7 @@ class TestConstantWindowDimsonbeta:
 
 
 def _window_df(ret_scale: float, n: int = 800) -> pl.DataFrame:
-    """One (id_int, group_number) window with every column the return statistics read.
+    """One (id, group_number) window with every column the return statistics read.
 
     ret = 0.01 + ret_scale * sin(1.3 i), so std(ret) scales with ret_scale, min != max
     and no day is zero: only the std floor can null a small-scale window.
@@ -469,7 +469,7 @@ def _window_df(ret_scale: float, n: int = 800) -> pl.DataFrame:
     mktrf = 0.001 * ((i % 7) - 3)
     return pl.DataFrame(
         {
-            "id_int": [1] * n,
+            "id": [1] * n,
             "group_number": [10] * n,
             "aux_date": i,
             "ret": ret,

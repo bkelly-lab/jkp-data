@@ -7406,7 +7406,7 @@ def prep_data_factor_regs(
         1) Create __msf1: join msf with factors on (excntry, eom); keep ret, ret_exc,
            mktrf, hml, smb_ff and valid monthly obs. Raw ``ret`` is retained so
            rolling CAPM / factor-reg stats can apply the constant-return guard.
-        2) Add integer date (aux_date) and cast id_int.
+        2) Add integer date (aux_date).
         3) Winsorize ret_exc by eom at configurable percentile bounds into __msf2.
 
     Output:
@@ -7431,7 +7431,6 @@ def prep_data_factor_regs(
     WITH __msf1 AS (
     SELECT
         a.id,
-        CAST(a.id AS INTEGER) AS id_int,
         a.eom,
         a.ret,
         a.ret_exc,
@@ -7456,7 +7455,7 @@ def prep_data_factor_regs(
         AND b.mktrf    IS NOT NULL
     )
     SELECT
-        id, id_int, eom, ret, ret_lag_dif, mktrf, hml, smb_ff, aux_date,
+        id, eom, ret, ret_lag_dif, mktrf, hml, smb_ff, aux_date,
         GREATEST(
             QUANTILE_DISC(ret_exc, {lower}) OVER w,
             LEAST(
@@ -7479,7 +7478,7 @@ def market_beta(paths: DataPaths, output_path, data_path, fcts_path, __n, __min)
     Steps:
         1) Prep data via prep_data_factor_regs; load '__msf2' lazily.
         2) Generate staggered window specs; run process_window(..., 'capm') per window.
-        3) Map back to ids/dates; select beta_{__n}m and ivol_capm_{__n}m; sort.
+        3) Map back to dates; select beta_{__n}m and ivol_capm_{__n}m; sort.
 
     Output:
         Parquet at output_path with [id, eom, beta_{__n}m, ivol_capm_{__n}m].
@@ -7489,7 +7488,6 @@ def market_beta(paths: DataPaths, output_path, data_path, fcts_path, __n, __min)
         df = pl.concat(
             [process_window(base_data, w, "capm", __n, __min) for w in gen_aux_windows(__n)]
         ).collect()
-        ids = con.sql("SELECT DISTINCT id, id_int FROM __msf2").pl()
         dates = (
             con.sql("SELECT DISTINCT aux_date, eom FROM __msf2")
             .pl()
@@ -7497,7 +7495,6 @@ def market_beta(paths: DataPaths, output_path, data_path, fcts_path, __n, __min)
         )
     res = (
         df.with_columns(col("aux_date").cast(pl.Int32))
-        .join(ids, how="inner", on="id_int")
         .join(dates, how="inner", on="aux_date")
         .select(
             [
@@ -7519,8 +7516,9 @@ def residual_momentum(paths: DataPaths, output_path, data_path, fcts_path, __n, 
         Compute residual momentum from FF3 regressions with rolling windows and skip/inclusion rules.
 
     Steps:
-        1) Prep '__msf2'; build window specs; run process_window(..., 'res_mom', __n, __min, incl, skip).
-        2) Join back ids/dates and keep resff3_{incl}_{skip}; sort.
+        1) Prep '__msf2' and sort it by stock and month, once for all windows.
+        2) Build window specs; run process_window(..., 'res_mom', __n, __min, incl, skip).
+        3) Join back dates and keep resff3_{incl}_{skip}; sort.
 
     Output:
         Parquet at ``paths.interim_dir / f"{output_path}_{incl}_{skip}.parquet"``
@@ -7529,14 +7527,17 @@ def residual_momentum(paths: DataPaths, output_path, data_path, fcts_path, __n, 
         the pre-refactor signature.
     """
     with prep_data_factor_regs(paths, data_path, fcts_path) as con:
-        base_data = con.table("__msf2").pl().lazy()
+        # Fix the row order before the OLS: the table comes from a multithreaded DuckDB
+        # scan whose row order is nondeterministic, and the least-squares solve is
+        # float-order-sensitive, so an unsorted input yields byte-different residuals
+        # across runs.
+        base_data = con.table("__msf2").pl().lazy().sort(["id", "aux_date"])
         df = pl.concat(
             [
                 process_window(base_data, w, "res_mom", __n, __min, incl, skip)
                 for w in gen_aux_windows(__n)
             ]
         ).collect()
-        ids = con.sql("SELECT DISTINCT id, id_int FROM __msf2").pl()
         dates = (
             con.sql("SELECT DISTINCT aux_date, eom FROM __msf2")
             .pl()
@@ -7544,7 +7545,6 @@ def residual_momentum(paths: DataPaths, output_path, data_path, fcts_path, __n, 
         )
     res = (
         df.with_columns(col("aux_date").cast(pl.Int32))
-        .join(ids, how="inner", on="id_int")
         .join(dates, how="inner", on="aux_date")
         .select(["id", "eom", f"resff3_{incl}_{skip}"])
         .sort(["id", "eom"])
@@ -7576,14 +7576,14 @@ def prepare_daily(paths: DataPaths, data_path, fcts_path):
     Steps:
         1) Join daily stock data with daily factors; filter rows with mktrf.
         2) Create zero_obs flags per (id,eom); cap returns to lag ≤14 days; compute prc_adj.
-        3) Write dsf1.parquet and id_int_key.parquet.
+        3) Write dsf1.parquet.
         4) Build market lead/lag series per day (dropping null mktrf) and write mkt_lead_lag.parquet.
         5) Build 3-day rolling sums for stock and market excess returns; filter to non-null
            sums and zero_obs_gate_ok(); keep raw ``ret`` for constant-window guards;
            write corr_data.parquet.
 
     Output:
-        Parquets: dsf1.parquet, id_int_key.parquet, mkt_lead_lag.parquet, corr_data.parquet.
+        Parquets: dsf1.parquet, mkt_lead_lag.parquet, corr_data.parquet.
     """
     data = pl.scan_parquet(data_path)
     fcts = pl.scan_parquet(fcts_path)
@@ -7610,24 +7610,18 @@ def prepare_daily(paths: DataPaths, data_path, fcts_path):
         .filter(col("mktrf").is_not_null())
         .with_columns(
             zero_obs=pl.when(col("ret_local") == 0).then(1).otherwise(0),
-            id_int=pl.col("id").rank(method="min").cast(pl.Int64),
         )
         .with_columns(
-            zero_obs=pl.sum("zero_obs").over(["id_int", "eom"]),
+            zero_obs=pl.sum("zero_obs").over(["id", "eom"]),
             ret_exc=pl.when(col("ret_lag_dif") <= 14).then(col("ret_exc")).otherwise(fl_none()),
             ret=pl.when(col("ret_lag_dif") <= 14).then(col("ret")).otherwise(fl_none()),
             dolvol_d=col("dolvol"),
             prc_adj=safe_div("prc", "adjfct", "prc_adj"),
         )
         .drop(["ret_lag_dif", "ret_local", "adjfct", "prc", "dolvol"])
-        .sort(["id_int", "date"])
+        .sort(["id", "date"])
     )
     dsf1.collect().write_parquet(paths.interim_dir / "dsf1.parquet")
-
-    id_int_key = (
-        pl.scan_parquet(paths.interim_dir / "dsf1.parquet").select(["id", "id_int"]).unique()
-    )
-    id_int_key.collect().write_parquet(paths.interim_dir / "id_int_key.parquet")
 
     mkt_lead_lag = (
         fcts.select(["excntry", "date", "mktrf", col("date").dt.month_end().alias("eom")])
@@ -7643,22 +7637,20 @@ def prepare_daily(paths: DataPaths, data_path, fcts_path):
 
     corr_data = (
         pl.scan_parquet(paths.interim_dir / "dsf1.parquet")
-        .select(["ret_exc", "ret", "id_int", "date", "mktrf", "eom", "zero_obs", "source_crsp"])
-        .sort(["id_int", "date"])
+        .select(["ret_exc", "ret", "id", "date", "mktrf", "eom", "zero_obs", "source_crsp"])
+        .sort(["id", "date"])
         .with_columns(
             ret_exc_3l=(col("ret_exc") + col("ret_exc").shift(1) + col("ret_exc").shift(2)).over(
-                ["id_int"]
+                "id"
             ),
-            mkt_exc_3l=(col("mktrf") + col("mktrf").shift(1) + col("mktrf").shift(2)).over(
-                ["id_int"]
-            ),
+            mkt_exc_3l=(col("mktrf") + col("mktrf").shift(1) + col("mktrf").shift(2)).over("id"),
         )
         .filter(
             col("ret_exc_3l").is_not_null() & col("mkt_exc_3l").is_not_null() & zero_obs_gate_ok()
         )
         # Keep raw `ret` so mktcorr can guard on RF-immune constantness.
-        .select(["id_int", "eom", "ret_exc_3l", "mkt_exc_3l", "ret"])
-        .sort(["id_int", "eom"])
+        .select(["id", "eom", "ret_exc_3l", "mkt_exc_3l", "ret"])
+        .sort(["id", "eom"])
     )
     corr_data.collect().write_parquet(paths.interim_dir / "corr_data.parquet")
 
@@ -8905,10 +8897,9 @@ def merge_roll_apply_daily_results(paths: DataPaths):
 
     Steps:
         1) Build date index from earliest to END_DATE month.
-        2) Load id_int mapping and all '__roll*' parquet files (sorted for
-           deterministic join order).
-        3) Outer join them on (id_int, aux_date).
-        4) Map aux_date to calendar eom and join id keys.
+        2) Load all '__roll*' parquet files (sorted for deterministic join order).
+        3) Outer join them on (id, aux_date).
+        4) Map aux_date to calendar eom.
         5) Save consolidated roll_apply_daily.parquet.
 
     Output:
@@ -8919,7 +8910,6 @@ def merge_roll_apply_daily_results(paths: DataPaths):
         col("aux_date").cast(pl.Int64),
         eom=pl.date((col("aux_date") - 1) // 12, (col("aux_date") - 1) % 12 + 1, 1).dt.month_end(),
     )
-    df_id = pl.scan_parquet(paths.interim_dir / "id_int_key.parquet")
     file_paths = sorted(
         p for p in paths.interim_dir.iterdir() if p.is_file() and p.name.startswith("__roll")
     )
@@ -8931,15 +8921,13 @@ def merge_roll_apply_daily_results(paths: DataPaths):
     joint_file = pl.scan_parquet(file_paths[0])
     for i in file_paths[1:]:
         df_aux = pl.scan_parquet(i)
-        joint_file = joint_file.join(df_aux, how="full", coalesce=True, on=["id_int", "aux_date"])
+        joint_file = joint_file.join(df_aux, how="full", coalesce=True, on=["id", "aux_date"])
 
     joint_file.with_columns(col("aux_date").cast(pl.Int64)).join(
         df_dates.lazy(),
         how="left",
         on="aux_date",
-    ).join(df_id, how="left", on="id_int").drop(["aux_date", "id_int"]).collect().write_parquet(
-        paths.interim_dir / "roll_apply_daily.parquet"
-    )
+    ).drop("aux_date").collect().write_parquet(paths.interim_dir / "roll_apply_daily.parquet")
 
 
 @measure_time
@@ -9047,7 +9035,7 @@ def roll_apply_daily(paths: DataPaths, stats, sfx, __min):
         4) Write to '__roll{sfx}_{stats}.parquet'.
 
     Output:
-        Parquet with per-(id_int, aux_date) rolling metrics for `stats`.
+        Parquet with per-(id, aux_date) rolling metrics for `stats`.
     """
     print(f"Processing {stats} - {sfx.replace('_', '')} - {__min}", flush=True)
     base_data = prepare_base_data(paths, stat=stats)
@@ -9157,7 +9145,7 @@ def apply_group_filter(df, stat, min_obs):
     Steps:
         1) For 'dimsonbeta': require min_obs returns, drop days without a lead or lag, then
            require min_obs - 1 days: the last day of a month has no lead, to avoid look-ahead.
-        2) For dolvol/others: count needed column within (id_int,group_number), require ≥ min_obs.
+        2) For dolvol/others: count needed column within (id,group_number), require ≥ min_obs.
         3) Pass-through for 'turnover', 'mktcorr' and 'zero_trades' (later filters inside function).
 
     Output:
@@ -9167,13 +9155,13 @@ def apply_group_filter(df, stat, min_obs):
         pass
     elif stat == "dimsonbeta":
         df = (
-            df.filter(pl.count("ret_exc").over(["id_int", "group_number"]) >= min_obs)
+            df.filter(pl.count("ret_exc").over(["id", "group_number"]) >= min_obs)
             .filter(pl.col("mktrf_lg1").is_not_null() & pl.col("mktrf_ld1").is_not_null())
-            .filter(pl.len().over(["id_int", "eom"]) >= min_obs - 1)
+            .filter(pl.len().over(["id", "eom"]) >= min_obs - 1)
         )
     else:
         filter_var = {"dolvol": "dolvol_d"}.get(stat, "ret_exc")
-        df = df.with_columns(n=pl.count(filter_var).over(["id_int", "group_number"])).filter(
+        df = df.with_columns(n=pl.count(filter_var).over(["id", "group_number"])).filter(
             col("n") >= min_obs
         )
     return df
@@ -9196,7 +9184,7 @@ def process_window(
            aux_date = start + (group_number + 1) * k - 1.
 
     Output:
-        LazyFrame of per-(id_int, aux_date) results.
+        LazyFrame of per-(id, aux_date) results.
     """
     funcs = {
         "rvol": rvol,
@@ -9243,7 +9231,7 @@ def res_mom(df, sfx, __min, incl, skip):
 
     Steps:
         1) Require at least __min obs, because polars-ds raises on windows too short to fit.
-           OLS: ret_exc ~ mktrf + hml + smb_ff (with intercept) → residuals per (id_int,group_number).
+           OLS: ret_exc ~ mktrf + hml + smb_ff (with intercept) → residuals per (id,group_number).
            Residuals are null when raw ret is near-constant over the window or zero in at
            least 90% of its months (_guard_constant with RET_MIN_STD), so the score is null too.
         2) Filter to windows inside (max_date - incl, max_date - skip].
@@ -9252,7 +9240,7 @@ def res_mom(df, sfx, __min, incl, skip):
            zero, so it is a wrong value set by how close the scored residuals happen to be.
 
     Output:
-        LazyFrame with column f'resff3_{incl}_{skip}' per (id_int, group_number).
+        LazyFrame with column f'resff3_{incl}_{skip}' per (id, group_number).
     """
 
     res_exp = _guard_constant(
@@ -9261,14 +9249,9 @@ def res_mom(df, sfx, __min, incl, skip):
             "mktrf", "hml", "smb_ff", target="ret_exc", add_bias=True, return_pred=True
         ).struct.field("resid"),
         min_std=RET_MIN_STD,
-    ).over(["id_int", "group_number"])
+    ).over(["id", "group_number"])
     df = (
-        # Fix within-group row order before the OLS: base_data comes from a
-        # multithreaded DuckDB scan whose row order is nondeterministic, and the
-        # least-squares solve is float-order-sensitive, so an unsorted input
-        # yields byte-different residuals across runs.
-        df.sort(["id_int", "group_number", "aux_date"])
-        .filter(col("hml").is_not_null() & col("smb_ff").is_not_null())
+        df.filter(col("hml").is_not_null() & col("smb_ff").is_not_null())
         .with_columns(
             max_date_gn=pl.max("aux_date").over("group_number"),
             n=pl.len().over(["id", "group_number"]),
@@ -9279,7 +9262,7 @@ def res_mom(df, sfx, __min, incl, skip):
             (col("aux_date") <= col("max_date_gn") - skip)
             & (col("aux_date") > col("max_date_gn") - incl)
         )
-        .group_by(["id_int", "group_number"])
+        .group_by(["id", "group_number"])
         .agg(
             _guard_constant(
                 "res",
@@ -9341,13 +9324,13 @@ def rvol(df, sfx, __min):
         Rolling return volatility (std of ret_exc) within each date group.
 
     Steps:
-        1) Group by (id_int, group_number).
+        1) Group by (id, group_number).
         2) Compute std(ret_exc); null when raw ``ret`` is near-constant / near-dead.
 
     Output:
         LazyFrame with f'rvol{sfx}'.
     """
-    df = df.group_by(["id_int", "group_number"]).agg(
+    df = df.group_by(["id", "group_number"]).agg(
         _guard_constant("ret", col("ret_exc").cast(pl.Float64).std(), min_std=RET_MIN_STD).alias(
             f"rvol{sfx}"
         )
@@ -9361,16 +9344,16 @@ def rmax(df, sfx, __min):
         Rolling extreme return measures.
 
     Steps:
-        1) Group by (id_int,group_number).
+        1) Group by (id,group_number).
         2) Compute mean of top 5 returns and max return; null when ``ret`` is
            near-constant / near-dead.
 
     Output:
         LazyFrame with f'rmax5{sfx}' and f'rmax1{sfx}'.
     """
-    df = df.group_by(["id_int", "group_number"]).agg(
+    df = df.group_by(["id", "group_number"]).agg(
         [
-            _guard_constant("ret", col("ret").top_k(5).mean(), min_std=RET_MIN_STD).alias(
+            _guard_constant("ret", col("ret").sort().tail(5).mean(), min_std=RET_MIN_STD).alias(
                 f"rmax5{sfx}"
             ),
             _guard_constant("ret", col("ret").max(), min_std=RET_MIN_STD).alias(f"rmax1{sfx}"),
@@ -9385,14 +9368,14 @@ def skew(df, sfx, __min):
         Rolling skewness of excess returns.
 
     Steps:
-        1) Group by (id_int,group_number).
+        1) Group by (id,group_number).
         2) Compute unbiased skew(ret_exc); null when raw ``ret`` is near-constant /
            near-dead (does not rely on Polars emitting NaN).
 
     Output:
         LazyFrame with f'rskew{sfx}'.
     """
-    df = df.group_by(["id_int", "group_number"]).agg(
+    df = df.group_by(["id", "group_number"]).agg(
         _guard_constant("ret", col("ret_exc").skew(bias=False), min_std=RET_MIN_STD).alias(
             f"rskew{sfx}"
         )
@@ -9406,7 +9389,7 @@ def prc_to_high(df, sfx, __min):
         Price-to-high: last price over group max price, with min obs filter.
 
     Steps:
-        1) For each (id_int,group_number), compute last(prc_adj sorted by date)/max(prc_adj)
+        1) For each (id,group_number), compute last(prc_adj sorted by date)/max(prc_adj)
            and count; null when prc_adj is constant.
         2) Keep groups with n ≥ __min.
 
@@ -9414,12 +9397,12 @@ def prc_to_high(df, sfx, __min):
         LazyFrame with f'prc_highprc{sfx}'.
 
     Note:
-        Last-by-date is well-defined only when dsf1.parquet is unique on (id_int, date);
-        invariant locked by test_dsf1_unique_id_int_date.
+        Last-by-date is well-defined only when dsf1.parquet is unique on (id, date);
+        invariant locked by test_dsf1_unique_id_date.
     """
 
     df = (
-        df.group_by(["id_int", "group_number"])
+        df.group_by(["id", "group_number"])
         .agg(
             [
                 _guard_constant(
@@ -9442,7 +9425,7 @@ def capm(df, sfx, __min):
         CAPM beta and idiosyncratic volatility in rolling windows.
 
     Steps:
-        1) For each (id_int,group_number), compute beta = cov(ret_exc,mktrf)/var(mktrf).
+        1) For each (id,group_number), compute beta = cov(ret_exc,mktrf)/var(mktrf).
         2) Compute residuals and their std as ivol_capm.
         3) Null beta and ivol when raw ``ret`` is near-constant / near-dead.
 
@@ -9456,8 +9439,8 @@ def capm(df, sfx, __min):
     beta_expr = pl.cov("ret_exc", "mktrf") / pl.var("mktrf")
     ivol_expr = (col("ret_exc") - col("mktrf") * beta_expr).std()
     df = (
-        df.sort(["id_int", "group_number", "aux_date"])
-        .group_by(["id_int", "group_number"])
+        df.sort(["id", "group_number", "aux_date"])
+        .group_by(["id", "group_number"])
         .agg(
             [
                 _guard_constant("ret", beta_expr, min_std=RET_MIN_STD).alias(f"beta{sfx}"),
@@ -9475,7 +9458,7 @@ def ami(df, sfx, __min):
 
     Steps:
         1) Define dolvol guard (None if zero).
-        2) Group by (id_int,group_number); compute mean(|ret|/dolvol * 1e6) and count;
+        2) Group by (id,group_number); compute mean(|ret|/dolvol * 1e6) and count;
            null when raw ``ret`` is near-constant / near-dead (avoids ami=0 for dead stocks).
         3) Keep groups with n ≥ __min.
 
@@ -9484,7 +9467,7 @@ def ami(df, sfx, __min):
     """
     aux_1 = pl.when(col("dolvol_d") == 0).then(fl_none()).otherwise(col("dolvol_d"))
     df = (
-        df.group_by(["id_int", "group_number"])
+        df.group_by(["id", "group_number"])
         .agg(
             [
                 _guard_constant(
@@ -9506,7 +9489,7 @@ def downbeta(df, sfx, __min):
 
     Steps:
         1) Filter mktrf < 0.
-        2) Group by (id_int,group_number); compute beta as cov/var; require n ≥ __min/2;
+        2) Group by (id,group_number); compute beta as cov/var; require n ≥ __min/2;
            null when raw ``ret`` is near-constant / near-dead.
 
     Output:
@@ -9514,7 +9497,7 @@ def downbeta(df, sfx, __min):
     """
     df = (
         df.filter(col("mktrf") < 0)
-        .group_by(["id_int", "group_number"])
+        .group_by(["id", "group_number"])
         .agg(
             [
                 _guard_constant(
@@ -9535,13 +9518,13 @@ def mktrf_vol(df, sfx, __min):
         Market factor volatility within window.
 
     Steps:
-        1) Group by (id_int,group_number) or simply group_number context.
+        1) Group by (id,group_number) or simply group_number context.
         2) Compute std(mktrf).
 
     Output:
         LazyFrame with f'__mktvol{sfx}'.
     """
-    df = df.group_by(["id_int", "group_number"]).agg(
+    df = df.group_by(["id", "group_number"]).agg(
         col("mktrf").cast(pl.Float64).std().alias(f"__mktvol{sfx}")
     )
     return df
@@ -9554,7 +9537,7 @@ def capm_ext(df, sfx, __min):
 
     Steps:
         1) Compute beta and alpha; residuals = ret_exc − (alpha + beta*mktrf).
-        2) Aggregate per (id_int,group_number): std(res), skew(res), coskew = E[res*(mktrf−E mktrf)^2]/(sqrt(E[res^2])*sqrt(E[(mktrf−E)^2])).
+        2) Aggregate per (id,group_number): std(res), skew(res), coskew = E[res*(mktrf−E mktrf)^2]/(sqrt(E[res^2])*sqrt(E[(mktrf−E)^2])).
         3) Null all columns when raw ``ret`` is near-constant / near-dead.
 
     Output:
@@ -9562,12 +9545,17 @@ def capm_ext(df, sfx, __min):
     """
     beta_col = pl.cov("ret_exc", "mktrf") / pl.var("mktrf")
     alpha_col = pl.mean("ret_exc") - beta_col * pl.mean("mktrf")
-    residual_col = col("ret_exc") - (alpha_col + col("mktrf") * beta_col)
-    exp_mkt = col("mktrf") - col("mktrf").mean()
+    # Stored as columns so that the statistics below do not each recompute them.
+    by = ["id", "group_number"]
+    df = df.with_columns(
+        resid=(col("ret_exc") - (alpha_col + col("mktrf") * beta_col)).over(by),
+        mkt_dev=(col("mktrf") - col("mktrf").mean()).over(by),
+    )
+    residual_col, exp_mkt = col("resid"), col("mkt_dev")
     exp_coskew1 = (residual_col * (exp_mkt**2)).mean()
     exp_coskew2 = (residual_col**2).mean() ** 0.5 * (exp_mkt**2).mean()
 
-    df = df.group_by(["id_int", "group_number"]).agg(
+    df = df.group_by(by).agg(
         [
             _guard_constant("ret", beta_col.cast(pl.Float64), min_std=RET_MIN_STD).alias(
                 f"beta{sfx}"
@@ -9593,7 +9581,7 @@ def ff3(df, sfx, __min):
 
     Steps:
         1) OLS: ret_exc ~ mktrf + smb_ff + hml.
-        2) Aggregate per (id_int,group_number): std(residuals, ddof=3), skew(residuals);
+        2) Aggregate per (id,group_number): std(residuals, ddof=3), skew(residuals);
            null when raw ``ret`` is near-constant / near-dead.
 
     Output:
@@ -9602,7 +9590,7 @@ def ff3(df, sfx, __min):
     res_exp = pds.lin_reg(
         "mktrf", "smb_ff", "hml", target="ret_exc", add_bias=True, return_pred=True
     ).struct.field("resid")
-    df = df.group_by(["id_int", "group_number"]).agg(
+    df = df.group_by(["id", "group_number"]).agg(
         _guard_constant("ret", res_exp.std(ddof=3), min_std=RET_MIN_STD).alias(f"ivol_ff3{sfx}"),
         _guard_constant("ret", res_exp.skew(bias=False), min_std=RET_MIN_STD).alias(
             f"iskew_ff3{sfx}"
@@ -9618,7 +9606,7 @@ def hxz4(df, sfx, __min):
 
     Steps:
         1) OLS: ret_exc ~ mktrf + smb_hxz + roe + inv.
-        2) Aggregate per (id_int,group_number): std(residuals, ddof=4), skew(residuals);
+        2) Aggregate per (id,group_number): std(residuals, ddof=4), skew(residuals);
            null when raw ``ret`` is near-constant / near-dead.
 
     Output:
@@ -9627,7 +9615,7 @@ def hxz4(df, sfx, __min):
     res_exp = pds.lin_reg(
         "mktrf", "smb_hxz", "roe", "inv", target="ret_exc", add_bias=True, return_pred=True
     ).struct.field("resid")
-    df = df.group_by(["id_int", "group_number"]).agg(
+    df = df.group_by(["id", "group_number"]).agg(
         _guard_constant("ret", res_exp.std(ddof=4), min_std=RET_MIN_STD).alias(f"ivol_hxz4{sfx}"),
         _guard_constant("ret", res_exp.skew(bias=False), min_std=RET_MIN_STD).alias(
             f"iskew_hxz4{sfx}"
@@ -9649,7 +9637,7 @@ def zero_trades(df, sfx, __min):
         Zero-trade days and turnover-based illiquidity composite.
 
     Steps:
-        1) For each (id_int,group_number): zero_trades = mean(tvol==0)*21;
+        1) For each (id,group_number): zero_trades = mean(tvol==0)*21;
            turnover = mean(tvol/(shares*1e6)) for rows with shares!=0. Each daily
            turnover is truncated to a multiple of 1/DAILY_TURNOVER_FIXED_POINT_SCALE and
            summed as Int128, so the sum is exact in any row order and equal daily
@@ -9663,7 +9651,7 @@ def zero_trades(df, sfx, __min):
     """
     turnover = _turnover_d_expr()
     df = (
-        df.group_by(["id_int", "group_number"])
+        df.group_by(["id", "group_number"])
         .agg(
             ((col("tvol") == 0).mean() * 21).alias("zero_trades"),
             (
@@ -9684,7 +9672,7 @@ def zero_trades(df, sfx, __min):
                 + col("zero_trades")
             ).alias(f"zero_trades{sfx}")
         )
-        .select(["id_int", "group_number", f"zero_trades{sfx}"])
+        .select(["id", "group_number", f"zero_trades{sfx}"])
     )
     return df
 
@@ -9695,7 +9683,7 @@ def dolvol(df, sfx, __min):
         Dollar volume level and variability within window.
 
     Steps:
-        1) Group by (id_int,group_number); compute mean(dolvol_d).
+        1) Group by (id,group_number); compute mean(dolvol_d).
         2) Compute std/mean as variability; null when dolvol_d is constant
            (avoids dolvol_var = 0.0 for non-trading stocks).
 
@@ -9707,7 +9695,7 @@ def dolvol(df, sfx, __min):
         .then(col("dolvol_d").std() / col("dolvol_d").mean())
         .otherwise(fl_none())
     )
-    df = df.group_by(["id_int", "group_number"]).agg(
+    df = df.group_by(["id", "group_number"]).agg(
         [
             col("dolvol_d").mean().alias(f"dolvol{sfx}"),
             _guard_constant("dolvol_d", var_expr, max_zero_frac=None).alias(f"dolvol_var{sfx}"),
@@ -9723,7 +9711,7 @@ def turnover(df, sfx, __min):
 
     Steps:
         1) Attach daily turnover_d = tvol/(shares*1e6) (guard shares>0).
-        2) Aggregate mean/std and total row count n per (id_int,group_number).
+        2) Aggregate mean/std and count n of non-null turnover_d per (id,group_number).
         3) Derive variability ratio std/mean; null when turnover_d is constant;
            require n ≥ __min.
 
@@ -9732,13 +9720,13 @@ def turnover(df, sfx, __min):
     """
     df = (
         df.with_columns(turnover_d=_turnover_d_expr())
-        .group_by(["id_int", "group_number"])
+        .group_by(["id", "group_number"])
         .agg(
             col("turnover_d").mean().alias(f"turnover{sfx}"),
             col("turnover_d").std().alias("turnover_std"),
             col("turnover_d").min().alias("_tmin"),
             col("turnover_d").max().alias("_tmax"),
-            pl.len().alias("n"),
+            pl.col("turnover_d").count().alias("n"),
         )
         .with_columns(
             pl.when(
@@ -9762,7 +9750,7 @@ def mktcorr(df, sfx, __min):
         Rolling correlation between 3-day summed stock and market excess returns.
 
     Steps:
-        1) Group by (id_int, group_number); count rows.
+        1) Group by (id, group_number); count rows.
         2) Require count >= __min; compute Pearson corr; null when raw ``ret`` is
            near-constant / near-dead (RF-immune; avoids finite junk corr at _1260d).
 
@@ -9770,7 +9758,7 @@ def mktcorr(df, sfx, __min):
         LazyFrame with f'corr{sfx}'.
     """
     return (
-        df.group_by(["id_int", "group_number"])
+        df.group_by(["id", "group_number"])
         .agg(
             pl.len().alias("n"),
             _guard_constant("ret", pl.corr("ret_exc_3l", "mkt_exc_3l"), min_std=RET_MIN_STD).alias(
@@ -9788,7 +9776,7 @@ def dimsonbeta(
     """
     Description:
         Dimson β = sum of slopes from OLS ret_exc ~ mktrf_{-1,0,+1} per
-        (id_int, group_number) via polars-ds `pds.lin_reg`. Null when raw ``ret``
+        (id, group_number) via polars-ds `pds.lin_reg`. Null when raw ``ret``
         is near-constant / near-dead (_guard_constant with RET_MIN_STD).
     Output:
         LazyFrame with f'beta_dimson{sfx}'.
@@ -9803,7 +9791,7 @@ def dimsonbeta(
         solver="cholesky",
     )
     return (
-        df.group_by(["id_int", "group_number"])
+        df.group_by(["id", "group_number"])
         .agg(
             _guard_constant("ret", coeffs.list.head(3).list.sum(), min_std=RET_MIN_STD).alias(name)
         )
