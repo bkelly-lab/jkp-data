@@ -3001,20 +3001,23 @@ def compound_overnight_intraday(paths: DataPaths) -> None:
         X in {intraday, overnight, intraday_local, overnight_local}.  Also
         computes one-month-ahead leads (_lead1m) mirroring the ret_exc_lead1m
         logic.
+        DuckDB rather than Polars: Polars' grouped product() is several times
+        slower on the ~500M daily rows.
 
     Steps:
-        1) Read world_dsf.parquet with ret_intraday, ret_overnight,
-           ret_intraday_local, and ret_overnight_local.
-        2) For each (id, eom) group, compound daily returns to monthly.
-        3) Left-join onto world_msf (__msf_world.parquet).
-        4) Compute lead columns gated by ret_lag_dif == 1.
-        5) Overwrite __msf_world.parquet.
+        1) For each (id, eom) in world_dsf.parquet, compound the daily returns to
+           monthly; null when any daily return of the month is null.
+        2) Left-join onto world_msf (__msf_world.parquet).
+        3) Compute lead columns gated by ret_lag_dif == 1.
+        4) Overwrite __msf_world.parquet.
 
     Output:
         Overwrites __msf_world.parquet with ret_intraday, ret_overnight,
         ret_intraday_local, ret_overnight_local, and their _lead1m variants.
     """
+    dsf_path = paths.interim_dir / "world_dsf.parquet"
     msf_path = paths.interim_dir / "__msf_world.parquet"
+    tmp_path = paths.interim_dir / "__msf_world_tmp.parquet"
 
     oi_cols = [
         "ret_intraday",
@@ -3022,37 +3025,30 @@ def compound_overnight_intraday(paths: DataPaths) -> None:
         "ret_intraday_local",
         "ret_overnight_local",
     ]
-
-    monthly_oi = (
-        pl.scan_parquet(paths.interim_dir / "world_dsf.parquet")
-        .select(["id", "eom"] + oi_cols)
-        .group_by(["id", "eom"])
-        .agg(
-            [
-                pl.when(col(c).is_null().any())
-                .then(fl_none())
-                .otherwise((col(c) + 1).product() - 1)
-                .alias(c)
-                for c in oi_cols
-            ]
-        )
+    monthly_returns = ", ".join(
+        f"CASE WHEN count({c}) = count(*) THEN product(1 + {c}) - 1 END AS {c}" for c in oi_cols
+    )
+    leads = ", ".join(
+        f"CASE WHEN lead(ret_lag_dif) OVER w = 1 THEN lead({c}) OVER w END AS {c}_lead1m"
+        for c in oi_cols
     )
 
-    msf = (
-        pl.scan_parquet(msf_path)
-        .join(monthly_oi, on=["id", "eom"], how="left")
-        .sort(["id", "eom"])
-        .with_columns(
-            [
-                pl.when(col("ret_lag_dif").shift(-1).over("id") == 1)
-                .then(col(c).shift(-1).over("id"))
-                .otherwise(fl_none())
-                .alias(f"{c}_lead1m")
-                for c in oi_cols
-            ]
-        )
-    )
-    msf.collect().write_parquet(msf_path)
+    with _duckdb_connect(paths) as con:
+        con.execute(f"""
+        COPY (
+            WITH monthly AS (
+                SELECT id, eom, {monthly_returns}
+                FROM read_parquet('{dsf_path.as_posix()}')
+                GROUP BY id, eom
+            )
+            SELECT *, {leads}
+            FROM read_parquet('{msf_path.as_posix()}')
+            LEFT JOIN monthly USING (id, eom)
+            WINDOW w AS (PARTITION BY id ORDER BY eom)
+            ORDER BY id, eom
+        ) TO '{tmp_path.as_posix()}' (FORMAT PARQUET)
+        """)
+    tmp_path.replace(msf_path)
 
 
 @measure_time
