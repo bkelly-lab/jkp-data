@@ -526,6 +526,24 @@ class TestNearConstantWindow:
             assert np.isfinite(result[c][0]), c
 
 
+@pytest.mark.parametrize(
+    ("func", "ivol", "nulled"),
+    [
+        (capm_ext, "ivol_capm_21d", ["iskew_capm_21d", "coskew_21d"]),
+        (ff3, "ivol_ff3_21d", ["iskew_ff3_21d"]),
+        (hxz4, "ivol_hxz4_21d", ["iskew_hxz4_21d"]),
+    ],
+    ids=["capm_ext", "ff3", "hxz4"],
+)
+def test_zero_residual_nulls_skewness_and_keeps_volatility(func, ivol, nulled):
+    """A stock that moves one for one with the market leaves only rounding error to skew."""
+    df = _window_df(0.02, n=21).with_columns(ret=pl.col("mktrf") + 1e-4, ret_exc=pl.col("mktrf"))
+    result = func(df, "_21d", __min=15)
+    assert result[ivol][0] == pytest.approx(0, abs=1e-12)
+    for c in nulled:
+        assert result[c][0] is None, c
+
+
 # ---------------------------------------------------------------------------
 # Backstop: finish_daily_chars non-finite scrub
 # ---------------------------------------------------------------------------

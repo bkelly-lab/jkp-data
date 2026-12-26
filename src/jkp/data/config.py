@@ -264,6 +264,13 @@ NI_AT_MIN_STD = 1e-6
 # in the published characteristics; 1e-5 would null 9 published stock-months.
 RES_MOM_MIN_STD = 1e-6
 
+# Floor on the volatility of the daily factor-model residuals. At or below it the
+# model fits the returns exactly, the residuals are rounding error, and their
+# skewness and coskewness are null. The volatility itself, about zero, is kept.
+# Our choice: on the 2026-12-22 data no 21-day window has a residual volatility
+# between 1e-10 and 1e-6, so any floor in that range nulls the same windows.
+RESID_MIN_STD = 1e-6
+
 PORTFOLIO_SETTINGS = {
     "end_date": END_DATE,
     "pfs": PORTFOLIO_PFS,
