@@ -111,7 +111,7 @@ class TestMinimumCountsUsableDays:
         panel = pl.DataFrame(
             {
                 "excntry": ["AAA"] * 15 + ["BBB"] * 15,
-                "id_int": [1] * 15 + [2] * 15,
+                "id": [1] * 15 + [2] * 15,
                 "date": [date(2020, 1, d) for d in range(1, 16)] * 2,
                 "eom": [date(2020, 1, 31)] * 30,
                 "source_crsp": [1] * 30,
@@ -121,7 +121,7 @@ class TestMinimumCountsUsableDays:
             }
         ).with_columns(
             pl.col("ret_exc").alias("ret"),
-            pl.when((pl.col("id_int") == 1) & (pl.col("date") > date(2020, 1, 15 - missing_days)))
+            pl.when((pl.col("id") == 1) & (pl.col("date") > date(2020, 1, 15 - missing_days)))
             .then(None)
             .otherwise(pl.col(regressors[-1]))
             .alias(regressors[-1]),
@@ -134,16 +134,14 @@ class TestMinimumCountsUsableDays:
 
         roll_apply_daily(test_paths, stat, "_21d", 15)
 
-        result = pl.read_parquet(test_paths.interim_dir / f"__roll_21d_{stat}.parquet").sort(
-            "id_int"
-        )
-        full = panel.filter(pl.col("id_int") == 2)
+        result = pl.read_parquet(test_paths.interim_dir / f"__roll_21d_{stat}.parquet").sort("id")
+        full = panel.filter(pl.col("id") == 2)
         x = np.column_stack([np.ones(15), full.select(regressors).to_numpy()])
         y = full["ret_exc"].to_numpy()
         coef = np.linalg.lstsq(x, y, rcond=None)[0]
         ddof = len(regressors)
         expected = coef[1:].sum() if stat == "dimsonbeta" else (y - x @ coef).std(ddof=ddof)
-        assert result["id_int"].to_list() == kept
+        assert result["id"].to_list() == kept
         assert result[column][-1] == pytest.approx(expected, abs=1e-10)
 
 

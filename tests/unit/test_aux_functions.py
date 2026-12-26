@@ -221,10 +221,6 @@ def test_merge_roll_apply_daily_results_writes_once_with_deterministic_order(tes
     column ordering (sorted by source __roll* filename) and be re-run safe."""
     interim = test_paths.interim_dir
 
-    pl.DataFrame({"id_int": [1, 2], "id": [10001, 10002]}).write_parquet(
-        interim / "id_int_key.parquet"
-    )
-
     # Use the function's hardcoded start index (23113) so this test stays
     # valid regardless of system date. The function generates aux_date in
     # [23113, today.year*12 + today.month + 1].
@@ -234,14 +230,14 @@ def test_merge_roll_apply_daily_results_writes_once_with_deterministic_order(tes
     # first ensures the test fails without the sorted() fix.
     pl.DataFrame(
         {
-            "id_int": [1, 2],
+            "id": [10001, 10002],
             "aux_date": [aux_date_val, aux_date_val],
             "rmax": [0.5, 0.6],
         }
     ).write_parquet(interim / "__roll_b_rmax.parquet")
     pl.DataFrame(
         {
-            "id_int": [1, 2],
+            "id": [10001, 10002],
             "aux_date": [aux_date_val, aux_date_val],
             "rvol": [0.1, 0.2],
         }
@@ -261,7 +257,7 @@ def test_merge_roll_apply_daily_results_writes_once_with_deterministic_order(tes
     assert df.columns.index("rvol") < df.columns.index("rmax"), (
         f"Expected rvol before rmax (sorted file order), got {df.columns}"
     )
-    # Outer join on shared (id_int, aux_date) keys = 2 rows.
+    # Outer join on shared (id, aux_date) keys = 2 rows.
     assert df.height == 2
     assert set(df["id"].to_list()) == {10001, 10002}
 
@@ -271,8 +267,8 @@ def test_merge_roll_apply_daily_results_writes_once_with_deterministic_order(tes
     assert df.sort("id", "eom").equals(df2.sort("id", "eom"))
 
 
-def test_dsf1_unique_id_int_date(test_paths) -> None:
-    """dsf1.parquet (post-prepare_daily) must be unique on (id_int, date).
+def test_dsf1_unique_id_date(test_paths) -> None:
+    """dsf1.parquet (post-prepare_daily) must be unique on (id, date).
 
     prc_to_high's within-group sort_by('date').last() is well-defined only under this
     invariant. Upstream guarantee is combine_crsp_comp_sf's ROW_NUMBER dedup over
@@ -322,8 +318,8 @@ def test_dsf1_unique_id_int_date(test_paths) -> None:
     prepare_daily(test_paths, world_dsf_path, ap_factors_path)
 
     dsf1 = pl.read_parquet(test_paths.interim_dir / "dsf1.parquet")
-    dup_count = dsf1.select(["id_int", "date"]).is_duplicated().sum()
-    assert dup_count == 0, f"dsf1 has {dup_count} duplicate (id_int, date) rows"
+    dup_count = dsf1.select(["id", "date"]).is_duplicated().sum()
+    assert dup_count == 0, f"dsf1 has {dup_count} duplicate (id, date) rows"
 
 
 class TestRollWindowEquivalence:
@@ -392,23 +388,23 @@ class TestRollWindowEquivalence:
         """Deterministic daily panel: months 23113-23152, ids with dense and
         sparse observations (id 3 trips min_obs for k=1 but not k=3)."""
         rows: dict[str, list] = {
-            "id_int": [],
+            "id": [],
             "aux_date": [],
             "ret": [],
             "ret_exc": [],
             "tvol": [],
             "shares": [],
         }
-        for id_int, n_days in [(1, 8), (2, 8), (3, 2)]:
+        for stock_id, n_days in [(1, 8), (2, 8), (3, 2)]:
             for month in range(23113, 23153):
                 for day in range(n_days):
-                    ret_exc = ((id_int * 7 + month * 3 + day * 5) % 11 - 5) / 100
-                    rows["id_int"].append(id_int)
+                    ret_exc = ((stock_id * 7 + month * 3 + day * 5) % 11 - 5) / 100
+                    rows["id"].append(stock_id)
                     rows["aux_date"].append(month)
                     rows["ret"].append(ret_exc + 0.001)
                     rows["ret_exc"].append(ret_exc)
-                    rows["tvol"].append(float((id_int + month + day) % 4))
-                    rows["shares"].append(100.0 + id_int)
+                    rows["tvol"].append(float((stock_id + month + day) % 4))
+                    rows["shares"].append(100.0 + stock_id)
         return pl.DataFrame(rows).with_columns(pl.col("aux_date").cast(pl.Int32)).lazy()
 
     @pytest.mark.parametrize("sfx", ["_21d", "_126d", "_252d", "_1260d", 36, 60])
@@ -447,7 +443,7 @@ class TestRollWindowEquivalence:
             [process_window(base, w, stat, sfx, min_obs) for w in gen_aux_windows(sfx)]
         ).collect()
         assert legacy.height > 0
-        sort_cols = ["id_int", "aux_date"]
+        sort_cols = ["id", "aux_date"]
         assert_frame_equal(legacy.sort(sort_cols), new.select(legacy.columns).sort(sort_cols))
 
     def test_process_window_aux_date_dtype(self) -> None:

@@ -117,7 +117,7 @@ def dimsonbeta(df, *args, **kwargs):
 def _mktcorr_legacy(df, sfx, __min):
     """Pre-change mktcorr body, kept in tests to assert equivalence on null-free input."""
     return (
-        df.group_by(["id_int", "group_number"])
+        df.group_by(["id", "group_number"])
         .agg(
             [
                 pl.min_horizontal([pl.count("ret_exc_3l"), pl.count("mkt_exc_3l")]).alias("n"),
@@ -133,18 +133,18 @@ class TestRvol:
     """Tests for rvol() rolling volatility helper."""
 
     def test_rvol_grouped_std_computation(self, tolerance):
-        """rvol should compute per-(id_int, group_number) sample std of ret_exc."""
+        """rvol should compute per-(id, group_number) sample std of ret_exc."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2],
+                "id": [1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2],
                 "group_number": [10, 10, 10, 20, 20, 20, 10, 10, 10, 20, 20, 20],
                 "ret_exc": [1.0, 2.0, 3.0, 2.0, 4.0, 4.0, 3.0, 3.0, 3.0, -1.0, 0.0, 1.0],
             }
         )
 
-        result = rvol(df, "_21d", __min=15).sort(["id_int", "group_number"])
+        result = rvol(df, "_21d", __min=15).sort(["id", "group_number"])
 
-        assert result.columns == ["id_int", "group_number", "rvol_21d"], (
+        assert result.columns == ["id", "group_number", "rvol_21d"], (
             f"Unexpected columns: {result.columns}"
         )
         assert len(result) == 4, f"Expected 4 grouped rows, got {len(result)}"
@@ -164,7 +164,7 @@ class TestRvol:
         """rvol output column name should include the provided suffix."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1],
+                "id": [1, 1],
                 "group_number": [1, 1],
                 "ret_exc": [0.1, 0.2],
             }
@@ -180,7 +180,7 @@ class TestRvol:
         """Sample std is undefined for 1 observation, so rvol should be null."""
         df = pl.DataFrame(
             {
-                "id_int": [1],
+                "id": [1],
                 "group_number": [99],
                 "ret_exc": [0.05],
             }
@@ -196,7 +196,7 @@ class TestRvol:
         """rvol currently ignores __min and returns grouped output regardless of threshold."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 2, 2],
+                "id": [1, 1, 2, 2],
                 "group_number": [10, 10, 20, 20],
                 "ret_exc": [0.01, 0.02, 0.03, 0.04],
             }
@@ -206,7 +206,7 @@ class TestRvol:
         assert len(result) == 2, f"Expected both groups despite huge __min, got {len(result)}"
 
     def test_rvol_empty_input_returns_empty(self):
-        df = _empty_df({"id_int": pl.Int64, "group_number": pl.Int64, "ret_exc": pl.Float64})
+        df = _empty_df({"id": pl.Int64, "group_number": pl.Int64, "ret_exc": pl.Float64})
         result = rvol(df, "_21d", __min=15)
         assert len(result) == 0
 
@@ -218,7 +218,7 @@ class TestRmax:
         """rmax should compute per-group top-5 mean and max from ret."""
         df = pl.DataFrame(
             {
-                "id_int": [1] * 8 + [1] * 6 + [2] * 6,
+                "id": [1] * 8 + [1] * 6 + [2] * 6,
                 "group_number": [10] * 8 + [20] * 6 + [10] * 6,
                 "ret": [
                     -0.05,
@@ -245,9 +245,9 @@ class TestRmax:
             }
         )
 
-        result = rmax(df, "_21d", __min=15).sort(["id_int", "group_number"])
+        result = rmax(df, "_21d", __min=15).sort(["id", "group_number"])
 
-        assert result.columns == ["id_int", "group_number", "rmax5_21d", "rmax1_21d"], (
+        assert result.columns == ["id", "group_number", "rmax5_21d", "rmax1_21d"], (
             f"Unexpected columns: {result.columns}"
         )
         assert len(result) == 3, f"Expected 3 grouped rows, got {len(result)}"
@@ -275,7 +275,7 @@ class TestRmax:
         """top_k(5) should average available rows when group size < 5."""
         df = pl.DataFrame(
             {
-                "id_int": [3, 3, 3, 3],
+                "id": [3, 3, 3, 3],
                 "group_number": [30, 30, 30, 30],
                 "ret": [0.01, 0.03, -0.02, 0.00],
             }
@@ -301,7 +301,7 @@ class TestRmax:
         """Null returns should not crash grouped top-k/max aggregation."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 1],
+                "id": [1, 1, 1, 1],
                 "group_number": [10, 10, 10, 10],
                 "ret": [0.01, None, 0.03, -0.02],
             }
@@ -313,17 +313,17 @@ class TestRmax:
         """rmax currently ignores __min and should return same output for any threshold."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 2, 2, 2],
+                "id": [1, 1, 1, 2, 2, 2],
                 "group_number": [10, 10, 10, 20, 20, 20],
                 "ret": [0.01, 0.02, -0.01, 0.03, 0.04, 0.05],
             }
         )
-        low_min = rmax(df, "_21d", __min=1).sort(["id_int", "group_number"])
-        high_min = rmax(df, "_21d", __min=10_000).sort(["id_int", "group_number"])
+        low_min = rmax(df, "_21d", __min=1).sort(["id", "group_number"])
+        high_min = rmax(df, "_21d", __min=10_000).sort(["id", "group_number"])
         assert low_min.equals(high_min), "Expected identical output regardless of __min"
 
     def test_rmax_empty_input_returns_empty(self):
-        df = _empty_df({"id_int": pl.Int64, "group_number": pl.Int64, "ret": pl.Float64})
+        df = _empty_df({"id": pl.Int64, "group_number": pl.Int64, "ret": pl.Float64})
         result = rmax(df, "_21d", __min=15)
         assert len(result) == 0
 
@@ -335,7 +335,7 @@ class TestSkew:
         """A symmetric return distribution should have skew close to 0."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 1, 1],
+                "id": [1, 1, 1, 1, 1],
                 "group_number": [10, 10, 10, 10, 10],
                 "ret_exc": [-2.0, -1.0, 0.0, 1.0, 2.0],
             }
@@ -353,7 +353,7 @@ class TestSkew:
         """Skew on a constant series should be undefined (null/NaN)."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 1],
+                "id": [1, 1, 1, 1],
                 "group_number": [10, 10, 10, 10],
                 "ret_exc": [0.5, 0.5, 0.5, 0.5],
             }
@@ -367,17 +367,17 @@ class TestSkew:
         """skew currently ignores __min."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 2, 2, 2],
+                "id": [1, 1, 1, 2, 2, 2],
                 "group_number": [10, 10, 10, 20, 20, 20],
                 "ret_exc": [0.1, 0.2, -0.1, 0.3, 0.4, 0.1],
             }
         )
-        low_min = skew(df, "_21d", __min=1).sort(["id_int", "group_number"])
-        high_min = skew(df, "_21d", __min=10_000).sort(["id_int", "group_number"])
+        low_min = skew(df, "_21d", __min=1).sort(["id", "group_number"])
+        high_min = skew(df, "_21d", __min=10_000).sort(["id", "group_number"])
         assert low_min.equals(high_min), "Expected identical output regardless of __min"
 
     def test_skew_empty_input_returns_empty(self):
-        df = _empty_df({"id_int": pl.Int64, "group_number": pl.Int64, "ret_exc": pl.Float64})
+        df = _empty_df({"id": pl.Int64, "group_number": pl.Int64, "ret_exc": pl.Float64})
         result = skew(df, "_21d", __min=15)
         assert len(result) == 0
 
@@ -389,7 +389,7 @@ class TestPrcToHigh:
         """Should use last price by date, divide by max price, and keep n >= __min groups."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 2, 2],
+                "id": [1, 1, 1, 2, 2],
                 "group_number": [10, 10, 10, 20, 20],
                 "date": [
                     date(2024, 1, 2),
@@ -402,7 +402,7 @@ class TestPrcToHigh:
             }
         )
 
-        result = prc_to_high(df, "_21d", __min=3).sort(["id_int", "group_number"])
+        result = prc_to_high(df, "_21d", __min=3).sort(["id", "group_number"])
 
         # group (1,10): last by date = 11.0, max = 12.0 -> 11/12
         # group (2,20): only 2 obs, should be filtered out by __min=3
@@ -418,7 +418,7 @@ class TestPrcToHigh:
         """When both last and max price are zero, ratio is undefined (0/0)."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1],
+                "id": [1, 1, 1],
                 "group_number": [10, 10, 10],
                 "date": [date(2024, 1, 1), date(2024, 1, 2), date(2024, 1, 3)],
                 "prc_adj": [0.0, 0.0, 0.0],
@@ -431,7 +431,7 @@ class TestPrcToHigh:
 
     def test_prc_to_high_empty_input_returns_empty(self):
         df = _empty_df(
-            {"id_int": pl.Int64, "group_number": pl.Int64, "date": pl.Date, "prc_adj": pl.Float64}
+            {"id": pl.Int64, "group_number": pl.Int64, "date": pl.Date, "prc_adj": pl.Float64}
         )
         result = prc_to_high(df, "_21d", __min=3)
         assert len(result) == 0
@@ -441,7 +441,7 @@ class TestPrcToHigh:
         # Rows arrive out of date order; last by date is prc_adj=15.0 on 2024-01-05
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 1, 1],
+                "id": [1, 1, 1, 1, 1],
                 "group_number": [10, 10, 10, 10, 10],
                 "date": [
                     date(2024, 1, 3),
@@ -467,7 +467,7 @@ class TestPrcToHigh:
         # Group 1: exactly min_val rows → kept
         df = pl.DataFrame(
             {
-                "id_int": [1] * min_val + [2] * (min_val - 1),
+                "id": [1] * min_val + [2] * (min_val - 1),
                 "group_number": [10] * min_val + [20] * (min_val - 1),
                 "date": [date(2024, 1, i + 1) for i in range(min_val)]
                 + [date(2024, 1, i + 1) for i in range(min_val - 1)],
@@ -477,17 +477,17 @@ class TestPrcToHigh:
         )
         result = prc_to_high(df, "_21d", __min=min_val)
         assert len(result) == 1, f"Expected 1 group, got {len(result)}"
-        assert result["id_int"][0] == 1
+        assert result["id"][0] == 1
 
     def test_prc_to_high_golden_fixture(self):
         """Lock prc_to_high output on a 500-id seeded synthetic fixture with unique
-        (id_int, group_number, date). rel_tol=1e-12 absorbs cross-platform float rounding.
+        (id, group_number, date). rel_tol=1e-12 absorbs cross-platform float rounding.
         """
         from tests.golden.generate_rolling_golden import build_prc_to_high_input
 
         golden = pl.read_parquet(GOLDEN_DIR / "prc_to_high_21d.parquet")
         df = build_prc_to_high_input(seed=42)
-        result = prc_to_high(df.lazy(), "_21d", __min=10).collect().sort(["id_int", "group_number"])
+        result = prc_to_high(df.lazy(), "_21d", __min=10).collect().sort(["id", "group_number"])
         assert_frame_equal(result, golden, check_exact=False, abs_tol=0.0, rel_tol=1e-12)
 
 
@@ -498,7 +498,7 @@ class TestCapm:
         """If ret_exc = 2*mktrf, beta should be 2 and ivol should be 0."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 1],
+                "id": [1, 1, 1, 1],
                 "group_number": [10, 10, 10, 10],
                 "mktrf": [1.0, 2.0, 3.0, 4.0],
                 "ret_exc": [2.0, 4.0, 6.0, 8.0],
@@ -525,7 +525,7 @@ class TestCapm:
         """CAPM beta/ivol are undefined when var(mktrf)=0."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 1],
+                "id": [1, 1, 1, 1],
                 "group_number": [10, 10, 10, 10],
                 "mktrf": [2.0, 2.0, 2.0, 2.0],
                 "ret_exc": [1.0, 2.0, 3.0, 4.0],
@@ -540,21 +540,21 @@ class TestCapm:
         """capm currently ignores __min."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 1, 2, 2, 2, 2],
+                "id": [1, 1, 1, 1, 2, 2, 2, 2],
                 "group_number": [10, 10, 10, 10, 20, 20, 20, 20],
                 "mktrf": [1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0],
                 "ret_exc": [2.0, 4.0, 6.0, 8.0, 1.0, 2.0, 3.0, 5.0],
                 "aux_date": [date(2020, 1, d) for d in (1, 2, 3, 4, 1, 2, 3, 4)],
             }
         )
-        low_min = capm(df, "_21d", __min=1).sort(["id_int", "group_number"])
-        high_min = capm(df, "_21d", __min=10_000).sort(["id_int", "group_number"])
+        low_min = capm(df, "_21d", __min=1).sort(["id", "group_number"])
+        high_min = capm(df, "_21d", __min=10_000).sort(["id", "group_number"])
         assert low_min.equals(high_min), "Expected identical output regardless of __min"
 
     def test_capm_empty_input_returns_empty(self):
         df = _empty_df(
             {
-                "id_int": pl.Int64,
+                "id": pl.Int64,
                 "group_number": pl.Int64,
                 "mktrf": pl.Float64,
                 "ret_exc": pl.Float64,
@@ -572,14 +572,14 @@ class TestAmi:
         """dolvol_d == 0 should become null in ratio; groups keep only if n >= __min."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 2, 2],
+                "id": [1, 1, 1, 2, 2],
                 "group_number": [10, 10, 10, 20, 20],
                 "ret": [0.10, -0.20, 0.05, 0.03, 0.04],
                 "dolvol_d": [1000.0, 0.0, 2000.0, 1000.0, 1200.0],
             }
         )
 
-        result = ami(df, "_21d", __min=3).sort(["id_int", "group_number"])
+        result = ami(df, "_21d", __min=3).sort(["id", "group_number"])
 
         # group (1,10):
         # abs(ret)/dolvol*1e6 -> [100, null, 25] -> mean = 62.5
@@ -597,7 +597,7 @@ class TestAmi:
         """If all dolvol_d are zero, the Amihud ratio should be undefined."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1],
+                "id": [1, 1, 1],
                 "group_number": [10, 10, 10],
                 "ret": [0.01, -0.02, 0.03],
                 "dolvol_d": [0.0, 0.0, 0.0],
@@ -611,7 +611,7 @@ class TestAmi:
     def test_ami_empty_input_returns_empty(self):
         df = _empty_df(
             {
-                "id_int": pl.Int64,
+                "id": pl.Int64,
                 "group_number": pl.Int64,
                 "ret": pl.Float64,
                 "dolvol_d": pl.Float64,
@@ -628,14 +628,14 @@ class TestDownbeta:
         """Should filter to mktrf < 0 and require n >= __min / 2 per group."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 1, 2, 2, 2, 2],
+                "id": [1, 1, 1, 1, 2, 2, 2, 2],
                 "group_number": [10, 10, 10, 10, 20, 20, 20, 20],
                 "mktrf": [-1.0, -2.0, 1.0, -3.0, 1.0, -1.0, 2.0, 3.0],
                 "ret_exc": [-2.0, -4.0, 2.0, -6.0, 1.0, -2.0, 2.0, 3.0],
             }
         )
 
-        result = downbeta(df, "_21d", __min=4).sort(["id_int", "group_number"])
+        result = downbeta(df, "_21d", __min=4).sort(["id", "group_number"])
 
         # __min/2 = 2. group (1,10) has 3 negative mktrf rows -> keep
         # On those rows ret_exc = 2*mktrf -> downside beta = 2
@@ -652,7 +652,7 @@ class TestDownbeta:
         """If no mktrf < 0 rows exist, downbeta should return no groups."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1],
+                "id": [1, 1, 1],
                 "group_number": [10, 10, 10],
                 "mktrf": [0.0, 0.5, 1.0],
                 "ret_exc": [0.0, 1.0, 2.0],
@@ -664,7 +664,7 @@ class TestDownbeta:
     def test_downbeta_empty_input_returns_empty(self):
         df = _empty_df(
             {
-                "id_int": pl.Int64,
+                "id": pl.Int64,
                 "group_number": pl.Int64,
                 "mktrf": pl.Float64,
                 "ret_exc": pl.Float64,
@@ -681,15 +681,15 @@ class TestMktrfVol:
         """mktrf_vol should compute sample std of mktrf per group."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 2, 2, 2],
+                "id": [1, 1, 1, 2, 2, 2],
                 "group_number": [10, 10, 10, 20, 20, 20],
                 "mktrf": [1.0, 2.0, 3.0, 0.0, 0.0, 0.0],
             }
         )
 
-        result = mktrf_vol(df, "_21d", __min=15).sort(["id_int", "group_number"])
+        result = mktrf_vol(df, "_21d", __min=15).sort(["id", "group_number"])
 
-        assert result.columns == ["id_int", "group_number", "__mktvol_21d"], (
+        assert result.columns == ["id", "group_number", "__mktvol_21d"], (
             f"Unexpected columns: {result.columns}"
         )
         np.testing.assert_allclose(
@@ -701,7 +701,7 @@ class TestMktrfVol:
 
     def test_mktrf_vol_single_observation_is_null(self):
         """Sample std for one observation should be null."""
-        df = pl.DataFrame({"id_int": [1], "group_number": [10], "mktrf": [0.1]})
+        df = pl.DataFrame({"id": [1], "group_number": [10], "mktrf": [0.1]})
         result = mktrf_vol(df, "_21d", __min=15)
         assert result["__mktvol_21d"][0] is None
 
@@ -709,17 +709,17 @@ class TestMktrfVol:
         """mktrf_vol currently ignores __min."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 2, 2, 2],
+                "id": [1, 1, 1, 2, 2, 2],
                 "group_number": [10, 10, 10, 20, 20, 20],
                 "mktrf": [1.0, 2.0, 3.0, 4.0, 4.0, 4.0],
             }
         )
-        low_min = mktrf_vol(df, "_21d", __min=1).sort(["id_int", "group_number"])
-        high_min = mktrf_vol(df, "_21d", __min=10_000).sort(["id_int", "group_number"])
+        low_min = mktrf_vol(df, "_21d", __min=1).sort(["id", "group_number"])
+        high_min = mktrf_vol(df, "_21d", __min=10_000).sort(["id", "group_number"])
         assert low_min.equals(high_min), "Expected identical output regardless of __min"
 
     def test_mktrf_vol_empty_input_returns_empty(self):
-        df = _empty_df({"id_int": pl.Int64, "group_number": pl.Int64, "mktrf": pl.Float64})
+        df = _empty_df({"id": pl.Int64, "group_number": pl.Int64, "mktrf": pl.Float64})
         result = mktrf_vol(df, "_21d", __min=15)
         assert len(result) == 0
 
@@ -731,7 +731,7 @@ class TestCapmExt:
         """If ret_exc == mktrf exactly, residuals are zero so ivol should be zero."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 1, 1],
+                "id": [1, 1, 1, 1, 1],
                 "group_number": [10, 10, 10, 10, 10],
                 "mktrf": [1.0, 2.0, 3.0, 4.0, 5.0],
                 "ret_exc": [1.0, 2.0, 3.0, 4.0, 5.0],
@@ -757,7 +757,7 @@ class TestCapmExt:
         """With constant mktrf (var=0), regression diagnostics are undefined."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 1, 1],
+                "id": [1, 1, 1, 1, 1],
                 "group_number": [10, 10, 10, 10, 10],
                 "mktrf": [2.0, 2.0, 2.0, 2.0, 2.0],
                 "ret_exc": [1.0, 1.5, 2.0, 2.5, 3.0],
@@ -784,7 +784,7 @@ class TestCapmExt:
 
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 1, 1],
+                "id": [1, 1, 1, 1, 1],
                 "group_number": [10, 10, 10, 10, 10],
                 "mktrf": mktrf,
                 "ret_exc": ret_exc,
@@ -794,7 +794,7 @@ class TestCapmExt:
         result = capm_ext(df, "_21d", __min=15)
 
         expected_cols = [
-            "id_int",
+            "id",
             "group_number",
             "beta_21d",
             "ivol_capm_21d",
@@ -824,7 +824,7 @@ class TestCapmExt:
 
     def test_capm_ext_single_observation_is_undefined(self):
         """Extended CAPM moments are undefined for one-row groups."""
-        df = pl.DataFrame({"id_int": [1], "group_number": [10], "mktrf": [0.1], "ret_exc": [0.2]})
+        df = pl.DataFrame({"id": [1], "group_number": [10], "mktrf": [0.1], "ret_exc": [0.2]})
         result = capm_ext(df, "_21d", __min=15)
         assert _is_none_or_nan(result["beta_21d"][0])
         assert _is_none_or_nan(result["ivol_capm_21d"][0])
@@ -833,20 +833,20 @@ class TestCapmExt:
         """capm_ext currently ignores __min."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 1, 1],
+                "id": [1, 1, 1, 1, 1],
                 "group_number": [10, 10, 10, 10, 10],
                 "mktrf": [1.0, 2.0, 3.0, 4.0, 5.0],
                 "ret_exc": [2.2, 3.9, 6.4, 7.8, 10.5],
             }
         )
-        low_min = capm_ext(df, "_21d", __min=1).sort(["id_int", "group_number"])
-        high_min = capm_ext(df, "_21d", __min=10_000).sort(["id_int", "group_number"])
+        low_min = capm_ext(df, "_21d", __min=1).sort(["id", "group_number"])
+        high_min = capm_ext(df, "_21d", __min=10_000).sort(["id", "group_number"])
         assert low_min.equals(high_min), "Expected identical output regardless of __min"
 
     def test_capm_ext_empty_input_returns_empty(self):
         df = _empty_df(
             {
-                "id_int": pl.Int64,
+                "id": pl.Int64,
                 "group_number": pl.Int64,
                 "mktrf": pl.Float64,
                 "ret_exc": pl.Float64,
@@ -863,7 +863,7 @@ class TestFf3:
         """Exact FF3 linear relation should produce near-zero residual volatility."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 1, 1, 1],
+                "id": [1, 1, 1, 1, 1, 1],
                 "group_number": [10, 10, 10, 10, 10, 10],
                 "mktrf": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
                 "smb_ff": [0.5, 1.0, 1.5, 0.0, -0.5, 2.0],
@@ -888,7 +888,7 @@ class TestFf3:
         """ff3 currently ignores __min."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 1, 1, 1],
+                "id": [1, 1, 1, 1, 1, 1],
                 "group_number": [10, 10, 10, 10, 10, 10],
                 "mktrf": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
                 "smb_ff": [0.5, 1.0, 1.5, 0.0, -0.5, 2.0],
@@ -899,14 +899,14 @@ class TestFf3:
                 "ret_exc"
             )
         )
-        low_min = ff3(df, "_21d", __min=1).sort(["id_int", "group_number"])
-        high_min = ff3(df, "_21d", __min=10_000).sort(["id_int", "group_number"])
+        low_min = ff3(df, "_21d", __min=1).sort(["id", "group_number"])
+        high_min = ff3(df, "_21d", __min=10_000).sort(["id", "group_number"])
         assert low_min.equals(high_min), "Expected identical output regardless of __min"
 
     def test_ff3_empty_input_returns_empty(self):
         df = _empty_df(
             {
-                "id_int": pl.Int64,
+                "id": pl.Int64,
                 "group_number": pl.Int64,
                 "ret_exc": pl.Float64,
                 "mktrf": pl.Float64,
@@ -925,7 +925,7 @@ class TestHxz4:
         """Exact HXZ4 linear relation should produce near-zero residual volatility."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 1, 1, 1, 1],
+                "id": [1, 1, 1, 1, 1, 1, 1],
                 "group_number": [10, 10, 10, 10, 10, 10, 10],
                 "mktrf": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
                 "smb_hxz": [0.5, 1.0, 1.5, 0.0, -0.5, 2.0, 1.0],
@@ -955,7 +955,7 @@ class TestHxz4:
         """hxz4 currently ignores __min."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 1, 1, 1, 1],
+                "id": [1, 1, 1, 1, 1, 1, 1],
                 "group_number": [10, 10, 10, 10, 10, 10, 10],
                 "mktrf": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
                 "smb_hxz": [0.5, 1.0, 1.5, 0.0, -0.5, 2.0, 1.0],
@@ -971,14 +971,14 @@ class TestHxz4:
                 + 5.0 * pl.col("inv")
             ).alias("ret_exc")
         )
-        low_min = hxz4(df, "_21d", __min=1).sort(["id_int", "group_number"])
-        high_min = hxz4(df, "_21d", __min=10_000).sort(["id_int", "group_number"])
+        low_min = hxz4(df, "_21d", __min=1).sort(["id", "group_number"])
+        high_min = hxz4(df, "_21d", __min=10_000).sort(["id", "group_number"])
         assert low_min.equals(high_min), "Expected identical output regardless of __min"
 
     def test_hxz4_empty_input_returns_empty(self):
         df = _empty_df(
             {
-                "id_int": pl.Int64,
+                "id": pl.Int64,
                 "group_number": pl.Int64,
                 "ret_exc": pl.Float64,
                 "mktrf": pl.Float64,
@@ -998,14 +998,14 @@ class TestZeroTrades:
         """Composite should equal zero-trade-days + turnover-rank adjustment."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 2, 2, 2],
+                "id": [1, 1, 1, 2, 2, 2],
                 "group_number": [10, 10, 10, 10, 10, 10],
                 "tvol": [0.0, 0.0, 10.0, 20.0, 20.0, 20.0],
                 "shares": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
             }
         )
 
-        result = zero_trades(df, "_21d", __min=1).sort(["id_int", "group_number"])
+        result = zero_trades(df, "_21d", __min=1).sort(["id", "group_number"])
 
         # id=1: zero_trades = (2/3)*21 = 14.0, lower turnover so rank=2 of 2 => 2/2=1.0 => +0.01
         # id=2: zero_trades = 0.0, higher turnover so rank=1 of 2 => 1/2=0.5 => +0.005
@@ -1020,7 +1020,7 @@ class TestZeroTrades:
         """Stock-windows with fewer than __min rows are dropped before the turnover rank."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 2, 2],
+                "id": [1, 1, 1, 2, 2],
                 "group_number": [10, 10, 10, 10, 10],
                 "tvol": [10.0, 10.0, 10.0, 20.0, 20.0],
                 "shares": [1.0, 1.0, 1.0, 1.0, 1.0],
@@ -1028,7 +1028,7 @@ class TestZeroTrades:
         )
         result = zero_trades(df, "_21d", __min=3)
         # id 2 has 2 rows and is dropped, so id 1 is ranked alone: rank 1 of 1 -> 0.01
-        assert result["id_int"].to_list() == [1]
+        assert result["id"].to_list() == [1]
         assert result["zero_trades_21d"].to_list() == [0.01]
 
     def test_zero_trades_min_filter_matches_row_level_count(self):
@@ -1037,15 +1037,15 @@ class TestZeroTrades:
 
         # Vary the rows per id from 15 to 29 so that __min=20 drops some ids.
         df = build_zero_trades_input(seed=44).filter(
-            pl.int_range(pl.len()).over("id_int") < pl.col("id_int") % 15 + 15
+            pl.int_range(pl.len()).over("id") < pl.col("id") % 15 + 15
         )
-        row_level = df.with_columns(n=pl.len().over(["id_int", "group_number"])).filter(
+        row_level = df.with_columns(n=pl.len().over(["id", "group_number"])).filter(
             pl.col("n") >= 20
         )
         expected = zero_trades(row_level.drop("n").lazy(), "_126d", __min=0).collect()
         result = zero_trades(df.lazy(), "_126d", __min=20).collect()
-        assert 0 < result.height < df["id_int"].n_unique()
-        assert_frame_equal(result.sort("id_int"), expected.sort("id_int"))
+        assert 0 < result.height < df["id"].n_unique()
+        assert_frame_equal(result.sort("id"), expected.sort("id"))
 
     def test_zero_trades_equal_turnover_ties_regardless_of_row_order(self):
         """Stocks with the same daily turnovers in a different row order tie on turnover rank.
@@ -1055,20 +1055,20 @@ class TestZeroTrades:
         """
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 2, 2, 2, 3, 3, 3],
+                "id": [1, 1, 1, 2, 2, 2, 3, 3, 3],
                 "group_number": [10] * 9,
                 "tvol": [3e5, 7e5, 1e5, 1e5, 7e5, 3e5, 0.0, 0.0, 0.0],
                 "shares": [1.0] * 9,
             }
         )
-        z = zero_trades(df, "_21d", __min=1).sort("id_int")["zero_trades_21d"].to_list()
+        z = zero_trades(df, "_21d", __min=1).sort("id")["zero_trades_21d"].to_list()
         # ids 1 and 2 tie at rank 1.5 of 3 -> 0.005; id 3: 21 zero days + rank 3 of 3 -> 21.01
         assert z[0] == z[1]
         assert z == pytest.approx([0.005, 0.005, 21.01])
 
     def test_zero_trades_empty_input_returns_empty(self):
         df = _empty_df(
-            {"id_int": pl.Int64, "group_number": pl.Int64, "tvol": pl.Float64, "shares": pl.Float64}
+            {"id": pl.Int64, "group_number": pl.Int64, "tvol": pl.Float64, "shares": pl.Float64}
         )
         result = zero_trades(df, "_21d", __min=1)
         assert len(result) == 0
@@ -1078,13 +1078,13 @@ class TestZeroTrades:
         # Both ids have identical tvol and shares → identical mean turnover → tied
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 2, 2, 2],
+                "id": [1, 1, 1, 2, 2, 2],
                 "group_number": [10, 10, 10, 10, 10, 10],
                 "tvol": [5.0, 5.0, 5.0, 5.0, 5.0, 5.0],
                 "shares": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
             }
         )
-        result = zero_trades(df, "_21d", __min=1).sort(["id_int"])
+        result = zero_trades(df, "_21d", __min=1).sort(["id"])
         # zero_trades_days = 0 for both; rank tie → average rank = 1.5; rank_frac = 1.5/2
         # composite = 1.5/2/100 + 0 = 0.0075
         np.testing.assert_allclose(
@@ -1101,13 +1101,13 @@ class TestZeroTrades:
         # need not tie: they are equal in decimal but not in binary.
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 2, 2],
+                "id": [1, 1, 1, 2, 2],
                 "group_number": [10, 10, 10, 10, 10],
                 "tvol": [6.0, 999.0, 12.0, 12.0, 6.0],
                 "shares": [1.0, 0.0, 1.0, 1.0, 1.0],
             }
         )
-        result = zero_trades(df, "_21d", __min=1).sort(["id_int"])
+        result = zero_trades(df, "_21d", __min=1).sort(["id"])
         # Both have mean turnover_d = 9e-6; tied rank = 1.5/2; zero_trades_days = 0
         np.testing.assert_allclose(
             result["zero_trades_21d"].to_list(),
@@ -1119,7 +1119,7 @@ class TestZeroTrades:
         """All shares==0 → scalar mean turnover is null → composite is null; row still present."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 2, 2, 2],
+                "id": [1, 1, 1, 2, 2, 2],
                 "group_number": [10, 10, 10, 20, 20, 20],
                 "tvol": [5.0, 5.0, 5.0, 5.0, 5.0, 5.0],
                 # id=1 in group 10: all shares=0 → null mean turnover → null composite
@@ -1127,13 +1127,13 @@ class TestZeroTrades:
                 "shares": [0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
             }
         )
-        result = zero_trades(df, "_21d", __min=1).sort(["id_int"])
+        result = zero_trades(df, "_21d", __min=1).sort(["id"])
         # Both rows kept (filter drops only null zero_trades, not null turnover means)
         assert len(result) == 2
         # id=1 gets null composite because mean turnover is null
-        assert result.filter(pl.col("id_int") == 1)["zero_trades_21d"][0] is None
+        assert result.filter(pl.col("id") == 1)["zero_trades_21d"][0] is None
         # id=2 survives with valid composite
-        assert result.filter(pl.col("id_int") == 2)["zero_trades_21d"][0] is not None
+        assert result.filter(pl.col("id") == 2)["zero_trades_21d"][0] is not None
 
     def test_zero_trades_cross_group_rank_divisor(self, tolerance):
         """Rank divisor pl.count('turnover') counts non-null turnover within group_number."""
@@ -1142,38 +1142,38 @@ class TestZeroTrades:
         # So rank_frac = rank / 2, not rank / 3
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 2, 2, 2, 3, 3, 3],
+                "id": [1, 1, 1, 2, 2, 2, 3, 3, 3],
                 "group_number": [10, 10, 10, 10, 10, 10, 10, 10, 10],
                 "tvol": [10.0, 10.0, 10.0, 20.0, 20.0, 20.0, 5.0, 5.0, 5.0],
                 "shares": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0],
             }
         )
-        result = zero_trades(df, "_21d", __min=1).sort(["id_int"])
+        result = zero_trades(df, "_21d", __min=1).sort(["id"])
         # All 3 rows kept; id=3 has null composite
         assert len(result) == 3
         # id=1: lower turnover (10e-6) → descending rank=2 of 2 non-null → rank_frac=2/2=1.0
         # composite = 1.0/100 + 0 = 0.01
         # id=2: higher turnover (20e-6) → rank=1 → rank_frac=1/2=0.5 → composite=0.005
         # id=3: null turnover → null composite
-        non_null = result.filter(pl.col("zero_trades_21d").is_not_null()).sort(["id_int"])
+        non_null = result.filter(pl.col("zero_trades_21d").is_not_null()).sort(["id"])
         np.testing.assert_allclose(
             non_null["zero_trades_21d"].to_list(),
             [0.01, 0.005],
             **tolerance.STANDARD,
         )
-        assert result.filter(pl.col("id_int") == 3)["zero_trades_21d"][0] is None
+        assert result.filter(pl.col("id") == 3)["zero_trades_21d"][0] is None
 
     def test_zero_trades_all_zero_tvol(self, tolerance):
         """All tvol==0 → zero_trades=21, turnover=0; ties in rank → average rank."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 2, 2, 2],
+                "id": [1, 1, 1, 2, 2, 2],
                 "group_number": [10, 10, 10, 10, 10, 10],
                 "tvol": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                 "shares": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
             }
         )
-        result = zero_trades(df, "_21d", __min=1).sort(["id_int"])
+        result = zero_trades(df, "_21d", __min=1).sort(["id"])
         # zero_trades_days = 21 for both; turnover=0 both → tied rank=1.5; rank_frac=1.5/2
         # composite = 1.5/2/100 + 21 = 21.0075
         np.testing.assert_allclose(
@@ -1188,9 +1188,7 @@ class TestZeroTrades:
 
         golden = pl.read_parquet(GOLDEN_DIR / "zero_trades_126d.parquet")
         df = build_zero_trades_input(seed=44)
-        result = (
-            zero_trades(df.lazy(), "_126d", __min=20).collect().sort(["id_int", "group_number"])
-        )
+        result = zero_trades(df.lazy(), "_126d", __min=20).collect().sort(["id", "group_number"])
         assert_frame_equal(result, golden, check_exact=False, abs_tol=0.0, rel_tol=1e-12)
 
 
@@ -1201,13 +1199,13 @@ class TestDolvol:
         """dolvol should return group mean and std/mean variability."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 2, 2, 2],
+                "id": [1, 1, 1, 2, 2, 2],
                 "group_number": [10, 10, 10, 20, 20, 20],
                 "dolvol_d": [10.0, 20.0, 30.0, 0.0, 0.0, 0.0],
             }
         )
 
-        result = dolvol(df, "_21d", __min=15).sort(["id_int", "group_number"])
+        result = dolvol(df, "_21d", __min=15).sort(["id", "group_number"])
 
         # group (1,10): mean=20, std=10 (sample), var ratio=0.5
         # group (2,20): mean=0 => dolvol_var should be null by guard
@@ -1229,7 +1227,7 @@ class TestDolvol:
 
     def test_dolvol_single_observation_variability_is_null(self):
         """Sample std-based variability is undefined for one observation."""
-        df = pl.DataFrame({"id_int": [1], "group_number": [10], "dolvol_d": [100.0]})
+        df = pl.DataFrame({"id": [1], "group_number": [10], "dolvol_d": [100.0]})
         result = dolvol(df, "_21d", __min=15)
         assert result["dolvol_21d"][0] == 100.0
         assert result["dolvol_var_21d"][0] is None
@@ -1238,17 +1236,17 @@ class TestDolvol:
         """dolvol currently ignores __min."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 2, 2, 2],
+                "id": [1, 1, 1, 2, 2, 2],
                 "group_number": [10, 10, 10, 20, 20, 20],
                 "dolvol_d": [10.0, 20.0, 30.0, 5.0, 5.0, 5.0],
             }
         )
-        low_min = dolvol(df, "_21d", __min=1).sort(["id_int", "group_number"])
-        high_min = dolvol(df, "_21d", __min=10_000).sort(["id_int", "group_number"])
+        low_min = dolvol(df, "_21d", __min=1).sort(["id", "group_number"])
+        high_min = dolvol(df, "_21d", __min=10_000).sort(["id", "group_number"])
         assert low_min.equals(high_min), "Expected identical output regardless of __min"
 
     def test_dolvol_empty_input_returns_empty(self):
-        df = _empty_df({"id_int": pl.Int64, "group_number": pl.Int64, "dolvol_d": pl.Float64})
+        df = _empty_df({"id": pl.Int64, "group_number": pl.Int64, "dolvol_d": pl.Float64})
         result = dolvol(df, "_21d", __min=15)
         assert len(result) == 0
 
@@ -1260,14 +1258,14 @@ class TestTurnover:
         """turnover should compute mean/std ratio and apply n >= __min filter."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 2, 2],
+                "id": [1, 1, 1, 2, 2],
                 "group_number": [10, 10, 10, 20, 20],
                 "tvol": [10.0, 20.0, 30.0, 5.0, 15.0],
                 "shares": [1.0, 1.0, 1.0, 1.0, 1.0],
             }
         )
 
-        result = turnover(df, "_21d", __min=3).sort(["id_int", "group_number"])
+        result = turnover(df, "_21d", __min=3).sort(["id", "group_number"])
 
         # group (1,10) turnover_d: [10,20,30]/1e6 => mean=20e-6, std=10e-6 -> var=0.5
         # group (2,20) has n=2 -> filtered out
@@ -1289,21 +1287,21 @@ class TestTurnover:
         """Days with volume but no shares outstanding do not count towards __min."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 1, 2, 2, 2, 2],
+                "id": [1, 1, 1, 1, 2, 2, 2, 2],
                 "group_number": [10] * 8,
                 "tvol": [10.0, 20.0, 30.0, 40.0] * 2,
                 "shares": [None, 0.0, 1.0, 1.0, None, 1.0, 1.0, 1.0],
             }
         )
         result = turnover(df, "_126d", __min=3)
-        assert result["id_int"].to_list() == [2]
+        assert result["id"].to_list() == [2]
         assert result["turnover_126d"][0] == pytest.approx(30.0 / 1e6, abs=1e-15)
 
     def test_turnover_all_zero_shares_returns_empty(self):
         """All-zero shares leave no day with a turnover, so the group fails __min."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1],
+                "id": [1, 1, 1],
                 "group_number": [10, 10, 10],
                 "tvol": [5.0, 10.0, 15.0],
                 "shares": [0.0, 0.0, 0.0],
@@ -1314,7 +1312,7 @@ class TestTurnover:
 
     def test_turnover_empty_input_returns_empty(self):
         df = _empty_df(
-            {"id_int": pl.Int64, "group_number": pl.Int64, "tvol": pl.Float64, "shares": pl.Float64}
+            {"id": pl.Int64, "group_number": pl.Int64, "tvol": pl.Float64, "shares": pl.Float64}
         )
         result = turnover(df, "_21d", __min=3)
         assert len(result) == 0
@@ -1323,7 +1321,7 @@ class TestTurnover:
         """[10,20,30]/1e6 → mean=20e-6, std=10e-6 (ddof=1), var=std/mean=0.5."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1],
+                "id": [1, 1, 1],
                 "group_number": [10, 10, 10],
                 "tvol": [10.0, 20.0, 30.0],
                 "shares": [1.0, 1.0, 1.0],
@@ -1341,7 +1339,7 @@ class TestTurnover:
         share_values = np.array([1.0, 1.0, 1.0, 1.0] + [1.0] * 16, dtype=np.float64)
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 1] + [1] * 16,
+                "id": [1, 1, 1, 1] + [1] * 16,
                 "group_number": [10, 10, 10, 10] + [10] * 16,
                 "tvol": tvol_values.tolist(),
                 "shares": share_values.tolist(),
@@ -1365,7 +1363,7 @@ class TestTurnover:
         min_val = 5
         df = pl.DataFrame(
             {
-                "id_int": [1] * min_val + [2] * (min_val - 1),
+                "id": [1] * min_val + [2] * (min_val - 1),
                 "group_number": [10] * min_val + [20] * (min_val - 1),
                 "tvol": [float(i) for i in range(min_val)] + [float(i) for i in range(min_val - 1)],
                 "shares": [1.0] * (min_val + min_val - 1),
@@ -1373,7 +1371,7 @@ class TestTurnover:
         )
         result = turnover(df, "_21d", __min=min_val)
         assert len(result) == 1, f"Expected 1 group, got {len(result)}"
-        assert result["id_int"][0] == 1
+        assert result["id"][0] == 1
 
     def test_turnover_golden_fixture(self):
         """Lock turnover output against golden parquet."""
@@ -1381,7 +1379,7 @@ class TestTurnover:
 
         golden = pl.read_parquet(GOLDEN_DIR / "turnover_126d.parquet")
         df = build_turnover_input(seed=43)
-        result = turnover(df.lazy(), "_126d", __min=20).collect().sort(["id_int", "group_number"])
+        result = turnover(df.lazy(), "_126d", __min=20).collect().sort(["id", "group_number"])
         assert_frame_equal(result, golden, check_exact=False, abs_tol=0.0, rel_tol=1e-12)
 
 
@@ -1393,14 +1391,14 @@ class TestMktcorr:
         """Should compute correlation and keep only groups with n >= __min."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 2, 2],
+                "id": [1, 1, 1, 2, 2],
                 "group_number": [10, 10, 10, 20, 20],
                 "ret_exc_3l": [1.0, 2.0, 3.0, 1.0, 2.0],
                 "mkt_exc_3l": [2.0, 4.0, 6.0, 2.0, 4.0],
             }
         )
 
-        result = impl(df, "_21d", __min=3).sort(["id_int", "group_number"])
+        result = impl(df, "_21d", __min=3).sort(["id", "group_number"])
 
         assert len(result) == 1, f"Expected 1 group after __min filter, got {len(result)}"
         np.testing.assert_allclose(
@@ -1415,7 +1413,7 @@ class TestMktcorr:
         """Correlation is undefined if one side is constant."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1],
+                "id": [1, 1, 1],
                 "group_number": [10, 10, 10],
                 "ret_exc_3l": [1.0, 1.0, 1.0],
                 "mkt_exc_3l": [2.0, 4.0, 6.0],
@@ -1428,7 +1426,7 @@ class TestMktcorr:
     def test_mktcorr_empty_input_returns_empty(self, impl):
         df = _empty_df(
             {
-                "id_int": pl.Int64,
+                "id": pl.Int64,
                 "group_number": pl.Int64,
                 "ret_exc_3l": pl.Float64,
                 "mkt_exc_3l": pl.Float64,
@@ -1441,22 +1439,22 @@ class TestMktcorr:
     def test_mktcorr_multi_group_mixed_sizes(self, tolerance, impl):
         """Groups with n > __min and n == __min survive; n < __min is dropped.
 
-        Group 1 (id_int=1): 5 obs, perfectly correlated → corr=1.0, survives __min=4.
-        Group 2 (id_int=2): 4 obs, perfectly anti-correlated → corr=-1.0, survives __min=4.
-        Group 3 (id_int=3): 3 obs, < __min=4, must be dropped.
+        Group 1 (id=1): 5 obs, perfectly correlated → corr=1.0, survives __min=4.
+        Group 2 (id=2): 4 obs, perfectly anti-correlated → corr=-1.0, survives __min=4.
+        Group 3 (id=3): 3 obs, < __min=4, must be dropped.
         """
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3],
+                "id": [1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3],
                 "group_number": [10, 10, 10, 10, 10, 20, 20, 20, 20, 30, 30, 30],
                 "ret_exc_3l": [1.0, 2.0, 3.0, 4.0, 5.0, 1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0],
                 "mkt_exc_3l": [2.0, 4.0, 6.0, 8.0, 10.0, 4.0, 3.0, 2.0, 1.0, 1.0, 2.0, 3.0],
             }
         )
-        result = impl(df, "_21d", __min=4).sort(["id_int", "group_number"])
+        result = impl(df, "_21d", __min=4).sort(["id", "group_number"])
 
         assert len(result) == 2, f"Expected 2 groups, got {len(result)}"
-        assert list(result["id_int"]) == [1, 2]
+        assert list(result["id"]) == [1, 2]
         np.testing.assert_allclose(
             result["corr_21d"].to_list(),
             [1.0, -1.0],
@@ -1470,7 +1468,7 @@ class TestMktcorr:
         __min = 5
         df = pl.DataFrame(
             {
-                "id_int": [1] * (__min - 1),
+                "id": [1] * (__min - 1),
                 "group_number": [10] * (__min - 1),
                 "ret_exc_3l": [float(i) for i in range(__min - 1)],
                 "mkt_exc_3l": [float(i) * 2 for i in range(__min - 1)],
@@ -1483,24 +1481,24 @@ class TestMktcorr:
         """Both impls must produce identical output on varied null-free input."""
         rng = np.random.default_rng(42)
         rows_per_group = [8, 6, 5, 7]
-        id_ints, group_numbers, ret_vals, mkt_vals = [], [], [], []
+        stock_ids, group_numbers, ret_vals, mkt_vals = [], [], [], []
         for g, n in enumerate(rows_per_group):
-            id_ints.extend([g + 1] * n)
+            stock_ids.extend([g + 1] * n)
             group_numbers.extend([g * 10 + 10] * n)
             ret_vals.extend(rng.standard_normal(n).tolist())
             mkt_vals.extend(rng.standard_normal(n).tolist())
 
         df = pl.DataFrame(
             {
-                "id_int": id_ints,
+                "id": stock_ids,
                 "group_number": group_numbers,
                 "ret_exc_3l": ret_vals,
                 "mkt_exc_3l": mkt_vals,
             }
         )
 
-        result_new = mktcorr(df, "_21d", __min=5).sort(["id_int", "group_number"])
-        result_legacy = _mktcorr_legacy(df, "_21d", __min=5).sort(["id_int", "group_number"])
+        result_new = mktcorr(df, "_21d", __min=5).sort(["id", "group_number"])
+        result_legacy = _mktcorr_legacy(df, "_21d", __min=5).sort(["id", "group_number"])
 
         assert_frame_equal(result_new, result_legacy, check_exact=False, abs_tol=1e-14)
 
@@ -1519,7 +1517,7 @@ class TestDimsonbeta:
                 # Group A: sum = 2 + 3 + 4 = 9
                 pl.DataFrame(
                     {
-                        "id_int": [1] * len(mktrf),
+                        "id": [1] * len(mktrf),
                         "group_number": [10] * len(mktrf),
                         "mktrf": mktrf,
                         "mktrf_ld1": mktrf_ld1,
@@ -1530,7 +1528,7 @@ class TestDimsonbeta:
                 # Group B: sum = 1 + 0 + 2 = 3
                 pl.DataFrame(
                     {
-                        "id_int": [2] * len(mktrf),
+                        "id": [2] * len(mktrf),
                         "group_number": [20] * len(mktrf),
                         "mktrf": mktrf,
                         "mktrf_ld1": mktrf_ld1,
@@ -1541,7 +1539,7 @@ class TestDimsonbeta:
                 # Group C: sum = 0.5 - 1 + 1.5 = 1
                 pl.DataFrame(
                     {
-                        "id_int": [3] * len(mktrf),
+                        "id": [3] * len(mktrf),
                         "group_number": [30] * len(mktrf),
                         "mktrf": mktrf,
                         "mktrf_ld1": mktrf_ld1,
@@ -1552,7 +1550,7 @@ class TestDimsonbeta:
             ]
         )
 
-        result = dimsonbeta(df, "_21d", __min=5).sort(["id_int", "group_number"])
+        result = dimsonbeta(df, "_21d", __min=5).sort(["id", "group_number"])
 
         np.testing.assert_allclose(
             result["beta_dimson_21d"].to_list(),
@@ -1565,7 +1563,7 @@ class TestDimsonbeta:
         """apply_group_filter drops dimsonbeta groups with fewer than min_obs observations."""
         df = pl.DataFrame(
             {
-                "id_int": [1, 1, 1, 1, 1],
+                "id": [1, 1, 1, 1, 1],
                 "group_number": [10, 10, 10, 10, 10],
                 "eom": [date(2020, 1, 31)] * 5,
                 "mktrf": [0.0, 1.0, 2.0, 3.0, 4.0],
@@ -1582,7 +1580,7 @@ class TestDimsonbeta:
         """apply_group_filter strips groups that are too small for dimsonbeta to evaluate."""
         small = pl.DataFrame(
             {
-                "id_int": [1, 1, 1],
+                "id": [1, 1, 1],
                 "group_number": [10, 10, 10],
                 "eom": [date(2020, 1, 31)] * 3,
                 "mktrf": [0.0, 1.0, 2.0],
@@ -1598,7 +1596,7 @@ class TestDimsonbeta:
         mktrf_lg1 = rng.standard_normal(n_big)
         big = pl.DataFrame(
             {
-                "id_int": [2] * n_big,
+                "id": [2] * n_big,
                 "group_number": [20] * n_big,
                 "eom": [date(2020, 1, 31)] * n_big,
                 "mktrf": mktrf,
@@ -1610,13 +1608,13 @@ class TestDimsonbeta:
         df = pl.concat([small, big])
         filtered = apply_group_filter(df, "dimsonbeta", min_obs=5)
         result = dimsonbeta(filtered, "_21d", __min=5)
-        assert result["id_int"].to_list() == [2]
+        assert result["id"].to_list() == [2]
         assert result["group_number"].to_list() == [20]
 
     def test_dimsonbeta_empty_input_returns_empty(self):
         df = _empty_df(
             {
-                "id_int": pl.Int64,
+                "id": pl.Int64,
                 "group_number": pl.Int64,
                 "mktrf": pl.Float64,
                 "mktrf_ld1": pl.Float64,
@@ -1637,7 +1635,7 @@ class TestDimsonbeta:
         mkt = np.linspace(-1.0, 1.0, n)
         df = pl.DataFrame(
             {
-                "id_int": [1] * n,
+                "id": [1] * n,
                 "group_number": [10] * n,
                 "mktrf": mkt,
                 "mktrf_ld1": 2.0 * mkt + 1.0,
@@ -1658,7 +1656,7 @@ class TestDimsonbeta:
         mkt_lg = rng.standard_normal(n)
         df = pl.DataFrame(
             {
-                "id_int": [1] * n,
+                "id": [1] * n,
                 "group_number": [10] * n,
                 "eom": [date(2020, 6, 30)] * n,
                 "mktrf": mkt,
