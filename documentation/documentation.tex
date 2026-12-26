@@ -123,6 +123,10 @@ Jensen is at Yale School of Management; \url{www.tijensen.com}. Kelly is at AQR 
 \textbf{Date} & \textbf{Changes} \\
 \hline
 \endhead
+MM-DD-YYYY & \textbullet~The 15-day minimum of \texttt{ivol\_ff3\_21d}, \texttt{iskew\_ff3\_21d}, \texttt{ivol\_hxz4\_21d} and \texttt{iskew\_hxz4\_21d} counts only days with a return and all the factors. Before, days without factors were dropped after the count. \texttt{beta\_dimson\_21d} still needs 15 return days, and now also at least 14 days with the previous and next day's market return, because the last trading day of a month has no next-day return. \\
+& \textbullet~The 60-day minimum of \texttt{turnover\_126d} and \texttt{turnover\_var\_126d} counts only days with a turnover, which needs both trading volume and shares outstanding. Before, it counted every day with trading volume. \\
+& \textbullet~Affected output files: \texttt{characteristics/world\_data.parquet}, the per-country files under \texttt{characteristics/}, and downstream factor portfolios. \\
+\hline
 11-10-2026 & \textbullet~\texttt{resff3\_12\_1} and \texttt{resff3\_6\_1} are null when the standard deviation of the scored residuals is at most $10^{-6}$. This guards against wrong values: the score divides the residuals' mean by their standard deviation, so near-equal residuals give a score set by how close they happen to be. One stock with two scored residuals $10^{-7}$ apart scored 585,175, where a typical score is of order 1. On the current data this nulls 2 values of \texttt{resff3\_6\_1}, none of them published. \\
 & \textbullet~Affected output files: \texttt{characteristics/world\_data.parquet}, the per-country files under \texttt{characteristics/}, and downstream factor portfolios; on the current data none of their values change. \\
 \hline
