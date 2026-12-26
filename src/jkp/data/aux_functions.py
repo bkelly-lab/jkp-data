@@ -7520,8 +7520,9 @@ def residual_momentum(paths: DataPaths, output_path, data_path, fcts_path, __n, 
         Compute residual momentum from FF3 regressions with rolling windows and skip/inclusion rules.
 
     Steps:
-        1) Prep '__msf2'; build window specs; run process_window(..., 'res_mom', __n, __min, incl, skip).
-        2) Join back ids/dates and keep resff3_{incl}_{skip}; sort.
+        1) Prep '__msf2' and sort it by stock and month, once for all windows.
+        2) Build window specs; run process_window(..., 'res_mom', __n, __min, incl, skip).
+        3) Join back ids/dates and keep resff3_{incl}_{skip}; sort.
 
     Output:
         Parquet at ``paths.interim_dir / f"{output_path}_{incl}_{skip}.parquet"``
@@ -7530,7 +7531,11 @@ def residual_momentum(paths: DataPaths, output_path, data_path, fcts_path, __n, 
         the pre-refactor signature.
     """
     with prep_data_factor_regs(paths, data_path, fcts_path) as con:
-        base_data = con.table("__msf2").pl().lazy()
+        # Fix the row order before the OLS: the table comes from a multithreaded DuckDB
+        # scan whose row order is nondeterministic, and the least-squares solve is
+        # float-order-sensitive, so an unsorted input yields byte-different residuals
+        # across runs.
+        base_data = con.table("__msf2").pl().lazy().sort(["id_int", "aux_date"])
         df = pl.concat(
             [
                 process_window(base_data, w, "res_mom", __n, __min, incl, skip)
@@ -9263,12 +9268,7 @@ def res_mom(df, sfx, __min, incl, skip):
         min_std=RET_MIN_STD,
     ).over(["id_int", "group_number"])
     df = (
-        # Fix within-group row order before the OLS: base_data comes from a
-        # multithreaded DuckDB scan whose row order is nondeterministic, and the
-        # least-squares solve is float-order-sensitive, so an unsorted input
-        # yields byte-different residuals across runs.
-        df.sort(["id_int", "group_number", "aux_date"])
-        .filter(col("hml").is_not_null() & col("smb_ff").is_not_null())
+        df.filter(col("hml").is_not_null() & col("smb_ff").is_not_null())
         .with_columns(
             res=res_exp.alias("res"),
             max_date_gn=pl.max("aux_date").over("group_number"),
