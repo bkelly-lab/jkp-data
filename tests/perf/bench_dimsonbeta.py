@@ -53,7 +53,7 @@ def build_panel(n_stocks: int, n_days: int, seed: int = 0) -> pl.DataFrame:
     group = np.tile(np.arange(n_days, dtype=np.int64) // 21, n_stocks)
     return pl.DataFrame(
         {
-            "id_int": ids,
+            "id": ids,
             "group_number": group,
             "mktrf": mkt,
             "mktrf_ld1": mkt_ld,

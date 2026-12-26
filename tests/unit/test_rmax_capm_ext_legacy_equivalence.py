@@ -15,7 +15,7 @@ from jkp.data.config import RET_MIN_STD
 
 
 def _legacy_rmax(df: pl.DataFrame, sfx: str) -> pl.DataFrame:
-    df = df.group_by(["id_int", "group_number"]).agg(
+    df = df.group_by(["id", "group_number"]).agg(
         [
             _guard_constant("ret", col("ret").top_k(5).mean(), min_std=RET_MIN_STD).alias(
                 f"rmax5{sfx}"
@@ -34,7 +34,7 @@ def _legacy_capm_ext(df: pl.DataFrame, sfx: str) -> pl.DataFrame:
     exp_coskew1 = (residual_col * (exp_mkt**2)).mean()
     exp_coskew2 = (residual_col**2).mean() ** 0.5 * (exp_mkt**2).mean()
 
-    df = df.group_by(["id_int", "group_number"]).agg(
+    df = df.group_by(["id", "group_number"]).agg(
         [
             _guard_constant("ret", beta_col.cast(pl.Float64), min_std=RET_MIN_STD).alias(
                 f"beta{sfx}"
@@ -67,7 +67,7 @@ def daily_returns() -> pl.DataFrame:
         frames.append(
             pl.DataFrame(
                 {
-                    "id_int": [stock] * n,
+                    "id": [stock] * n,
                     "group_number": [stock % 3] * n,
                     "ret": ret,
                     "ret_exc": ret - 0.0001,
@@ -75,7 +75,7 @@ def daily_returns() -> pl.DataFrame:
                 }
             )
         )
-    missing = (pl.int_range(pl.len()) % 17 == 0) & (col("id_int") % 5 == 3)
+    missing = (pl.int_range(pl.len()) % 17 == 0) & (col("id") % 5 == 3)
     return (
         pl.concat(frames)
         .with_columns(pl.when(~missing).then(col("ret", "ret_exc")))
@@ -86,6 +86,6 @@ def daily_returns() -> pl.DataFrame:
 @pytest.mark.unit
 @pytest.mark.parametrize(("new", "legacy"), [(rmax, _legacy_rmax), (capm_ext, _legacy_capm_ext)])
 def test_matches_legacy(daily_returns, new, legacy):
-    keys = ["id_int", "group_number"]
+    keys = ["id", "group_number"]
     expected = legacy(daily_returns, "_21d").sort(keys)
     assert_frame_equal(new(daily_returns, "_21d", 15).sort(keys), expected, rel_tol=1e-10)

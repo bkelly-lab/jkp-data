@@ -26,9 +26,9 @@ GOLDEN_DIR = Path(__file__).parent / "fixtures"
 def build_prc_to_high_input(seed: int = 42) -> pl.DataFrame:
     """Build synthetic prc_to_high input with 500 ids, ~10 groups, 5-40 rows each.
 
-    Dates are drawn without replacement per (id_int, group_number) so the input has
+    Dates are drawn without replacement per (id, group_number) so the input has
     no tied dates within a group. The legacy `prc_to_high` impl used a global
-    `df.sort([id_int, date])` + hash `group_by` + `col.last()`, which on tied-date
+    `df.sort([id, date])` + hash `group_by` + `col.last()`, which on tied-date
     inputs was hash-bucket-order-dependent (effectively undefined). The current impl
     uses an in-aggregation `col("prc_adj").sort_by("date").last()`, which is also
     only well-defined on unique-date inputs. Restricting the fixture to unique-date
@@ -43,7 +43,7 @@ def build_prc_to_high_input(seed: int = 42) -> pl.DataFrame:
     date_range_days = 90  # [2024-01-01, 2024-03-31]
 
     rows: list[dict] = []
-    for id_int in range(1, n_ids + 1):
+    for stock_id in range(1, n_ids + 1):
         group_number = int(rng.integers(1, n_groups + 1))
         n_rows = int(rng.integers(5, min(41, date_range_days + 1)))
         day_offsets = rng.choice(date_range_days, size=n_rows, replace=False)
@@ -53,7 +53,7 @@ def build_prc_to_high_input(seed: int = 42) -> pl.DataFrame:
         for j in range(n_rows):
             rows.append(
                 {
-                    "id_int": id_int,
+                    "id": stock_id,
                     "group_number": group_number,
                     "date": base_date + timedelta(days=int(day_offsets[j])),
                     "prc_adj": float(prices[j]),
@@ -66,7 +66,7 @@ def build_prc_to_high_input(seed: int = 42) -> pl.DataFrame:
 def build_turnover_input(seed: int = 43) -> pl.DataFrame:
     """Build synthetic turnover input with 500 ids across 5 groups, ~30 rows per id.
 
-    Each `id_int` is assigned exactly one `group_number` from {10, 20, 30, 40, 50}.
+    Each `id` is assigned exactly one `group_number` from {10, 20, 30, 40, 50}.
     """
     rng = np.random.default_rng(seed)
 
@@ -75,8 +75,8 @@ def build_turnover_input(seed: int = 43) -> pl.DataFrame:
     rows_per_id = 30
 
     rows: list[dict] = []
-    for id_int in range(1, n_ids + 1):
-        group_number = group_numbers[id_int % len(group_numbers)]
+    for stock_id in range(1, n_ids + 1):
+        group_number = group_numbers[stock_id % len(group_numbers)]
         tvol = rng.uniform(0.0, 1e6, size=rows_per_id)
         # ~10% zeros
         zero_mask = rng.random(rows_per_id) < 0.10
@@ -88,7 +88,7 @@ def build_turnover_input(seed: int = 43) -> pl.DataFrame:
         for j in range(rows_per_id):
             rows.append(
                 {
-                    "id_int": id_int,
+                    "id": stock_id,
                     "group_number": group_number,
                     "tvol": float(tvol[j]),
                     "shares": float(shares[j]),
@@ -102,7 +102,7 @@ def build_turnover_input(seed: int = 43) -> pl.DataFrame:
         for tvol_val, shares_val in [(1e10, 1.0), (1.0, 1.0), (1e10, 1.0), (1.0, 1.0)]:
             rows.append(
                 {
-                    "id_int": stress_id,
+                    "id": stress_id,
                     "group_number": group_number,
                     "tvol": tvol_val,
                     "shares": shares_val,
@@ -112,7 +112,7 @@ def build_turnover_input(seed: int = 43) -> pl.DataFrame:
         for _ in range(16):
             rows.append(
                 {
-                    "id_int": stress_id,
+                    "id": stress_id,
                     "group_number": group_number,
                     "tvol": 1.0,
                     "shares": 1.0,
@@ -125,7 +125,7 @@ def build_turnover_input(seed: int = 43) -> pl.DataFrame:
 def build_zero_trades_input(seed: int = 44) -> pl.DataFrame:
     """Build synthetic zero_trades input with 500 ids across 5 groups, ~30 rows per id.
 
-    Each `id_int` is assigned to exactly one `group_number` chosen from
+    Each `id` is assigned to exactly one `group_number` chosen from
     `[10, 20, 30, 40, 50]`.
     """
     rng = np.random.default_rng(seed)
@@ -135,8 +135,8 @@ def build_zero_trades_input(seed: int = 44) -> pl.DataFrame:
     rows_per_id = 30
 
     rows: list[dict] = []
-    for id_int in range(1, n_ids + 1):
-        group_number = group_numbers[id_int % len(group_numbers)]
+    for stock_id in range(1, n_ids + 1):
+        group_number = group_numbers[stock_id % len(group_numbers)]
         tvol = rng.uniform(0.0, 1e4, size=rows_per_id)
         # ~25% exactly zero
         zero_mask = rng.random(rows_per_id) < 0.25
@@ -148,7 +148,7 @@ def build_zero_trades_input(seed: int = 44) -> pl.DataFrame:
         for j in range(rows_per_id):
             rows.append(
                 {
-                    "id_int": id_int,
+                    "id": stock_id,
                     "group_number": group_number,
                     "tvol": float(tvol[j]),
                     "shares": float(shares[j]),
@@ -161,7 +161,7 @@ def build_zero_trades_input(seed: int = 44) -> pl.DataFrame:
         for _ in range(30):
             rows.append(
                 {
-                    "id_int": tied_id,
+                    "id": tied_id,
                     "group_number": 10,
                     "tvol": 0.0,
                     "shares": 1.0,
@@ -181,25 +181,21 @@ def main() -> None:
 
     # prc_to_high
     df_prc = build_prc_to_high_input(seed=42)
-    result_prc = (
-        prc_to_high(df_prc.lazy(), "_21d", __min=10).collect().sort(["id_int", "group_number"])
-    )
+    result_prc = prc_to_high(df_prc.lazy(), "_21d", __min=10).collect().sort(["id", "group_number"])
     out_prc = GOLDEN_DIR / "prc_to_high_21d.parquet"
     result_prc.write_parquet(out_prc)
     print(f"prc_to_high_21d.parquet: {len(result_prc)} rows -> {out_prc}")
 
     # turnover
     df_tv = build_turnover_input(seed=43)
-    result_tv = turnover(df_tv.lazy(), "_126d", __min=20).collect().sort(["id_int", "group_number"])
+    result_tv = turnover(df_tv.lazy(), "_126d", __min=20).collect().sort(["id", "group_number"])
     out_tv = GOLDEN_DIR / "turnover_126d.parquet"
     result_tv.write_parquet(out_tv)
     print(f"turnover_126d.parquet: {len(result_tv)} rows -> {out_tv}")
 
     # zero_trades
     df_zt = build_zero_trades_input(seed=44)
-    result_zt = (
-        zero_trades(df_zt.lazy(), "_126d", __min=20).collect().sort(["id_int", "group_number"])
-    )
+    result_zt = zero_trades(df_zt.lazy(), "_126d", __min=20).collect().sort(["id", "group_number"])
     out_zt = GOLDEN_DIR / "zero_trades_126d.parquet"
     result_zt.write_parquet(out_zt)
     print(f"zero_trades_126d.parquet: {len(result_zt)} rows -> {out_zt}")
