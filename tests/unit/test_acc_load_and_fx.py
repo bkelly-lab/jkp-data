@@ -22,6 +22,7 @@ from jkp.data.aux_functions import (
     load_raw_fund_table_and_filter,
     ttm,
 )
+from jkp.data.config import FX_MAX_CARRY_DAYS
 from jkp.data.paths import DataPaths
 
 # load_raw_fund_table_and_filter
@@ -143,9 +144,8 @@ def _write_fx1(test_paths: DataPaths, rows: list[tuple]) -> None:
 
 
 @pytest.mark.unit
-def test_compustat_fx_carries_each_quote_forward_and_last_covers_one_day(
-    test_paths: DataPaths,
-) -> None:
+def test_compustat_fx_carries_each_quote_forward(test_paths: DataPaths) -> None:
+    """A currency last quoted long before the newest rate ends on its own last quote."""
     _write_fx1(
         test_paths,
         [
@@ -153,6 +153,7 @@ def test_compustat_fx_carries_each_quote_forward_and_last_covers_one_day(
             ("EUR", date(2000, 1, 6), 1.0),
             ("EUR", date(2000, 1, 7), 1.1),  # last quote: its own day only
             ("GBP", date(2000, 1, 4), 1.6),  # different currency: separate .over()
+            ("JPY", date(2020, 1, 3), 0.01),  # newest rate in the table
         ],
     )
     out = compustat_fx(test_paths)
@@ -171,13 +172,46 @@ def test_compustat_fx_carries_each_quote_forward_and_last_covers_one_day(
 
 
 @pytest.mark.unit
+def test_compustat_fx_newest_rate_covers_the_next_seven_days(test_paths: DataPaths) -> None:
+    """Currencies quoted within 7 days of the newest rate are carried; older ones are not."""
+    assert FX_MAX_CARRY_DAYS == 7
+    newest = date(2027, 1, 8)
+    last_quotes = {
+        "EUR": newest,
+        "USD": newest,
+        "JPY": date(2027, 1, 1),  # exactly 7 days older: still quoted
+        "DEM": date(2026, 12, 31),  # 8 days older: treated as ended
+    }
+    _write_fx1(
+        test_paths,
+        [(cur, date(2026, 12, 1), 0.4) for cur in last_quotes]
+        + [(cur, day, 0.5) for cur, day in last_quotes.items()],
+    )
+    out = compustat_fx(test_paths)
+    last_day = dict(out.group_by("curcdd").agg(pl.col("datadate").max()).iter_rows())
+    assert last_day == {
+        "EUR": date(2027, 1, 15),
+        "USD": date(2027, 1, 15),
+        "JPY": date(2027, 1, 8),
+        "DEM": date(2026, 12, 31),
+    }
+    carried = out.filter((pl.col("curcdd") == "EUR") & (pl.col("datadate") > newest))
+    assert carried.height == 7
+    assert carried["fx"].unique().to_list() == [0.5]
+    # the days before the last quote keep the earlier rate
+    assert out.filter(curcdd="EUR", datadate=date(2027, 1, 7))["fx"].item() == 0.4
+    assert out.select(pl.struct("curcdd", "datadate").is_unique().all()).item()
+
+
+@pytest.mark.unit
 def test_compustat_fx_usd_seed_runs_to_first_usd_quote(test_paths: DataPaths) -> None:
     _write_fx1(test_paths, [("USD", date(1982, 2, 1), 1.0)])
     usd = compustat_fx(test_paths).filter(pl.col("curcdd") == "USD")
     # Seed row 1950-01-01 is expanded day by day up to the day before the first quote.
     assert usd["datadate"].min() == date(1950, 1, 1)
-    assert usd["datadate"].max() == date(1982, 2, 1)
-    assert usd.height == (date(1982, 2, 1) - date(1950, 1, 1)).days + 1
+    # the first quote is also the newest rate, so it covers the next 7 days too
+    assert usd["datadate"].max() == date(1982, 2, 8)
+    assert usd.height == (date(1982, 2, 8) - date(1950, 1, 1)).days + 1
     assert usd["fx"].unique().to_list() == [1.0]
 
 
@@ -222,7 +256,7 @@ def test_compustat_fx_backfill_rows_on_or_after_first_quote_are_dropped(
     _write_fx1(test_paths, [("CAD", date(1982, 1, 15), 0.5)])
     cad = compustat_fx(test_paths).filter(pl.col("curcdd") == "CAD")
     assert cad.filter(pl.col("datadate") == date(1982, 1, 15))["fx"].item() == 0.5
-    assert cad["datadate"].max() == date(1982, 1, 15)
+    assert cad["datadate"].max() == date(1982, 1, 22)  # newest rate, carried 7 days
 
 
 @pytest.mark.unit

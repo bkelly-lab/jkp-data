@@ -20,6 +20,11 @@ CALENDAR_RUN_MAX_GAP_DAYS = 200
 # Rows before it go into one extra chunk. CRSP daily data start on 1925-12-31.
 DOWNLOAD_SPLIT_FIRST_YEAR = 1926
 
+# Most calendar days a currency's newest exchange rate is carried past its own date, for prices
+# that arrive before their rates. Applies only to currencies quoted within this many days of the
+# newest rate in the table, so a currency that was replaced (e.g. DEM) gets none. Our choice (#409).
+FX_MAX_CARRY_DAYS = 7
+
 # CRSP MSF / DSF row filters: 1 keeps the row, 0 drops it.
 MAIN_FILTERS = {
     "primary_sec": 1,
