@@ -780,7 +780,7 @@ prc\_high & Intraday high price in USD (unadjusted; local high $\times$ \texttt{
 prc\_low & Intraday low price in USD (unadjusted; local low $\times$ \texttt{fx}). \\[1ex]
 ret\_local & Close-to-close return in local currency. \\[1ex]
 ret & Close-to-close return in USD. \\[1ex]
-ret\_exc & Excess return in USD (over the US T-bill rate, or the Fama--French risk-free rate when the T-bill rate is missing). \\[1ex]
+ret\_exc & Excess return in USD (over the US T-bill rate, or the Fama--French risk-free rate when the T-bill rate is missing; the newest months, which have neither, use the last known rate). \\[1ex]
 ret\_exc\_wins & Winsorized excess return in USD. Compustat returns clipped at the 0.1\%/99.9\% of CRSP returns in the same period; CRSP returns are unchanged. \\[1ex]
 ret\_intraday & Intraday (open-to-close) return in USD. \\[1ex]
 ret\_overnight & Overnight return in USD. $(1+\texttt{ret}) = (1+\texttt{ret\_intraday})(1+\texttt{ret\_overnight})$. \\[1ex]
@@ -2550,7 +2550,7 @@ These stock-level columns are also used as the daily return leg when constructin
     Local Return & ret\_local\mbox{*} & Equal to RET\mbox{*} for CRSP (USD is the local currency). Delisting treatment is identical to RET\mbox{*}: monthly compounding with \href{https://wrds-www.wharton.upenn.edu/data-dictionary/crsp_m_stock/dsedelist/dlret/}{DLRET} unless \texttt{MthDelFlg} is \texttt{A}, \texttt{P}, or \texttt{V}; daily returns are compounded with \texttt{DLRET} on the last trading day.\\
      
     Excess Return & ret\_exc\mbox{*} & We use RET\mbox{*}-\href{https://wrds-www.wharton.upenn.edu/data-dictionary/crsp_a_indexes/indmthseriesdata_ind/#row-mthtotret}{T30RET}/21. If T30RET is unavailable, we use 
-    \href{https://wrds-www.wharton.upenn.edu/data-dictionary/ff_all/factors_monthly/#row-rf}{RF}. If the return is a monthly return rather than a daily return, the T30RET is divided by 1 rather than 21. \\
+    \href{https://wrds-www.wharton.upenn.edu/data-dictionary/ff_all/factors_monthly/#row-rf}{RF}. If the return is a monthly return rather than a daily return, the T30RET is divided by 1 rather than 21. The newest months can have neither rate: they use the rate of the last month that has one, carried forward at most three months (our choice), and a later run replaces it once the real rate is published. \\
     
     Excess Return t+1 & ret\_exc\_lead1m\mbox{*} &  Excess return (ret\_exc\mbox{*}) in month t+1 \\
 
@@ -2605,7 +2605,7 @@ These stock-level columns are also used as the daily return leg when constructin
     Return & RET\mbox{*} & We use RI\mbox{*}/lag(RI\mbox{*}) - 1. In case of delisting, we calculate as (RI\mbox{*}/lag(RI\mbox{*}) * (1+dlret) -1)\\
     
     Excess Return & ret\_exc\mbox{*} & We use RET\mbox{*}-\href{https://wrds-www.wharton.upenn.edu/data-dictionary/crsp_a_indexes/indmthseriesdata_ind/#row-mthtotret}{T30RET}/21. If T30RET is unavailable, we use 
-    \href{https://wrds-www.wharton.upenn.edu/data-dictionary/ff_all/factors_monthly/#row-rf}{RF}. If the return is a monthly return rather than a daily return, the T30RET is divided by 1 rather than 21. \\
+    \href{https://wrds-www.wharton.upenn.edu/data-dictionary/ff_all/factors_monthly/#row-rf}{RF}. If the return is a monthly return rather than a daily return, the T30RET is divided by 1 rather than 21. The newest months can have neither rate: they use the rate of the last month that has one, carried forward at most three months (our choice), and a later run replaces it once the real rate is published. \\
     
     Excess Return t+1 & ret\_exc\_lead1m\mbox{*} &  Excess return (ret\_exc\mbox{*}) in month t+1 \\
 
