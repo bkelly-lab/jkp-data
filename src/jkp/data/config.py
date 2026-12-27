@@ -20,10 +20,9 @@ CALENDAR_RUN_MAX_GAP_DAYS = 200
 # Rows before it go into one extra chunk. CRSP daily data start on 1925-12-31.
 DOWNLOAD_SPLIT_FIRST_YEAR = 1926
 
-# Most months the last known risk-free rate is carried forward. CRSP's T-bill return ends
-# with the CRSP data and the Fama-French rate is published after a month ends, so the newest
-# months have neither. The build stops when more months than this are missing. Our choice (#407).
-RF_MAX_CARRY_MONTHS = 3
+# Oldest Treasury bill quote, in calendar days before the end of a month, that still counts as that
+# month's last one. Since 2002 the last quote was never more than 3 days before month end (#407).
+TREASURY_MAX_QUOTE_AGE_DAYS = 5
 
 # CRSP MSF / DSF row filters: 1 keeps the row, 0 drops it.
 MAIN_FILTERS = {
