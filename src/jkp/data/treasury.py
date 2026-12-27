@@ -28,13 +28,18 @@ _RETRY_WAITS_SECONDS = (10, 60, 240)
 
 
 def _parse_feed(xml: bytes) -> dict[date, float]:
-    """Return {day: 4-week coupon equivalent yield, in percent a year}; days without one are left out."""
+    """Return {day: 4-week coupon equivalent yield, in percent a year}; days without one are left out.
+
+    Raises ValueError when there are none at all: the site sent another page or changed the format.
+    """
     yields = {}
     for row in ET.fromstring(xml).iter(_ROW):
         value = row.findtext(f"{_COLUMN}ROUND_B1_YIELD_4WK_2")
         if value:
             day = date.fromisoformat(row.findtext(f"{_COLUMN}INDEX_DATE", "")[:10])
             yields[day] = float(value)
+    if not yields:
+        raise ValueError("the file has no 4-week rates")
     return yields
 
 
@@ -45,7 +50,7 @@ def _download_year(year: int) -> dict[date, float]:
         try:
             with urllib.request.urlopen(url, timeout=_TIMEOUT_SECONDS) as response:
                 return _parse_feed(response.read())
-        except (OSError, http.client.HTTPException, ET.ParseError) as error:
+        except (OSError, http.client.HTTPException, ET.ParseError, ValueError) as error:
             if wait is None:
                 raise RuntimeError(
                     f"Could not download the {year} Treasury bill rates, which are needed for months "

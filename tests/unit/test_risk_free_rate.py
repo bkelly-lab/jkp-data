@@ -154,6 +154,10 @@ class TestTreasuryRiskFreeRates:
             TimeoutError("slow"),
             http.client.IncompleteRead(b""),
             b"<html><p>Maintenance</html>",
+            b"<html><p>Maintenance</p></html>",
+            _feed({date(2026, 11, 30): None}),
+            _feed({date(2026, 11, 30): "N/A"}),
+            _feed({"": 4.19}),
         ],
     )
     def test_a_failed_download_is_tried_again(self, site, failure):
@@ -167,6 +171,12 @@ class TestTreasuryRiskFreeRates:
         with pytest.raises(RuntimeError, match="2026 Treasury bill rates.*down"):
             treasury_risk_free_rates([date(2026, 12, 31)])
         assert len(site.urls) == 4
+
+    def test_a_file_without_rates_stops_the_build(self, site):
+        """The error names the file, not the month: the Treasury may have changed its format."""
+        site.failures = [_feed({})] * 4
+        with pytest.raises(RuntimeError, match="2026 Treasury bill rates.*no 4-week rates.*URL"):
+            treasury_risk_free_rates([date(2026, 12, 31)])
 
 
 NOV, DEC = 0.0398 * 30 / 365, 0.0419 * 31 / 365
