@@ -48,6 +48,7 @@ from .config import (
 )
 from .output_writer import write_dataframe
 from .paths import DataPaths, get_fx_cad_backfill_path
+from .treasury import treasury_risk_free_rates
 from .wrds_connection import (
     _attach_wrds,
     _install_postgres_extension,
@@ -405,6 +406,56 @@ def gen_fx1(paths: DataPaths):
         """)
 
 
+def fill_missing_risk_free_rates(
+    ff_factors_monthly: pl.LazyFrame, crsp_mcti_t30ret: pl.LazyFrame, end_date: date
+) -> pl.LazyFrame:
+    """
+    Description:
+        Give every month through end_date a risk-free rate. Months with neither a CRSP T-bill
+        return nor a Fama-French rate get one from the Treasury's 4-week bill, so their excess
+        returns are not null. A later run replaces it once Fama-French or CRSP covers the month.
+
+    Steps:
+        1) List the months from the first one with a rate through end_date's month that have none
+           in either table.
+        2) If there are any, get their rates with treasury_risk_free_rates(), which downloads them
+           and raises if it can't supply every month. Otherwise nothing is downloaded.
+        3) Drop Fama-French rows without a rate, and append one row per filled month.
+
+    Output:
+        LazyFrame [date, rf]. Unchanged when no month is missing.
+    """
+    ff = ff_factors_monthly.collect()
+    known = pl.concat(
+        [
+            crsp_mcti_t30ret.drop_nulls("t30ret")
+            .select(month=col("caldt").dt.month_end())
+            .collect(),
+            ff.drop_nulls("rf").select(month=col("date").dt.month_end()),
+        ]
+    )["month"]
+    known = known.filter(known <= pl.select(pl.lit(end_date).dt.month_end()).item())
+    if known.is_empty():
+        raise ValueError(
+            f"No risk-free rate through {end_date:%Y-%m} in the CRSP T-bill or the Fama-French table"
+        )
+
+    # from the 1st of each month, so that short months do not shift the later ones
+    months = pl.date_range(known.min().replace(day=1), end_date, "1mo", eager=True).dt.month_end()
+    missing = months.filter(~months.is_in(known.implode()))
+    if missing.is_empty():
+        return ff_factors_monthly
+
+    rates = treasury_risk_free_rates(missing)
+    print(
+        "Risk-free rate from the Treasury's 4-week bill, for months without a CRSP or Fama-French "
+        "rate: " + ", ".join(f"{m:%Y-%m} {r:.6f}" for m, r in zip(missing, rates, strict=True)),
+        flush=True,
+    )
+    filled = pl.DataFrame({"date": missing, "rf": rates})
+    return pl.concat([ff.drop_nulls("rf"), filled], how="vertical_relaxed").lazy()
+
+
 @measure_time
 def gen_raw_data_dfs(paths: DataPaths):
     """
@@ -416,7 +467,9 @@ def gen_raw_data_dfs(paths: DataPaths):
         2) Derive SIC/NAICS (NA & Global), GICS (NA & Global), delist files (CRSP m/d),
         security info (NA & Global), T-bill return, FF monthly factors, exchange code map,
         exchange→country map, company headers (NA+Global), and CRSP security files (m & d).
-        3) Call build_mcti() to derive the CRSP 30-day T-bill return table.
+        3) Call build_mcti() to derive the CRSP 30-day T-bill return table, and
+        fill_missing_risk_free_rates() to give the months through END_DATE without a rate one from
+        the Treasury's 4-week bill.
         4) Call aug_msf_v2() to augment the monthly CRSP file with daily high/low prices.
         5) Standardize types/columns, sort/deduplicate where needed.
         6) Write all to raw_data_dfs/*.parquet.
@@ -490,6 +543,9 @@ def gen_raw_data_dfs(paths: DataPaths):
     ff_factors_monthly = pl.scan_parquet(
         paths.raw_tables_dir / "ff_factors_monthly.parquet"
     ).select(["date", "rf"])
+    ff_factors_monthly = fill_missing_risk_free_rates(
+        ff_factors_monthly, crsp_mcti_t30ret, END_DATE
+    )
     collect_and_write(
         ff_factors_monthly, paths.interim_dir / "raw_data_dfs" / "ff_factors_monthly.parquet"
     )

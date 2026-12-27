@@ -84,6 +84,8 @@ If you do not have a WRDS subscription, you can still access pre-computed factor
 
    **IMPORTANT:** When starting the code, you may be prompted to grant access to WRDS using two-factor authentication, for example via a Duo notification. You need to approve this request, as the program will otherwise fail. After a few seconds or minutes, you should see data being created in the output directory. If that is not the case, please check your internet connection or credentials.
 
+   If a month has neither a CRSP nor a Fama-French risk-free rate, `jkp build` also downloads Treasury bill rates from `home.treasury.gov`, so the machine must be able to reach that site.
+
 When the code is finished, you can find the output in the `processed/` subdirectory of your output directory (e.g. `data/processed/`).
 Please see the release notes (`documentation/sas_to_python/release_notes.html`) for a description of the output files and a comparison between the output of the SAS/R codebase and the new Python codebase.
 

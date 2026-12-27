@@ -20,6 +20,10 @@ CALENDAR_RUN_MAX_GAP_DAYS = 200
 # Rows before it go into one extra chunk. CRSP daily data start on 1925-12-31.
 DOWNLOAD_SPLIT_FIRST_YEAR = 1926
 
+# Oldest Treasury bill quote, in calendar days before the end of a month, that still counts as that
+# month's last one. Since 2002 the last quote was never more than 3 days before month end (#407).
+TREASURY_MAX_QUOTE_AGE_DAYS = 5
+
 # CRSP MSF / DSF row filters: 1 keeps the row, 0 drops it.
 MAIN_FILTERS = {
     "primary_sec": 1,
