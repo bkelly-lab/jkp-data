@@ -566,7 +566,7 @@ Nano  & Below 1st percentile. \\
 \begin{itemize}
     \item \texttt{nyse\_cutoffs.csv} reports the monthly NYSE market equity (ME) breakpoints used for the micro-cap screen and capped value weights.
     \item For each month, we compute discrete percentiles of market equity across the NYSE universe: 1st, 20th, 50th, and 80th.
-    \item The monthly cutoffs are derived from a universe of NYSE common stocks (primary share/security, main class) with non-missing market equity on CRSP. On CRSP rows, NYSE membership is identified by \texttt{primaryexch}='N' and \texttt{conditionaltype}='RW'. In months without CRSP data, the universe is Compustat's NYSE common stocks (\texttt{comp\_exchg}=11) instead.
+    \item The monthly cutoffs are derived from a universe of NYSE common stocks (primary share/security, main class) with non-missing market equity on CRSP. On CRSP rows, NYSE membership is identified by \texttt{primaryexch}='N' and \texttt{conditionaltype}='RW'. In months after the last CRSP month, each cutoff is the one of the last CRSP month, multiplied by the growth since then of the same percentile among Compustat's NYSE common stocks (\texttt{comp\_exchg}=11), and \texttt{n} counts those Compustat stocks. These values are estimates and are replaced once CRSP covers the month.
     
 \end{itemize}
 

@@ -1,11 +1,12 @@
 """
 Tests for nyse_size_cutoffs and classify_stocks_size_groups.
 
-The cutoffs come from CRSP's NYSE stocks. In months without any, they come from
-Compustat's NYSE stocks (comp_exchg = 11), so data past the last CRSP month still
-get five size groups (#406).
+The cutoffs come from CRSP's NYSE stocks. Months without any get the last CRSP cutoffs,
+moved by the growth of the cutoffs of Compustat's NYSE stocks (comp_exchg = 11), so data
+past the last CRSP month still get five size groups (#406).
 """
 
+import random
 import warnings
 from datetime import date
 
@@ -46,9 +47,9 @@ def _crsp_nyse(eom=CRSP_MONTH, scale=1.0):
     return [_row(i, eom, i * scale, crsp_nyse=1) for i in range(1, 101)]
 
 
-def _comp_nyse(eom=COMP_MONTH, scale=1.0):
+def _comp_nyse(eom=COMP_MONTH, scale=1.0, **flags):
     """100 Compustat NYSE stocks with me = scale, 2*scale, ..., 100*scale."""
-    return [_row(1000 + i, eom, i * scale, comp_exchg=11) for i in range(1, 101)]
+    return [_row(1000 + i, eom, i * scale, comp_exchg=11, **flags) for i in range(1, 101)]
 
 
 @pytest.fixture
@@ -61,6 +62,7 @@ def run(test_paths):
         nyse_size_cutoffs(test_paths, path)
         cutoffs = pl.read_parquet(test_paths.interim_dir / "nyse_cutoffs.parquet")
         assert cutoffs["eom"].is_sorted()
+        assert cutoffs["eom"].is_unique().all()
         return {r["eom"]: r for r in cutoffs.to_dicts()}
 
     return _run
@@ -79,12 +81,76 @@ def _expected(eom, scale=1.0):
 
 @pytest.mark.unit
 class TestNyseSizeCutoffs:
-    def test_month_without_crsp_uses_compustat_nyse_stocks(self, run):
+    def test_compustat_cutoffs_are_used_as_they_are_without_an_earlier_month_with_both(self, run):
         cutoffs = run(_crsp_nyse() + _comp_nyse(scale=10.0))
         assert cutoffs == {
             CRSP_MONTH: _expected(CRSP_MONTH),
             COMP_MONTH: _expected(COMP_MONTH, scale=10.0),
         }
+
+    def test_last_crsp_cutoffs_move_by_compustat_growth(self, run):
+        """Compustat's cutoffs are 4 times CRSP's in December and double in January."""
+        rows = _crsp_nyse() + _comp_nyse(CRSP_MONTH, 4.0, obs_main=0) + _comp_nyse(scale=8.0)
+        assert run(rows) == {
+            CRSP_MONTH: _expected(CRSP_MONTH),
+            COMP_MONTH: _expected(COMP_MONTH, scale=2.0),
+        }
+
+    def test_each_cutoff_moves_by_its_own_growth(self, run):
+        """In January only the Compustat stocks above the median double."""
+        january = [
+            _row(1000 + i, COMP_MONTH, i * (2.0 if i > 50 else 1.0), comp_exchg=11)
+            for i in range(1, 101)
+        ]
+        rows = _crsp_nyse(scale=3.0) + _comp_nyse(CRSP_MONTH, obs_main=0) + january
+        assert run(rows)[COMP_MONTH] == {
+            "eom": COMP_MONTH,
+            "n": 100,
+            "nyse_p1": 3.0,
+            "nyse_p20": 60.0,
+            "nyse_p50": 150.0,
+            "nyse_p80": 480.0,
+        }
+
+    def test_growth_counts_from_the_last_month_with_both_sources(self, run):
+        """The ratio of November (1/8) and of the month CRSP comes back (1) are not used."""
+        nov, feb, mar = date(2025, 11, 30), date(2026, 2, 28), date(2026, 3, 31)
+        rows = [
+            *_crsp_nyse(nov),
+            *_comp_nyse(nov, 8.0, obs_main=0),
+            *_crsp_nyse(),
+            *_comp_nyse(CRSP_MONTH, 4.0, obs_main=0),
+            *_comp_nyse(COMP_MONTH, 8.0),
+            *_comp_nyse(feb, 16.0),
+            *_crsp_nyse(mar, 5.0),
+            *_comp_nyse(mar, 5.0, obs_main=0),
+        ]
+        assert run(rows[::-1]) == {
+            nov: _expected(nov),
+            CRSP_MONTH: _expected(CRSP_MONTH),
+            COMP_MONTH: _expected(COMP_MONTH, scale=2.0),
+            feb: _expected(feb, scale=4.0),
+            mar: _expected(mar, scale=5.0),
+        }
+
+    def test_many_months_in_any_order(self, run):
+        """Each of 60 months after CRSP grows from the one CRSP month, whatever the row order."""
+        months = [date(2026 + i // 12, i % 12 + 1, 28) for i in range(60)]
+        rows = _crsp_nyse() + _comp_nyse(CRSP_MONTH, 2.0, obs_main=0)
+        for i, eom in enumerate(months):
+            rows += _comp_nyse(eom, 2.0 * (i + 1))
+        random.Random(0).shuffle(rows)
+        cutoffs = run(rows)
+        assert cutoffs == {CRSP_MONTH: _expected(CRSP_MONTH)} | {
+            eom: _expected(eom, scale=i + 1.0) for i, eom in enumerate(months)
+        }
+
+    def test_n_is_the_number_of_compustat_stocks_after_crsp(self, run):
+        """An extra stock with the median me adds one to n and moves no cutoff."""
+        extra = _row(9000, COMP_MONTH, 50.0, comp_exchg=11)
+        cutoffs = run([*_crsp_nyse(), *_comp_nyse(CRSP_MONTH, obs_main=0), *_comp_nyse(), extra])
+        assert cutoffs[CRSP_MONTH]["n"] == 100
+        assert cutoffs[COMP_MONTH]["n"] == 101
 
     def test_n_counts_stocks_with_equal_me_and_p1_is_not_the_minimum(self, run):
         """me = 1, 2, ..., 199, 199: the 1st percentile of 200 stocks is the second smallest."""
@@ -109,8 +175,18 @@ class TestNyseSizeCutoffs:
         ]
         assert run(_comp_nyse() + others) == {COMP_MONTH: _expected(COMP_MONTH)}
 
-    @pytest.mark.parametrize("flag", ["obs_main", "exch_main", "primary_sec", "common"])
-    @pytest.mark.parametrize("source", [{"crsp_nyse": 1}, {"comp_exchg": 11}])
+    @pytest.mark.parametrize(
+        ("source", "flag"),
+        [
+            ({"crsp_nyse": 1}, "obs_main"),
+            ({"crsp_nyse": 1}, "exch_main"),
+            ({"crsp_nyse": 1}, "primary_sec"),
+            ({"crsp_nyse": 1}, "common"),
+            ({"comp_exchg": 11}, "exch_main"),
+            ({"comp_exchg": 11}, "primary_sec"),
+            ({"comp_exchg": 11}, "common"),
+        ],
+    )
     def test_only_main_securities_count(self, run, flag, source):
         base = _crsp_nyse(COMP_MONTH) if "crsp_nyse" in source else _comp_nyse()
         excluded = [_row(6000 + i, COMP_MONTH, 1e6, **source, **{flag: 0}) for i in range(50)]
