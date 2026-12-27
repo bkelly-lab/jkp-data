@@ -3055,6 +3055,89 @@ def compound_overnight_intraday(paths: DataPaths) -> None:
     msf.collect().write_parquet(msf_path)
 
 
+def _crsp_end(lf: pl.LazyFrame) -> date | None:
+    """The last month with CRSP rows, or None unless the data continue past it."""
+    crsp_end, data_end = (
+        lf.select(
+            crsp_end=pl.col("eom").filter(pl.col("source_crsp") == 1).max(),
+            data_end=pl.col("eom").max(),
+        )
+        .collect()
+        .row(0)
+    )
+    return None if crsp_end == data_end else crsp_end
+
+
+def crsp_end_links(lf: pl.LazyFrame, crsp_end: date) -> pl.LazyFrame:
+    """
+    Description:
+        Match the ids of the stocks in the last CRSP month to their ids from the next month on.
+        A stock's id is its permno on CRSP rows, and is built from gvkey and iid on Compustat
+        rows, so nothing that lags or joins by id crosses from one to the other without this.
+
+    Steps:
+        1) Take the CRSP rows of the last CRSP month that have a gvkey and an iid.
+        2) Build the id that combine_crsp_comp_sf gives the Compustat rows of the same stock.
+
+    Output:
+        LazyFrame [eom, comp_id, permno, me], one row per permno.
+    """
+    prefix = (
+        pl.when(pl.col("iid").str.contains("W", literal=True))
+        .then(pl.lit("3"))
+        .when(pl.col("iid").str.contains("C", literal=True))
+        .then(pl.lit("2"))
+        .otherwise(pl.lit("1"))
+    )
+    comp_id = pl.concat_str(prefix, "gvkey", pl.col("iid").str.slice(0, 2)).cast(pl.Int64)
+    return (
+        lf.filter((pl.col("source_crsp") == 1) & (pl.col("eom") == crsp_end))
+        .select("eom", comp_id.alias("comp_id"), pl.col("id").alias("permno"), "me")
+        .filter(pl.col("comp_id").is_not_null())
+    )
+
+
+@measure_time
+def link_leads_at_crsp_end(paths: DataPaths) -> None:
+    """
+    Description:
+        Give the stocks of the last CRSP month their next-month returns from Compustat. The leads
+        are read within one id, and a stock's id changes where CRSP ends, so without this they
+        are null for every stock that CRSP covers.
+
+    Steps:
+        1) Find the last CRSP month. Stop if the data do not continue past it.
+        2) Take that month's Compustat rows, which have the leads of the same stocks. Leave out
+           rows that are not on a main exchange: CRSP stops following a stock that delists, but
+           Compustat can follow it to the OTC market.
+        3) Fill the null leads of the CRSP rows with the same gvkey and iid.
+
+    Output:
+        Overwrites __msf_world.parquet. Only the null *_lead1m values of CRSP rows in the last
+        CRSP month change; the row order is kept.
+    """
+    msf_path = paths.interim_dir / "__msf_world.parquet"
+    msf = pl.scan_parquet(msf_path)
+    crsp_end = _crsp_end(msf)
+    if crsp_end is None:
+        return
+    leads = [c for c in msf.collect_schema().names() if c.endswith("_lead1m")]
+    keys = ["gvkey", "iid", "eom"]
+    # comp_msf has one row per (gvkey, iid, eom), so the join below adds no rows. A Compustat
+    # row matches itself and keeps its values.
+    comp = msf.filter(
+        (pl.col("eom") == crsp_end) & (pl.col("source_crsp") == 0) & (pl.col("exch_main") == 1)
+    ).select(*keys, *leads)
+    tmp_path = msf_path.with_name(f"{msf_path.stem}_tmp.parquet")
+    (
+        msf.join(comp, on=keys, how="left", suffix="_comp", maintain_order="left")
+        .with_columns(pl.coalesce(c, f"{c}_comp") for c in leads)
+        .drop(f"{c}_comp" for c in leads)
+        .sink_parquet(tmp_path)
+    )
+    tmp_path.replace(msf_path)
+
+
 @measure_time
 def crsp_industry(paths: DataPaths):
     """
@@ -7286,6 +7369,7 @@ def ap_factors(
     date_col = "eom" if freq == "m" else "date"
     sf_cond = (col("ret_lag_dif") == 1) if freq == "m" else (col("ret_lag_dif") <= 5)
     lag_vars = [
+        "eom",
         "comp_exchg",
         "crsp_nyse",
         "exch_main",
@@ -7326,6 +7410,13 @@ def ap_factors(
         USING (eom)
     """)
 
+    # In the first month after CRSP, the previous month's Compustat row of a stock that CRSP
+    # covered has obs_main = 0. The stock was a main observation, through its CRSP row.
+    crsp_end = _crsp_end(pl.scan_parquet(mchars_path))
+    main_l = pl.col("obs_main_l") == 1
+    if crsp_end is not None:
+        main_l = main_l | (pl.col("eom_l") == crsp_end)
+
     base = (
         pl.scan_parquet(mchars_path)
         .sort(["id", "eom"])
@@ -7349,7 +7440,7 @@ def ap_factors(
             ]
         )
         .filter(
-            (col("obs_main_l") == 1)
+            main_l
             & (col("exch_main_l") == 1)
             & (col("common_l") == 1)
             & (col("primary_sec_l") == 1)
@@ -8676,7 +8767,8 @@ def save_main_data(paths: DataPaths) -> None:
         Compute lagged market equity and export country-level files.
 
     Steps:
-        1) Load world_data_output.parquet (pre-filtered) and compute lagged market equity.
+        1) Load world_data_output.parquet (pre-filtered) and compute lagged market equity. In the
+           first month after CRSP, it comes from the stock's CRSP row (crsp_end_links).
         2) Save dataset and split into country parquet files.
 
     Output:
@@ -8698,6 +8790,18 @@ def save_main_data(paths: DataPaths) -> None:
         )
         .drop("dif_aux")
     )
+    crsp_end = _crsp_end(pl.scan_parquet(world_data_output))
+    if crsp_end is not None:
+        me_crsp = (
+            crsp_end_links(pl.scan_parquet(world_data_output), crsp_end)
+            .group_by(id="comp_id", eom=pl.col("eom").dt.offset_by("1mo").dt.month_end())
+            .agg(me_crsp=pl.col("me").max())
+        )
+        data = (
+            data.join(me_crsp, on=["id", "eom"], how="left", maintain_order="left")
+            .with_columns(me_lag1=pl.coalesce("me_lag1", "me_crsp"))
+            .drop("me_crsp")
+        )
     data.sink_parquet(world_data_output_temp)
     os.replace(world_data_output_temp, world_data_output)
 
@@ -10794,10 +10898,16 @@ def portfolios(
         .with_columns(bp_stock_expr)
     )
 
+    # The next-month returns of the last CRSP month come from Compustat (link_leads_at_crsp_end).
+    crsp_end = _crsp_end(pl.scan_parquet(file_path))
+    comp_return = pl.col("source_crsp") == 0
+    if crsp_end is not None:
+        comp_return = comp_return | (pl.col("eom") == crsp_end)
+
     # Conditional source screen
     if len(source) == 1:
         if source[0] == "CRSP":
-            data_lazy = data_lazy.filter(pl.col("source_crsp") == 1)
+            data_lazy = data_lazy.filter(~comp_return)
         elif source[0] == "COMPUSTAT":
             data_lazy = data_lazy.filter(pl.col("source_crsp") == 0)
 
@@ -10826,9 +10936,9 @@ def portfolios(
                 how="left",
             )
             .with_columns(
-                pl.when((pl.col("source_crsp") == 0) & (pl.col("ret_exc_lead1m") > pl.col("p999")))
+                pl.when(comp_return & (pl.col("ret_exc_lead1m") > pl.col("p999")))
                 .then(pl.col("p999"))
-                .when((pl.col("source_crsp") == 0) & (pl.col("ret_exc_lead1m") < pl.col("p001")))
+                .when(comp_return & (pl.col("ret_exc_lead1m") < pl.col("p001")))
                 .then(pl.col("p001"))
                 .otherwise(pl.col("ret_exc_lead1m"))
                 .alias("ret_exc_lead1m")
@@ -10858,6 +10968,21 @@ def portfolios(
                 )
                 .drop(["p001", "p999", "eom"])
             )
+
+    # The first month after CRSP has daily rows under Compustat ids, while its formation month has
+    # permnos. Use the permnos, after the winsorization above, which goes by id.
+    if daily_lazy is not None and crsp_end is not None:
+        links = crsp_end_links(pl.scan_parquet(file_path), crsp_end)
+        daily_lazy = (
+            daily_lazy.join(
+                links.select("permno", id="comp_id", eom_lag1="eom"),
+                on=["id", "eom_lag1"],
+                how="left",
+                maintain_order="left",
+            )
+            .with_columns(id=pl.coalesce("permno", "id"))
+            .drop("permno")
+        )
 
     # Collect the lazy chain once — the single fused read + preprocess pass. Stock-months are
     # numbered in (month, id) order: the kernels read each month's rows side by side, and the

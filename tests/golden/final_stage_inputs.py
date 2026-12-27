@@ -186,7 +186,9 @@ def build_world_data(msf: pl.DataFrame) -> pl.DataFrame:
     """Final characteristic file: msf keys, filters, me and two characteristics."""
     rng = np.random.default_rng(5)
     df = msf.select(
-        "id", "excntry", "eom", "me", *["primary_sec", "common", "obs_main", "exch_main"]
+        *["id", "gvkey", "excntry", "eom", "source_crsp", "me"],
+        *["primary_sec", "common", "obs_main", "exch_main"],
+        iid=pl.lit("01"),
     )
     return df.with_columns(
         be_me=pl.Series(np.round(rng.normal(0.5, 0.2, df.height), 5)),

@@ -423,7 +423,7 @@ class TestSaveMainData:
         """save_main_data should not filter — all rows should appear in output."""
         world_data = pl.DataFrame(
             {
-                "id": ["A", "B", "C", "D"],
+                "id": [1, 2, 3, 4],
                 "eom": [date(2020, 1, 31)] * 4,
                 "me": [100.0, 200.0, 300.0, 400.0],
                 "primary_sec": [1, 0, 1, 1],
@@ -431,6 +431,9 @@ class TestSaveMainData:
                 "obs_main": [1, 1, 1, 0],
                 "exch_main": [1, 1, 1, 1],
                 "excntry": ["USA"] * 4,
+                "gvkey": ["001000"] * 4,
+                "iid": ["01"] * 4,
+                "source_crsp": [0] * 4,
             }
         )
         out_path = test_paths.interim_dir / "world_data_output.parquet"
@@ -444,7 +447,7 @@ class TestSaveMainData:
         """All dates should pass through — there should be no eom <= end_date filter."""
         world_data = pl.DataFrame(
             {
-                "id": ["A", "A"],
+                "id": [1, 1],
                 "eom": [date(2020, 1, 31), date(2099, 12, 31)],
                 "me": [100.0, 200.0],
                 "primary_sec": [1, 1],
@@ -452,6 +455,9 @@ class TestSaveMainData:
                 "obs_main": [1, 1],
                 "exch_main": [1, 1],
                 "excntry": ["USA"] * 2,
+                "gvkey": ["001000"] * 2,
+                "iid": ["01"] * 2,
+                "source_crsp": [0] * 2,
             }
         )
         out_path = test_paths.interim_dir / "world_data_output.parquet"
@@ -465,7 +471,7 @@ class TestSaveMainData:
         """save_main_data should add me_lag1 column with lagged market equity."""
         world_data = pl.DataFrame(
             {
-                "id": ["A", "A", "A"],
+                "id": [1, 1, 1],
                 "eom": [date(2020, 1, 31), date(2020, 2, 29), date(2020, 3, 31)],
                 "me": [100.0, 200.0, 300.0],
                 "primary_sec": [1, 1, 1],
@@ -473,6 +479,9 @@ class TestSaveMainData:
                 "obs_main": [1, 1, 1],
                 "exch_main": [1, 1, 1],
                 "excntry": ["USA"] * 3,
+                "gvkey": ["001000"] * 3,
+                "iid": ["01"] * 3,
+                "source_crsp": [0] * 3,
             }
         )
         out_path = test_paths.interim_dir / "world_data_output.parquet"

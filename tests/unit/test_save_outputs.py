@@ -56,6 +56,9 @@ def _world_data_frame(countries: list[str], n_per_country: int) -> pl.DataFrame:
             "excntry": countries * n_per_country,
             "id": list(range(n)),
             "eom": [date(2020, 1, 31)] * n,
+            "gvkey": [f"{i:06d}" for i in range(n)],
+            "iid": ["01"] * n,
+            "source_crsp": [0] * n,
             "me": [float(i) for i in range(n)],
             "be_me": [i / 7 for i in range(n)],
         }
@@ -205,6 +208,9 @@ class TestSaveMainData:
                 "excntry": ["USA"] * 6,
                 "id": [1, 2, 1, 1, 2, 1],
                 "eom": [may, jan, jan, mar, dec, feb],
+                "gvkey": ["001000", "002000", "001000", "001000", "002000", "001000"],
+                "iid": ["01"] * 6,
+                "source_crsp": [0] * 6,
                 "me": [50.0, 6.0, 10.0, 30.0, 5.0, 20.0],
             }
         )

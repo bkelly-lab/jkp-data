@@ -21,6 +21,7 @@ from .aux_functions import (
     finish_daily_chars,
     firm_age,
     gen_raw_data_dfs,
+    link_leads_at_crsp_end,
     market_beta,
     market_chars_monthly,
     market_returns,
@@ -75,6 +76,7 @@ def run_pipeline(
     prepare_crsp_sf(paths, "d")
     combine_crsp_comp_sf(paths)
     compound_overnight_intraday(paths)
+    link_leads_at_crsp_end(paths)
     crsp_industry(paths)
     comp_industry(paths)
     merge_industry_to_world_msf(paths)
