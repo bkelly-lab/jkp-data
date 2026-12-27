@@ -419,6 +419,33 @@ class TestPortfolios:
         assert _month(out["gics_daily"], "date", FEB)["n"].to_list() == [9, 9]
         assert _month(out["gics_daily"], "date", APR)["n"].to_list() == [6, 6]
 
+    @pytest.mark.parametrize("flag", [{"primary_sec": 0}, {"tpci": "F"}])
+    def test_stock_that_compustat_does_not_mark_as_main(self, test_paths, flag):
+        """
+        A second share class, or a stock that is not common in Compustat. Its daily rows are not
+        published after CRSP, so it must leave the monthly returns too.
+        """
+        _write_inputs(test_paths, MONTHS[:2], MONTHS)
+        for name in ("comp_msf", "comp_dsf"):
+            path = test_paths.interim_dir / f"{name}.parquet"
+            stock = pl.col("gvkey") == "001002"
+            pl.read_parquet(path).with_columns(
+                pl.when(stock).then(pl.lit(v)).otherwise(c).alias(c) for c, v in flag.items()
+            ).write_parquet(path)
+        af.combine_crsp_comp_sf(test_paths)
+        af.compound_overnight_intraday(test_paths)
+        af.link_leads_at_crsp_end(test_paths)
+        assert set(_leads(_msf(test_paths), 10002, FEB).values()) == {None}
+        _publish(test_paths)
+        out = _portfolios(test_paths)
+
+        mean = sum(_ret(s, MAR) + 0.5 for s in STOCKS if s != 10002) / 5
+        (row,) = _month(out["gics_returns"], "eom", MAR).iter_rows(named=True)
+        assert (row["n"], row["ret_ew"]) == (5, pytest.approx(mean))
+        days = _month(out["gics_daily"], "date", MAR)
+        assert days["n"].to_list() == [5, 5]
+        assert days["ret_ew"].to_list() == pytest.approx([mean / 2 + 0.01, mean / 2 + 0.02])
+
     def test_crsp_daily_rows_past_the_last_monthly_row_are_not_counted_twice(self, test_paths):
         """CRSP daily rows without a monthly row have no obs_main, so they are filtered out."""
         _write_inputs(test_paths, MONTHS[:3], MONTHS)

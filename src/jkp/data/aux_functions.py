@@ -3109,7 +3109,9 @@ def link_leads_at_crsp_end(paths: DataPaths) -> None:
         1) Find the last CRSP month. Stop if the data do not continue past it.
         2) Take that month's Compustat rows, which have the leads of the same stocks. Leave out
            rows that are not on a main exchange: CRSP stops following a stock that delists, but
-           Compustat can follow it to the OTC market.
+           Compustat can follow it to the OTC market. Also leave out rows that are not primary
+           and common in Compustat: MAIN_FILTERS drops their next month, so they would count in
+           the monthly portfolios but not in the daily ones.
         3) Fill the null leads of the CRSP rows with the same gvkey and iid.
 
     Output:
@@ -3126,7 +3128,11 @@ def link_leads_at_crsp_end(paths: DataPaths) -> None:
     # comp_msf has one row per (gvkey, iid, eom), so the join below adds no rows. A Compustat
     # row matches itself and keeps its values.
     comp = msf.filter(
-        (pl.col("eom") == crsp_end) & (pl.col("source_crsp") == 0) & (pl.col("exch_main") == 1)
+        (pl.col("eom") == crsp_end)
+        & (pl.col("source_crsp") == 0)
+        & (pl.col("exch_main") == 1)
+        & (pl.col("primary_sec") == 1)
+        & (pl.col("common") == 1)
     ).select(*keys, *leads)
     tmp_path = msf_path.with_name(f"{msf_path.stem}_tmp.parquet")
     (
@@ -7411,7 +7417,7 @@ def ap_factors(
     """)
 
     # In the first month after CRSP, the previous month's Compustat row of a stock that CRSP
-    # covered has obs_main = 0. The stock was a main observation, through its CRSP row.
+    # covered has obs_main = 0, because the CRSP row was the main one. So don't check obs_main_l.
     crsp_end = _crsp_end(pl.scan_parquet(mchars_path))
     main_l = pl.col("obs_main_l") == 1
     if crsp_end is not None:
