@@ -3385,36 +3385,60 @@ def ff_ind_class(paths: DataPaths, data_path: str) -> None:
 def nyse_size_cutoffs(paths: DataPaths, data_path):
     """
     Description:
-        Compute NYSE market equity cutoffs (1%,20%,50%,80%) by month.
+        Compute NYSE market equity cutoffs (1%,20%,50%,80%) by month. Months without CRSP data get
+        the cutoffs of the last CRSP month, moved by the growth of Compustat's cutoffs since then.
 
     Steps:
-        1) Load parquet lazily, filter to NYSE common stocks.
-        2) Group by eom, count obs.
+        1) Load parquet lazily, filter to NYSE common stocks: crsp_nyse = 1 on CRSP rows,
+           comp_exchg = 11 on Compustat rows. obs_main is 0 on a Compustat row only because CRSP
+           has the same stock, so it is ignored there: Compustat's cutoffs then cover the same
+           kind of stocks before and after CRSP ends.
+        2) Group by eom and source, count obs.
         3) Apply QUANTILE_DISC for cutoffs.
-        4) Collect and save.
+        4) Months with a CRSP NYSE stock: keep CRSP's cutoffs.
+        5) Other months: multiply Compustat's cutoffs by CRSP / Compustat in the last earlier
+           month that has both. Without such a month, keep Compustat's cutoffs.
+        6) Collect and save.
 
     Output:
-        'nyse_cutoffs.parquet' with [eom, n, nyse_p1, nyse_p20, nyse_p50, nyse_p80].
+        'nyse_cutoffs.parquet' with [eom, n, nyse_p1, nyse_p20, nyse_p50, nyse_p80]. In months
+        without CRSP, n is the number of Compustat stocks.
     """
-    nyse_sf = pl.scan_parquet(data_path).sql("""
+    cutoffs = ["nyse_p1", "nyse_p20", "nyse_p50", "nyse_p80"]
+    is_crsp_nyse = col("crsp_nyse") == 1
+    is_comp_nyse = col("comp_exchg") == 11
+    nyse_stocks = (
+        pl.scan_parquet(data_path)
+        .with_columns(obs_main=pl.when(is_comp_nyse).then(1).otherwise(col("obs_main")))
+        .filter(_main_filter_expr() & col("me").is_not_null() & (is_crsp_nyse | is_comp_nyse))
+        .select("eom", "me", is_crsp=is_crsp_nyse)
+    )
+    by_source = nyse_stocks.sql("""
             SELECT
                 eom,
+                is_crsp,
                 COUNT(*)                    AS n,
                 QUANTILE_DISC(me, 0.01)     AS nyse_p1,
                 QUANTILE_DISC(me, 0.20)     AS nyse_p20,
                 QUANTILE_DISC(me, 0.50)     AS nyse_p50,
                 QUANTILE_DISC(me, 0.80)     AS nyse_p80
             FROM self
-            WHERE  crsp_nyse   = 1
-                AND obs_main   = 1
-                AND exch_main  = 1
-                AND primary_sec= 1
-                AND common     = 1
-                AND me IS NOT NULL
-            GROUP BY eom
-            ORDER BY eom
-            """)
-    nyse_sf.sink_parquet(paths.interim_dir / "nyse_cutoffs.parquet")
+            GROUP BY eom, is_crsp
+            """).collect()
+    crsp = by_source.filter(col("is_crsp")).drop("is_crsp")
+    comp = by_source.filter(~col("is_crsp"))
+    crsp_over_comp = crsp.join(comp, on="eom", suffix="_comp").select(
+        "eom", *[(col(c) / col(f"{c}_comp")).alias(f"{c}_ratio") for c in cutoffs]
+    )
+    after_crsp = (
+        comp.join(crsp, on="eom", how="anti")
+        .sort("eom")
+        .join_asof(crsp_over_comp.sort("eom"), on="eom", strategy="backward")
+        .select("eom", "n", *[col(c) * col(f"{c}_ratio").fill_null(1.0) for c in cutoffs])
+    )
+    pl.concat([crsp, after_crsp]).sort("eom").write_parquet(
+        paths.interim_dir / "nyse_cutoffs.parquet"
+    )
 
 
 @measure_time
@@ -3426,13 +3450,30 @@ def classify_stocks_size_groups(paths: DataPaths):
     Steps:
         1) Read 'nyse_cutoffs.parquet' and '__msf_world3.parquet' lazily.
         2) Left-join on eom; compute size_grp via ME vs NYSE p1/p20/p50/p80 (fallback to 'mega' if cutoffs missing).
-        3) Drop cutoff columns; collect and save.
+        3) Warn about months that have stocks with ME but no cutoffs: those stocks all become 'mega'.
+        4) Drop cutoff columns; collect and save.
 
     Output:
         Writes 'world_msf.parquet' with size_grp per row.
     """
     nyse_cutoffs = pl.scan_parquet(paths.interim_dir / "nyse_cutoffs.parquet")
     __msf_world = pl.scan_parquet(paths.interim_dir / "__msf_world3.parquet")
+    months_without_cutoffs = (
+        __msf_world.filter(col("me").is_not_null())
+        .select("eom")
+        .unique()
+        .join(nyse_cutoffs, how="anti", on="eom")
+        .sort("eom")
+        .collect()["eom"]
+        .to_list()
+    )
+    if months_without_cutoffs:
+        warnings.warn(
+            f"No NYSE size cutoffs for {len(months_without_cutoffs)} month(s), "
+            f"{months_without_cutoffs[0]} to {months_without_cutoffs[-1]}: "
+            "every stock with a market cap in them is labeled 'mega'.",
+            stacklevel=2,
+        )
     world_msf = (
         __msf_world.join(nyse_cutoffs, how="left", on="eom")
         .with_columns(
