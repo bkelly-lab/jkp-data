@@ -352,6 +352,49 @@ class TestPublishedFiles:
         daily = _portfolios(test_paths)["gics_daily"]
         assert _month(daily, "date", MAR)["n"].to_list() == [6, 6]
 
+    @staticmethod
+    def _save_main_data(paths: DataPaths, rows: pl.DataFrame) -> pl.DataFrame:
+        af.setup_folder_structure(paths)
+        rows.write_parquet(paths.interim_dir / "world_data_output.parquet")
+        af.save_main_data(paths)
+        return pl.read_parquet(paths.interim_dir / "world_data_output.parquet")
+
+    def test_row_order_is_kept(self, test_paths):
+        """The join that adds the CRSP row's me keeps the file sorted by id and month."""
+        n = 20_000
+        stocks = pl.select(number=pl.int_range(n))
+        gvkey = pl.col("number").cast(pl.Utf8).str.zfill(6)
+        crsp = stocks.select(
+            pl.lit(1).alias("source_crsp"), gvkey.alias("gvkey"), id=pl.col("number") + 10_000
+        ).join(pl.DataFrame({"eom": [JAN, FEB]}), how="cross")
+        comp = stocks.select(
+            pl.lit(0).alias("source_crsp"),
+            gvkey.alias("gvkey"),
+            id=pl.concat_str(pl.lit("1"), gvkey, pl.lit("01")).cast(pl.Int64),
+        ).join(pl.DataFrame({"eom": [MAR, APR]}), how="cross")
+        rows = pl.concat([crsp, comp]).with_columns(
+            excntry=pl.lit("USA"), iid=pl.lit("01"), me=pl.col("id").cast(pl.Float64)
+        )
+        out = self._save_main_data(test_paths, rows.sample(fraction=1.0, shuffle=True, seed=1))
+        pl.testing.assert_frame_equal(out, out.sort("id", "eom"))
+        assert out.filter(eom=MAR)["me_lag1"].to_list() == [10_000.0 + i for i in range(n)]
+
+    def test_own_previous_month_comes_first(self, test_paths):
+        """A Compustat row that has a previous month of its own keeps that me_lag1."""
+        rows = pl.DataFrame(
+            {
+                "id": [10001, 100100101, 100100101],
+                "eom": [FEB, FEB, MAR],
+                "source_crsp": [1, 0, 0],
+                "gvkey": ["001001"] * 3,
+                "iid": ["01"] * 3,
+                "me": [1.0, 2.0, 3.0],
+                "excntry": ["USA"] * 3,
+            }
+        )
+        out = self._save_main_data(test_paths, rows)
+        assert out.filter(id=100100101, eom=MAR)["me_lag1"].to_list() == [2.0]
+
 
 class TestPortfolios:
     def test_returns_across_the_switch(self, test_paths):

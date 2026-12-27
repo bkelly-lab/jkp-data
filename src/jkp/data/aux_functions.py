@@ -10978,7 +10978,6 @@ def portfolios(
                 links.select("permno", id="comp_id", eom_lag1="eom"),
                 on=["id", "eom_lag1"],
                 how="left",
-                maintain_order="left",
             )
             .with_columns(id=pl.coalesce("permno", "id"))
             .drop("permno")
