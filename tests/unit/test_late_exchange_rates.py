@@ -122,7 +122,7 @@ def run(test_paths, monkeypatch):
 def test_newest_price_uses_the_last_known_rate(run, currency, fx, apply_correction):
     """
     Prices run to Friday, rates only to Thursday: Friday is converted at Thursday's rate.
-    USD prices read the same table, so without the carry they lose Friday too.
+    USD prices read the same table.
     """
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
@@ -145,6 +145,18 @@ def test_rate_older_than_the_limit_is_not_used_and_is_reported(run, apply_correc
     with pytest.warns(UserWarning, match=message):
         daily, _ = run("EUR", date(2027, 1, 5), days, apply_correction=apply_correction)
     assert daily["prc"].to_list() == [125.0, None]
+
+
+@pytest.mark.unit
+def test_usd_prices_do_not_depend_on_the_age_of_the_rates(run, monkeypatch):
+    """The last rate is 26 days old. The dollar needs none, through the end of END_DATE's month."""
+    monkeypatch.setattr(af, "END_DATE", date(2027, 1, 20))
+    days = [date(2027, 1, 13), date(2027, 1, 31)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        daily, monthly = run("USD", date(2027, 1, 5), days)
+    assert daily["prc"].to_list() == [100.0, 101.0]
+    assert monthly["prc"].to_list() == [101.0]
 
 
 @pytest.mark.unit
@@ -270,15 +282,18 @@ def test_monthly_secm_price_uses_the_last_known_rate(test_paths):
 
 
 @pytest.mark.unit
-def test_accounting_values_at_month_end_use_the_last_known_rate(test_paths):
+def test_accounting_values_at_month_end_do_not_depend_on_the_age_of_the_rates(
+    test_paths, monkeypatch
+):
     """
     The accounting characteristics are in USD by now but still read the USD rate at the
-    month-end they apply to: January 31 is covered by a rate of January 30, February 28 is not.
+    month-end they apply to, here 29 days after the last rate, in a month that is not over.
     """
+    monkeypatch.setattr(af, "END_DATE", date(2027, 2, 10))
     _write_rates(test_paths, date(2027, 1, 30))
     df = pl.LazyFrame(
         {"curcd": ["USD"] * 2, "public_date": [date(2027, 1, 31), date(2027, 2, 28)]}
     ).with_columns(pl.lit(5.0).alias(c) for c in ["assets", "sales", "book_equity", "net_income"])
     out = convert_raw_vars_to_usd(test_paths, df).sort("public_date").collect()
-    assert out["fx"].to_list() == [1.0, None]
-    assert out["assets"].to_list() == [5.0, None]
+    assert out["fx"].to_list() == [1.0, 1.0]
+    assert out["assets"].to_list() == [5.0, 5.0]

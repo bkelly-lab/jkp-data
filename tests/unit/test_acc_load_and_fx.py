@@ -13,6 +13,7 @@ import polars as pl
 import pytest
 from polars.testing import assert_frame_equal
 
+from jkp.data import aux_functions
 from jkp.data.aux_functions import (
     add_fx_and_convert_vars,
     compustat_fx,
@@ -204,22 +205,34 @@ def test_compustat_fx_newest_rate_covers_the_next_seven_days(test_paths: DataPat
 
 
 @pytest.mark.unit
-def test_compustat_fx_usd_seed_runs_to_first_usd_quote(test_paths: DataPaths) -> None:
-    _write_fx1(test_paths, [("USD", date(1982, 2, 1), 1.0)])
-    usd = compustat_fx(test_paths).filter(pl.col("curcdd") == "USD")
+def test_compustat_fx_usd_covers_every_day(
+    test_paths: DataPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(aux_functions, "END_DATE", date(1982, 3, 15))
+    day = date(1982, 2, 1)
+    _write_fx1(test_paths, [("CAD", day, 0.8), ("USD", day, 1.0), ("ZAR", day, 0.9)])
+    out = compustat_fx(test_paths)
+    # Other currencies keep the 7-day limit.
+    for currency in ("CAD", "ZAR"):
+        assert out.filter(curcdd=currency)["datadate"].max() == date(1982, 2, 8)
+    usd = out.filter(pl.col("curcdd") == "USD")
     # Seed row 1950-01-01 is expanded day by day up to the day before the first quote.
     assert usd["datadate"].min() == date(1950, 1, 1)
-    # the first quote is also the newest rate, so it covers the next 7 days too
-    assert usd["datadate"].max() == date(1982, 2, 8)
-    assert usd.height == (date(1982, 2, 8) - date(1950, 1, 1)).days + 1
+    # The newest rate covers the days through the end of END_DATE's month.
+    assert usd["datadate"].max() == date(1982, 3, 31)
+    assert usd.height == (date(1982, 3, 31) - date(1950, 1, 1)).days + 1
     assert usd["fx"].unique().to_list() == [1.0]
 
 
 @pytest.mark.unit
-def test_compustat_fx_seed_alone_covers_only_its_own_day(test_paths: DataPaths) -> None:
+def test_compustat_fx_usd_without_a_quote_runs_from_the_seed(
+    test_paths: DataPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(aux_functions, "END_DATE", date(1950, 1, 30))
     _write_fx1(test_paths, [("EUR", date(2000, 1, 3), 0.9)])
     usd = compustat_fx(test_paths).filter(pl.col("curcdd") == "USD")
-    assert usd.rows() == [(date(1950, 1, 1), "USD", 1.0)]
+    assert usd["datadate"].to_list() == [date(1950, 1, day) for day in range(1, 32)]
+    assert usd["fx"].unique().to_list() == [1.0]
 
 
 @pytest.mark.unit

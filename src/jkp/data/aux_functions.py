@@ -1430,7 +1430,8 @@ def compustat_fx(paths: DataPaths):
         4) For each curcdd, compute next datadate; build a date range [datadate, next) per row.
            The last rate of a currency still quoted (within FX_MAX_CARRY_DAYS of the newest rate
            in __fx1) also covers the next FX_MAX_CARRY_DAYS days, so prices that arrive before
-           their rates are converted. A later run uses the real rates.
+           their rates are converted. A later run uses the real rates. USD is always 1, so it
+           covers every day through the end of END_DATE's month.
         5) Explode ranges to daily rows; fallback to single-day list if next is null.
         6) Drop duplicates, sort by {curcdd, datadate}, and collect to a DataFrame.
 
@@ -1462,7 +1463,14 @@ def compustat_fx(paths: DataPaths):
         .sort(["curcdd", "datadate"])
         .with_columns(aux=col("datadate").shift(-1).over("curcdd"))
         .with_columns(
-            aux=pl.when(
+            aux=pl.when(pl.col("aux").is_null() & (pl.col("curcdd") == "USD"))
+            .then(
+                pl.max_horizontal(
+                    pl.col("datadate").dt.offset_by(f"{FX_MAX_CARRY_DAYS + 1}d"),
+                    pl.lit(END_DATE).dt.month_end().dt.offset_by("1d"),
+                )
+            )
+            .when(
                 pl.col("aux").is_null()
                 & (pl.col("datadate") >= pl.col("newest").dt.offset_by(f"-{FX_MAX_CARRY_DAYS}d"))
             )
