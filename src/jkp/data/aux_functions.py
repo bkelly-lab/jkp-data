@@ -14,7 +14,7 @@ import warnings
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from math import exp, sqrt
 from pathlib import Path
 from typing import TypeVar
@@ -41,6 +41,7 @@ from .config import (
     DAILY_TURNOVER_FIXED_POINT_SCALE,
     DOWNLOAD_SPLIT_FIRST_YEAR,
     END_DATE,
+    FX_MAX_CARRY_DAYS,
     MAIN_FILTERS,
     NI_AT_MIN_STD,
     RES_MOM_MIN_STD,
@@ -1359,6 +1360,59 @@ def populate_own(paths: DataPaths, inset_path, idvar, datevar, datename):
     inset.collect().write_parquet(paths.interim_dir / "__firm_shares2.parquet")
 
 
+def warn_about_prices_without_fx(paths: DataPaths) -> None:
+    """
+    Description:
+        Warn when a currency has prices without an exchange rate in the newest days of
+        __comp_dsf. Their USD price, market equity and return are null, and the month's return
+        with them. Prices without a currency code can never be converted and are not counted.
+
+    Steps:
+        1) Keep the rows the returns are built from: local price and currency present, prcstd in
+           {3, 4, 10}.
+        2) Count those without fx in the FX_MAX_CARRY_DAYS days up to the newest one, per currency.
+        3) Warn if there are any, with each currency's last rate: a rate that is late, a currency
+           that has ended and one that never had a rate need different fixes.
+
+    Output:
+        None.
+    """
+    priced = pl.scan_parquet(paths.interim_dir / "__comp_dsf.parquet").filter(
+        pl.col("prc_local").is_not_null()
+        & pl.col("curcdd").is_not_null()
+        & pl.col("prcstd").is_in([3, 4, 10])
+    )
+    newest = priced.select(pl.col("datadate").max()).collect().item()
+    if newest is None:
+        return
+    last_rates = (
+        pl.scan_parquet(paths.interim_dir / "raw_data_dfs" / "__fx1.parquet")
+        .group_by("curcdd")
+        .agg(last_rate=pl.col("datadate").max())
+    )
+    missing = (
+        priced.filter(
+            pl.col("fx").is_null()
+            & (pl.col("datadate") > newest - timedelta(days=FX_MAX_CARRY_DAYS))
+        )
+        .group_by("curcdd")
+        .len()
+        .join(last_rates, on="curcdd", how="left")
+        .sort("curcdd")
+        .collect()
+    )
+    if not missing.is_empty():
+        details = "; ".join(
+            f"{currency}: {rows} rows, last rate {last_rate or 'none'}"
+            for currency, rows, last_rate in missing.iter_rows()
+        )
+        warnings.warn(
+            f"Compustat prices without an exchange rate in the {FX_MAX_CARRY_DAYS} days to "
+            f"{newest}: {details}",
+            stacklevel=2,
+        )
+
+
 def compustat_fx(paths: DataPaths):
     """
     Description:
@@ -1374,6 +1428,10 @@ def compustat_fx(paths: DataPaths):
         2) Load the bundled CAD month-end rates dated before Compustat's first CAD rate.
         3) Load __fx1 (curcdd, datadate, fx) and vertically concat the USD and CAD rows.
         4) For each curcdd, compute next datadate; build a date range [datadate, next) per row.
+           The last rate of a currency still quoted (within FX_MAX_CARRY_DAYS of the newest rate
+           in __fx1) also covers the next FX_MAX_CARRY_DAYS days, so prices that arrive before
+           their rates are converted. A later run uses the real rates. USD is always 1, so it
+           covers every day through the end of END_DATE's month.
         5) Explode ranges to daily rows; fallback to single-day list if next is null.
         6) Drop duplicates, sort by {curcdd, datadate}, and collect to a DataFrame.
 
@@ -1398,10 +1456,28 @@ def compustat_fx(paths: DataPaths):
         .filter(pl.col("datadate") < pl.col("cad_start"))
         .drop("cad_start")
     )
+    newest_rate = __fx1.select(newest=pl.col("datadate").max())
     __fx1 = (
         pl.concat([aux, cad_backfill, __fx1], how="vertical_relaxed")
+        .join(newest_rate, how="cross")
         .sort(["curcdd", "datadate"])
         .with_columns(aux=col("datadate").shift(-1).over("curcdd"))
+        .with_columns(
+            aux=pl.when(pl.col("aux").is_null() & (pl.col("curcdd") == "USD"))
+            .then(
+                pl.max_horizontal(
+                    pl.col("datadate").dt.offset_by(f"{FX_MAX_CARRY_DAYS + 1}d"),
+                    pl.lit(END_DATE).dt.month_end().dt.offset_by("1d"),
+                )
+            )
+            .when(
+                pl.col("aux").is_null()
+                & (pl.col("datadate") >= pl.col("newest").dt.offset_by(f"-{FX_MAX_CARRY_DAYS}d"))
+            )
+            # the range below excludes its end date
+            .then(pl.col("datadate").dt.offset_by(f"{FX_MAX_CARRY_DAYS + 1}d"))
+            .otherwise(pl.col("aux"))
+        )
         .with_columns(
             datadate=pl.coalesce(
                 [
@@ -1475,6 +1551,7 @@ def gen_comp_dsf(
         Keep one row per security-date (drop_duplicate_security_dates).
         9) If apply_correction, drop unreliable observations from the USD data.
         10) Drop intermediates and write __comp_dsf.parquet.
+        11) Warn about the newest prices that have no FX rate (warn_about_prices_without_fx).
 
     Args:
         apply_correction: Whether to apply the Compustat return corrections
@@ -1685,6 +1762,8 @@ def gen_comp_dsf(
         # Clean up temp files
         for f in paths.interim_dir.glob("__corr_*.parquet"):
             f.unlink()
+
+    warn_about_prices_without_fx(paths)
 
     # Clean up corrected temp files if they exist
     if apply_correction:
