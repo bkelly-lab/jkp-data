@@ -48,8 +48,16 @@ def _ret(stock: int, month: date) -> float:
     return round((stock % 100) / 1000 + month.month / 100, 6)
 
 
-def _write_inputs(paths: DataPaths, crsp_months: list[date], comp_months: list[date]) -> None:
-    """Write crsp_{m,d}sf and comp_{m,d}sf, with two trading days per month."""
+def _write_inputs(
+    paths: DataPaths,
+    crsp_months: list[date],
+    comp_months: list[date],
+    delisted: dict[int, date] | None = None,
+) -> None:
+    """Write crsp_{m,d}sf and comp_{m,d}sf, with two trading days per month.
+
+    ``delisted`` maps permnos to the delisting dates in CRSP's delisting table.
+    """
     ohlc = {"prc": 10.0, "prc_high": 11.0, "prc_low": 9.0, "dolvol": 100.0}
     oi = {c: 0.001 * (i + 1) for i, c in enumerate(OI_COLS)}
     crsp_m, crsp_d, comp_m, comp_d = [], [], [], []
@@ -152,6 +160,13 @@ def _write_inputs(paths: DataPaths, crsp_months: list[date], comp_months: list[d
         pl.DataFrame(rows, infer_schema_length=None).write_parquet(
             paths.interim_dir / f"{name}.parquet"
         )
+    raw = paths.interim_dir / "raw_data_dfs"
+    raw.mkdir(exist_ok=True)
+    pl.DataFrame(
+        list((delisted or {}).items()),
+        schema={"permno": pl.Int64, "delistingdt": pl.Date},
+        orient="row",
+    ).write_parquet(raw / "crsp_msedelist.parquet")
 
 
 def _msf(paths: DataPaths) -> pl.DataFrame:
@@ -163,9 +178,10 @@ def _build_msf(
     crsp_months: list[date] = MONTHS[:2],
     comp_months: list[date] = MONTHS,
     edit: Callable[[pl.DataFrame], pl.DataFrame] = lambda df: df,
+    delisted: dict[int, date] | None = None,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Run the steps up to link_leads_at_crsp_end; return the file before and after it."""
-    _write_inputs(paths, crsp_months, comp_months)
+    _write_inputs(paths, crsp_months, comp_months, delisted)
     af.combine_crsp_comp_sf(paths)
     af.compound_overnight_intraday(paths)
     edit(_msf(paths)).write_parquet(paths.interim_dir / "__msf_world.parquet")
@@ -244,6 +260,19 @@ class TestLinkLeads:
         )
         assert after.height == before.height
         assert _leads(after, 10004, FEB) == _leads(after, 10001, FEB)
+
+    def test_delisted_permno_does_not_affect_another_on_the_same_gvkey_and_iid(self, test_paths):
+        shared = pl.col("permno") == 10004
+        _, msf = _build_msf(
+            test_paths,
+            edit=lambda df: df.with_columns(
+                gvkey=pl.when(shared).then(pl.lit("001001")).otherwise("gvkey"),
+                iid=pl.when(shared).then(pl.lit("01")).otherwise("iid"),
+            ),
+            delisted={10004: FEB},
+        )
+        assert set(_leads(msf, 10004, FEB).values()) == {None}
+        assert _leads(msf, 10001, FEB)["ret_exc_lead1m"] == pytest.approx(_ret(10001, MAR) + 0.5)
 
 
 class TestCrspEndLinks:
@@ -445,6 +474,31 @@ class TestPortfolios:
         days = _month(out["gics_daily"], "date", MAR)
         assert days["n"].to_list() == [5, 5]
         assert days["ret_ew"].to_list() == pytest.approx([mean / 2 + 0.01, mean / 2 + 0.02])
+
+    @pytest.mark.parametrize(
+        ("delisting_date", "leaves"),
+        [
+            (date(2026, 1, 30), False),
+            (date(2026, 2, 2), True),
+            (date(2026, 2, 27), True),
+            (date(2026, 3, 2), False),
+        ],
+    )
+    def test_stock_delisted_in_the_last_crsp_month(self, test_paths, delisting_date, leaves):
+        """It leaves the monthly and the daily returns, although Compustat still follows it."""
+        _, msf = _build_msf(test_paths, delisted={10001: delisting_date})
+        assert (set(_leads(msf, 10001, FEB).values()) == {None}) == leaves
+        assert _leads(msf, 100100101, FEB)["ret_exc_lead1m"] is not None
+        _publish(test_paths)
+        out = _portfolios(test_paths)
+
+        stocks = [s for s in STOCKS if not (leaves and s == 10001)]
+        mean = sum(_ret(s, MAR) + 0.5 for s in stocks) / len(stocks)
+        (row,) = _month(out["gics_returns"], "eom", MAR).iter_rows(named=True)
+        assert (row["n"], row["ret_ew"]) == (len(stocks), pytest.approx(mean))
+        for name in ("gics_daily", "pf_daily"):
+            days = _month(out[name], "date", MAR).group_by("date").agg(pl.col("n").sum())
+            assert days["n"].to_list() == [len(stocks)] * 2
 
     def test_crsp_daily_rows_past_the_last_monthly_row_are_not_counted_twice(self, test_paths):
         """CRSP daily rows without a monthly row have no obs_main, so they are filtered out."""

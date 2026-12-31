@@ -3114,7 +3114,9 @@ def link_leads_at_crsp_end(paths: DataPaths) -> None:
              while CRSP stops;
            - primary and common, because MAIN_FILTERS drops other stocks from the next month on.
              They would count in the monthly portfolios but not in the daily ones.
-        3) Fill the null leads of the CRSP rows with the same gvkey and iid.
+        3) Fill the null leads of the CRSP rows with the same gvkey and iid. Skip stocks that CRSP
+           delisted in that month: they have no next-month return in any other month either, and
+           the CRSP return already includes the delisting return.
 
     Output:
         Overwrites __msf_world.parquet. Only the null *_lead1m values of CRSP rows in the last
@@ -3136,10 +3138,21 @@ def link_leads_at_crsp_end(paths: DataPaths) -> None:
         & (pl.col("primary_sec") == 1)
         & (pl.col("common") == 1)
     ).select(*keys, *leads)
+    delisted = (
+        pl.scan_parquet(paths.interim_dir / "raw_data_dfs" / "crsp_msedelist.parquet")
+        .filter(pl.col("delistingdt").dt.month_end() == crsp_end)
+        .select("permno")
+        .collect()["permno"]
+    )
     tmp_path = msf_path.with_name(f"{msf_path.stem}_tmp.parquet")
     (
         msf.join(comp, on=keys, how="left", suffix="_comp", maintain_order="left")
-        .with_columns(pl.coalesce(c, f"{c}_comp") for c in leads)
+        .with_columns(
+            pl.when(pl.col("permno").is_in(delisted.implode()))
+            .then(c)
+            .otherwise(pl.coalesce(c, f"{c}_comp"))
+            for c in leads
+        )
         .drop(f"{c}_comp" for c in leads)
         .sink_parquet(tmp_path)
     )
