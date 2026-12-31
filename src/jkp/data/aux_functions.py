@@ -3056,7 +3056,8 @@ def compound_overnight_intraday(paths: DataPaths) -> None:
 
 
 def _crsp_end(lf: pl.LazyFrame) -> date | None:
-    """The last month with CRSP rows, or None unless the data continue past it."""
+    """Return the last month with CRSP rows. Return None if the data end in that month or have
+    no CRSP rows."""
     crsp_end, data_end = (
         lf.select(
             crsp_end=pl.col("eom").filter(pl.col("source_crsp") == 1).max(),
@@ -3071,9 +3072,9 @@ def _crsp_end(lf: pl.LazyFrame) -> date | None:
 def crsp_end_links(lf: pl.LazyFrame, crsp_end: date) -> pl.LazyFrame:
     """
     Description:
-        Match the ids of the stocks in the last CRSP month to their ids from the next month on.
-        A stock's id is its permno on CRSP rows, and is built from gvkey and iid on Compustat
-        rows, so nothing that lags or joins by id crosses from one to the other without this.
+        Link each stock's CRSP id to its Compustat id in the last CRSP month. A stock's id is its
+        permno on CRSP rows and a number built from gvkey and iid on Compustat rows. Without this
+        link, a step that lags or joins by id loses the stock when CRSP ends.
 
     Steps:
         1) Take the CRSP rows of the last CRSP month that have a gvkey and an iid.
@@ -3101,17 +3102,18 @@ def crsp_end_links(lf: pl.LazyFrame, crsp_end: date) -> pl.LazyFrame:
 def link_leads_at_crsp_end(paths: DataPaths) -> None:
     """
     Description:
-        Give the stocks of the last CRSP month their next-month returns from Compustat. The leads
-        are read within one id, and a stock's id changes where CRSP ends, so without this they
-        are null for every stock that CRSP covers.
+        Fill in next-month returns for the last CRSP month, using Compustat. The *_lead1m columns
+        are computed within one id, and a stock's id changes when CRSP ends. Without this step,
+        they are null for every stock that CRSP covers.
 
     Steps:
         1) Find the last CRSP month. Stop if the data do not continue past it.
-        2) Take that month's Compustat rows, which have the leads of the same stocks. Leave out
-           rows that are not on a main exchange: CRSP stops following a stock that delists, but
-           Compustat can follow it to the OTC market. Also leave out rows that are not primary
-           and common in Compustat: MAIN_FILTERS drops their next month, so they would count in
-           the monthly portfolios but not in the daily ones.
+        2) Take that month's Compustat rows, which have the next-month returns of the same stocks.
+           Keep only rows that are:
+           - on a main exchange, because Compustat can follow a delisted stock to the OTC market,
+             while CRSP stops;
+           - primary and common, because MAIN_FILTERS drops other stocks from the next month on.
+             They would count in the monthly portfolios but not in the daily ones.
         3) Fill the null leads of the CRSP rows with the same gvkey and iid.
 
     Output:
@@ -8773,8 +8775,8 @@ def save_main_data(paths: DataPaths) -> None:
         Compute lagged market equity and export country-level files.
 
     Steps:
-        1) Load world_data_output.parquet (pre-filtered) and compute lagged market equity. In the
-           first month after CRSP, it comes from the stock's CRSP row (crsp_end_links).
+        1) Load world_data_output.parquet (pre-filtered) and compute lagged market equity. For the
+           first month after CRSP, take it from the stock's CRSP row (see crsp_end_links).
         2) Save dataset and split into country parquet files.
 
     Output:
@@ -10975,8 +10977,9 @@ def portfolios(
                 .drop(["p001", "p999", "eom"])
             )
 
-    # The first month after CRSP has daily rows under Compustat ids, while its formation month has
-    # permnos. Use the permnos, after the winsorization above, which goes by id.
+    # In the first month after CRSP, daily rows have Compustat ids, but the portfolios were formed
+    # a month earlier under permnos. Switch the daily rows to permnos. Do this after the
+    # winsorization above, which uses the id to recognize Compustat rows.
     if daily_lazy is not None and crsp_end is not None:
         links = crsp_end_links(pl.scan_parquet(file_path), crsp_end)
         daily_lazy = (
